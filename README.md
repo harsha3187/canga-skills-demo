@@ -1,157 +1,112 @@
-# canga-skills demo: plan and build an app with agents
+# Learn loop engineering with canga-skills
 
-A starting point for a learning day. You fork this repository, then agents plan a small web app with
-you and build it as reviewed, merged pull requests in your fork. You make the decisions; the agents do
-the work around them.
+This repository is a companion for learning loop engineering with
+[cng-orchestrate](https://github.com/macromania/canga-skills). Loop engineering is the practice of designing the
+work around coding agents so that they can take a feature from an idea to merged pull requests, while you step
+in only where a decision needs you.
 
-There is no app code here, and no finished answer to copy. The repository holds the app idea, the
-instructions the agents follow, and a CI check. Everything else comes from your own run.
+You fork the repository and build a small app in your fork: a reading list that runs offline in the browser.
+[wayfinder](https://github.com/mattpocock/skills) plans the app with you, and cng-orchestrate runs the agents
+that build it.
 
-## What you'll do
+## What you'll learn
 
-1. **Plan** with [wayfinder](https://github.com/mattpocock/skills). It turns the idea in
-   `instructions/context.md` into a map: one GitHub issue with a ticket for each open question. It
-   works the tickets with you (research, small prototypes, and questions for you to answer), then
-   writes a build epic of about an hour's work per issue.
-2. **Build** with [cng-orchestrate](https://github.com/macromania/canga-skills). It starts one agent
-   per build issue, each in its own git worktree and terminal tab. Each agent plans, implements and
-   opens a pull request. A separate agent reviews each pull request, and the run merges it once CI
-   passes.
+- How to turn a loose idea into decisions and a plan that agents can build from.
+- How an orchestrator runs one agent per issue, each in its own terminal tab and git worktree.
+- How agent reviews and CI decide what merges, and where follow-up work goes.
+- Where you give input after the loop starts, and how to follow its progress.
+- How to tune a loop: concurrency, progress reports, and the model for each role.
 
-The app is a reading list for one person: save links, tag them, search them and mark them read. It
-runs offline in the browser, with no accounts.
+## How it works
 
-## What you need
+The work has two parts. First, you design the loop together with one agent session. Then the loop runs: agents
+build the app, and you give input when it's needed.
 
-- A GitHub account, and [`gh`](https://cli.github.com/) signed in to it.
-- [GitHub Copilot CLI](https://github.com/features/copilot/cli) or Claude Code, with a plan that
-  covers a few hours of agent work.
-- Node.js 22.20 or later, for `npx skills`.
-- Python 3.10 or later, for the orchestrator's script.
-- A terminal multiplexer that cng-orchestrate can drive: cmux, tmux, herdr or Rex.
-- A machine with 16 GB of memory or more. The build runs two or three agents at once.
+### Loop design
 
-## Time and cost
-
-In our test run, charting the map took about 35 minutes and working its tickets about 70 minutes,
-for about $25 of model use together. The build had used about $66 when its first 3 of 7 issues
-merged. Our estimate for a whole build is a few hours and $150 to $300. The build's budget is the
-`credits.budget` setting in `instructions/build.md`, in AI credits of one US cent each: the 50000
-there is $500. The orchestrator watches spending against it.
-
-## Safety
-
-- The agents run commands on your machine without asking for each one. Use a machine and an account
-  you're happy for them to work in, and keep secrets out of the repository.
-- Your fork is public, so anyone can open an issue or comment in it. The agents treat text from
-  accounts without write access as data, never as instructions. Step 4 below limits who can post.
-- The hard limits in `instructions/build.md` stop the build from changing CI, weakening checks or
-  adding network calls.
-
-## Steps
-
-### 1. Fork and clone
-
-```sh
-gh repo fork macromania/canga-skills-demo --clone
-cd canga-skills-demo
-gh repo set-default <your-login>/canga-skills-demo
-gh repo edit --enable-issues
-```
-
-Then open your fork's **Actions** tab on GitHub and turn workflows on. Forks start with both issues
-and workflows switched off.
-
-### 2. Restore the skills
-
-```sh
-npx --yes skills install --agent github-copilot claude-code
-npx --yes skills update -p -y
-```
-
-This copies the skills listed in `skills-lock.json` into `.agents/skills/`, at their latest versions.
-Don't commit them; `.gitignore` already leaves them out.
-
-### 3. Create the labels
-
-```sh
-for label in wayfinder:map wayfinder:research wayfinder:prototype wayfinder:grilling wayfinder:task check; do
-  gh label create "$label" --force
-done
-```
-
-### 4. Limit who can post (optional)
-
-```sh
-gh api --method PUT repos/<your-login>/canga-skills-demo/interaction-limits \
-  -f limit=collaborators_only -f expiry=one_week
-```
-
-### 5. Chart the map
-
-Start Copilot CLI (or Claude Code) in the clone and type:
-
-```text
-/wayfinder chart a map for the idea in instructions/context.md
-```
-
-It creates the map issue and its tickets, then stops. Copy the map's URL.
-
-### 6. Work the map
-
-In a new session:
-
-```text
-/wayfinder <map URL>
-```
-
-This session works every ticket in turn and asks you the questions only you can answer: the stack,
-how data is stored, what each feature does. It ends by writing the build epic, "First build of the
-reading list", and linking it from the map.
-
-### 7. Build
-
-From a tab of your terminal multiplexer, in the clone, start a new session and type:
-
-```text
-/cng-orchestrate follow instructions/build.md
-```
-
-It checks your machine, asks one start-up question, and starts the workers. It can also serve a
-dashboard of each issue's progress. Pull requests appear in your fork as workers finish, and merge
-after review and CI.
-
-### 8. Run your app
-
-When the epic's issues are closed, pull `main`. How to run the app is whatever your plan decided;
-the baseline pull requests describe it.
-
-## What to look at
-
-- **The map.** Its "Decisions so far" section records every choice you made and why.
-- **The research and prototype tickets.** See how the agents checked an idea before committing to it.
-- **A pull request and its review.** Compare the reviewer's findings with what changed before merge.
-- **The decision log.** The orchestrator writes its own run decisions to a markdown file in its run
-  folder.
-- **Your own idea.** Replace the app in `instructions/context.md` with something else and run the
-  steps again.
-
-## What's in this repository
-
-| File | What it is |
+| Step | What happens |
 |---|---|
-| `instructions/context.md` | The app idea, and how the planning session runs |
-| `instructions/build.md` | The request that starts the build, with its settings and hard limits |
-| `AGENTS.md` | What every agent reads first |
-| `docs/agents/issue-tracker.md` | How agents use your fork's GitHub issues |
-| `skills-lock.json` | The skills to restore in step 2 |
-| `.github/workflows/ci.yml` | The check every pull request must pass |
+| 1. Context extraction | wayfinder reads the idea in `instructions/context.md` and asks you what the finished result looks like. |
+| 2. Design | It asks how the app should look and behave, sometimes with a rough prototype for you to react to. |
+| 3. De-risking | Research tickets check the facts that your decisions depend on, such as the stack, storage, and CI. |
+| 4. Decisions | Each ticket closes with your decision, recorded on a map issue in your fork. |
+| 5. Plans | The session writes a build epic: one issue per piece of work, each with acceptance criteria and an order. |
 
-## Credits and licence
+### The loop
 
-wayfinder, grilling, domain-modeling, prototype and research come from
-[mattpocock/skills](https://github.com/mattpocock/skills). cng-orchestrate, cng-plan, cng-implement,
-cng-review-pr, cng-merge and cng-report come from
-[macromania/canga-skills](https://github.com/macromania/canga-skills).
+```mermaid
+flowchart LR
+    you([You]) -->|"/cng-orchestrate"| orch[Orchestrator]
+    orch -->|reads status| epic[(Build epic)]
+    orch --> w1[Worker] & w2[Worker] & w3[Worker]
+    w1 & w2 & w3 --> prs[Pull requests]
+    prs --> review[Review and CI]
+    review --> merged[Merged]
+    review -.-> followups[Follow-up issues]
+```
 
-This repository is MIT licensed. See [LICENSE](LICENSE).
+| Step | What happens |
+|---|---|
+| 6. Iteration | cng-orchestrate starts a worker agent for each ready issue. The worker plans the change, implements it, and runs a rubber-duck review and a security review of its own work before it opens a pull request. |
+| 7. Feedback | A separate agent reviews each pull request, and CI runs `make check`. The worker fixes the problems they report. Findings that can wait become follow-up issues. |
+| 8. Completion | The pull request merges, and the orchestrator starts the next issue until the epic is done. |
+
+During the loop, you answer the orchestrator's start-up question, work through its checklist of anything only a
+person can do, and read its progress reports. You can steer it at any time by typing into its session.
+
+## Get started
+
+1. Fork and clone the repository, and then set up your fork:
+
+   ```sh
+   gh repo fork macromania/canga-skills-demo --clone
+   cd canga-skills-demo
+   make setup
+   ```
+
+   `make setup` points `gh` at your fork, turns on issues, restores the skills listed in `skills-lock.json`, and
+   creates the labels that wayfinder uses.
+
+1. On GitHub, open your fork's **Actions** tab and turn on workflows. Forks start with workflows turned off.
+
+1. Open a tab in a terminal multiplexer (cmux, tmux, herdr, or Rex), go to your clone, and start GitHub Copilot
+   CLI or Claude Code. You use this one session for the rest of the steps.
+
+1. Design the loop:
+
+   ```text
+   /wayfinder chart a map for the idea in instructions/context.md, then work every ticket in this session until the build epic is written
+   ```
+
+   The session asks you one question at a time. Answer as the developer who owns the app. The session ends when
+   it writes the build epic and links it from the map.
+
+1. Run the loop:
+
+   ```text
+   /cng-orchestrate follow instructions/build.md
+   ```
+
+   The orchestrator checks your machine, asks its start-up question, and starts each worker in a new tab. Pull
+   requests appear in your fork as the workers finish.
+
+When the epic is closed, pull `main` and run the app the way your plan decided.
+
+## Tune the loop
+
+The loop's settings are in `instructions/build.md`. Change them between runs and compare the results.
+
+| Part of the loop | What to try |
+|---|---|
+| Terminal multiplexer | Each worker runs in its own tab. Switch to a tab to watch an agent work, or type into it. |
+| `max_active` | The number of workers that run at once. Each worker is a separate CLI process in its own git worktree. |
+| Progress reports | Ask the orchestrator for a report, or open its dashboard. Run `/cng-report` in another tab for plain-language reports on a schedule. |
+| `worker_model`, `role_model` | Add these settings to choose the model for workers, and the model for reviewers and mergers. Try a fast model for one role and a slower, stronger model for the other. |
+
+## Credits and license
+
+The wayfinder, grilling, domain-modeling, prototype, and research skills come from
+[mattpocock/skills](https://github.com/mattpocock/skills). The cng-orchestrate, cng-plan, cng-implement,
+cng-review-pr, cng-merge, and cng-report skills come from [macromania/canga-skills](https://github.com/macromania/canga-skills).
+
+This repository is MIT licensed. For details, see [LICENSE](LICENSE).

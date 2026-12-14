@@ -21,12 +21,17 @@ jobs:
           persist-credentials: false
       - name: make check
         run: |
-          if [ -e Makefile ] || [ -e makefile ] || [ -e GNUmakefile ]; then
+          if out=$(make -n check 2>&1); then
             make check
-          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            echo "::notice::No makefile yet, so there is nothing to check on main."
+          elif grep -Eq "No rule to make target .check.\." <<<"$out"; then
+            if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+              echo "::notice::No make check yet, so there is nothing to check on main."
+            else
+              echo "::error::make check doesn't exist yet. The first baseline issue creates it."
+              exit 1
+            fi
           else
-            echo "::error::make check doesn't exist yet. The first baseline issue creates it."
+            printf '%s\n' "$out"
             exit 1
           fi
 

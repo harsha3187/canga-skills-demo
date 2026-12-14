@@ -24,9 +24,10 @@ Maybe later, never in the first build: import and export, a stats page, fetching
 
 Copy this section into the map's Notes.
 
-- This map overrides wayfinder's usual rule of one ticket per session. Charting stops once the map exists. After that, the person runs `/wayfinder` on the map once, and that session works every ticket, one after another, until none is left.
+- Chart the map, then keep going in the same session: work every ticket, one after another, until none is left. This overrides wayfinder's rules to stop after charting and to resolve one ticket per session.
 - Decide the baseline before any feature: the stack, storage, how to build and run the app, linting, tests, `make check`, and any repo-local skills (under `.agents/skills`). Feature tickets wait on the stack decision.
 - `make check` runs in CI on a stock `ubuntu-latest` runner with no other setup steps, so it must install its own dependencies with tools that runner already has.
+- The `Makefile` already has the `setup`, `repo`, `skills` and `labels` targets. Keep them, and add `check` and the app's targets beside them.
 - Keep tests light: no Docker, few browser tests. The build runs on 16 GB machines with three agents at once.
 - Rule the "maybe" extras out of scope.
 - Plan only: write no app code.

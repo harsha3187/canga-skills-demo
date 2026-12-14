@@ -47,9 +47,9 @@ These work with any recent `gh`.
 
 ## Labels
 
-These labels already exist: `wayfinder:map`, `wayfinder:research`,
+`make setup` creates these labels: `wayfinder:map`, `wayfinder:research`,
 `wayfinder:prototype`, `wayfinder:grilling`, `wayfinder:task` and `check`. If one
-is missing, create it with `gh label create <name> -R <owner>/<name> --force`.
+is missing, run `make labels`.
 
 ## Wayfinding operations
 
