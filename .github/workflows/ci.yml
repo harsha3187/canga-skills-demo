@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: make check
+    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'check')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: make check
+        run: |
+          if [ -e Makefile ] || [ -e makefile ] || [ -e GNUmakefile ]; then
+            make check
+          elif [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "::notice::No makefile yet, so there is nothing to check on main."
+          else
+            echo "::error::make check doesn't exist yet. The first baseline issue creates it."
+            exit 1
+          fi
+
+  gate:
+    name: CI gate
+    needs: check
+    if: always() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'check'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Report the result of make check
+        env:
+          RESULT: ${{ needs.check.result }}
+        run: |
+          echo "make check: $RESULT"
+          [ "$RESULT" = "success" ]

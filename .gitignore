@@ -1,0 +1,38 @@
+# OS and editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# Skills restored from skills-lock.json (see AGENTS.md). Only these names are
+# ignored, so the project can still commit its own skills under .agents/skills/.
+.agents/skills/wayfinder/
+.agents/skills/grilling/
+.agents/skills/domain-modeling/
+.agents/skills/prototype/
+.agents/skills/research/
+.agents/skills/cng-orchestrate/
+.agents/skills/cng-plan/
+.agents/skills/cng-implement/
+.agents/skills/cng-review-pr/
+.agents/skills/cng-merge/
+.agents/skills/cng-report/
+
+# In .claude/skills/ the restored skills are links, so they have no trailing slash.
+.claude/skills/wayfinder
+.claude/skills/grilling
+.claude/skills/domain-modeling
+.claude/skills/prototype
+.claude/skills/research
+.claude/skills/cng-orchestrate
+.claude/skills/cng-plan
+.claude/skills/cng-implement
+.claude/skills/cng-review-pr
+.claude/skills/cng-merge
+.claude/skills/cng-report

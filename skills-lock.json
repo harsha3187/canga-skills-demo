@@ -1,0 +1,82 @@
+{
+  "skills": {
+    "cng-implement": {
+      "commit": "589f28f6d0787e9077fd895f7136fa6afeb658d8",
+      "computedHash": "c4a0c27521484e97811a852d0353d211d52bb4c065a22656142a857da5da36ed",
+      "skillPath": "skills/cng-implement/SKILL.md",
+      "source": "macromania/canga-skills",
+      "sourceType": "github"
+    },
+    "cng-merge": {
+      "commit": "589f28f6d0787e9077fd895f7136fa6afeb658d8",
+      "computedHash": "19ddd996f56fb636e3756603aeb8b5c0f8f492c4b3806f82c7f5d0b57e897143",
+      "skillPath": "skills/cng-merge/SKILL.md",
+      "source": "macromania/canga-skills",
+      "sourceType": "github"
+    },
+    "cng-orchestrate": {
+      "commit": "589f28f6d0787e9077fd895f7136fa6afeb658d8",
+      "computedHash": "8b4a4cd005c0af6d7f92b40b8cda8a7fda3b30b3df7ecae804582d776495c5d6",
+      "skillPath": "skills/cng-orchestrate/SKILL.md",
+      "source": "macromania/canga-skills",
+      "sourceType": "github"
+    },
+    "cng-plan": {
+      "commit": "589f28f6d0787e9077fd895f7136fa6afeb658d8",
+      "computedHash": "aaae0a290f929ada852a61dd8eb3d14e00fbfe41bd35de10354fc600f52f0c9c",
+      "skillPath": "skills/cng-plan/SKILL.md",
+      "source": "macromania/canga-skills",
+      "sourceType": "github"
+    },
+    "cng-report": {
+      "commit": "589f28f6d0787e9077fd895f7136fa6afeb658d8",
+      "computedHash": "c023582ebe6865dcb1a7cf0211c4404ed939d3914e9ecbdb2ce06ac997ec6caa",
+      "skillPath": "skills/cng-report/SKILL.md",
+      "source": "macromania/canga-skills",
+      "sourceType": "github"
+    },
+    "cng-review-pr": {
+      "commit": "589f28f6d0787e9077fd895f7136fa6afeb658d8",
+      "computedHash": "7ffeeff19a1521ac489e7d3910debc27ca607e58993c61289afb82446942c81f",
+      "skillPath": "skills/cng-review-pr/SKILL.md",
+      "source": "macromania/canga-skills",
+      "sourceType": "github"
+    },
+    "domain-modeling": {
+      "commit": "dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf",
+      "computedHash": "0309daaa3e5520b6a1d9c8496bb20284c478748148910730294311ee5690e364",
+      "skillPath": "skills/engineering/domain-modeling/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "grilling": {
+      "commit": "dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf",
+      "computedHash": "d5a97de4772ce8bd340be2870235fe94a0c97ec19cfb33f1d9459d59a9dbbd40",
+      "skillPath": "skills/productivity/grilling/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "prototype": {
+      "commit": "dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf",
+      "computedHash": "3401d13909707b567ebffae8759651699929ab1a4a771b71a2de9730712c6361",
+      "skillPath": "skills/engineering/prototype/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "research": {
+      "commit": "dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf",
+      "computedHash": "7662666af51f8b1672ed7d88360d4b82656da21bb7b11c49e956eeb3036b85d5",
+      "skillPath": "skills/engineering/research/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "wayfinder": {
+      "commit": "dc4eb4d7e5e8c7a6720fb10d7823984ad11b49bf",
+      "computedHash": "9cdc4c61a585c02b7b763f9961556c8404980e16d6901c1707e87ac84f67164c",
+      "skillPath": "skills/engineering/wayfinder/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
