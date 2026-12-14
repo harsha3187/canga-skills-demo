@@ -35,7 +35,7 @@ build the app, and you give input when it's needed.
 ### The loop
 
 ```mermaid
-flowchart LR
+flowchart TB
     you([You]) -->|"/cng-orchestrate"| orch[Orchestrator]
     orch -->|reads status| epic[(Build epic)]
     orch --> w1[Worker] & w2[Worker] & w3[Worker]
