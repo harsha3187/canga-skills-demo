@@ -124,7 +124,9 @@ differ. Packages install only from prebuilt wheels, never from source.
 The code depends on numpy and PyTorch. On Linux and Windows, uv takes the CPU-only PyTorch build from PyTorch's
 own index, set in `[tool.uv.sources]` in `pyproject.toml`, so CI doesn't download gigabytes of CUDA libraries.
 Keep that source when you change the torch pin. The three networks are in `src/fraud_detection/models.py`, the
-four imbalance options in `imbalance.py`, and the training loop with early stopping in `training.py`.
+four imbalance options in `imbalance.py`, and the training loop with early stopping in `training.py`. The
+autoencoder trained only on legitimate rows, its anomaly score, and the encoder classifier fine-tuned from it are
+in `autoencoder.py`.
 
 Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, which have the same columns as the
 Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
