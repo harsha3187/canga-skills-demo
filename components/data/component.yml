@@ -1,0 +1,43 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: fraud_ingest_kaggle
+display_name: Ingest Kaggle credit card fraud data (version 3)
+version: "1"
+is_deterministic: false
+description: >-
+  Downloads creditcard.csv from Kaggle dataset mlg-ulb/creditcardfraud, version 3, or copies a staged
+  upload of that same file. It checks the schema, row and fraud counts, labels, and missing or non-finite
+  values, then writes the checked CSV and a JSON report. The CSV is published only when every check passes.
+  Data: Machine Learning Group, ULB, under the Open Database License (ODbL) 1.0, with contents under the
+  Database Contents License (DbCL) 1.0. Registration as a data asset happens afterwards, from the workflow
+  driver, through fraud_detection.ingestion.registration.
+inputs:
+  source:
+    type: string
+    enum: [kaggle, staged]
+    default: kaggle
+    description: kaggle downloads version 3 anonymously; staged copies staged_csv.
+  staged_csv:
+    type: uri_file
+    optional: true
+    mode: ro_mount
+    description: The uncompressed creditcard.csv uploaded by hand. Only used when source is staged.
+outputs:
+  data:
+    type: uri_folder
+    mode: upload
+    description: Holds creditcard.csv, only when every check passed.
+  report:
+    type: uri_folder
+    mode: upload
+    description: Holds report.json, written on pass and on failure.
+code: ../../src
+environment:
+  image: mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:20261209.v2
+  conda_file: environment.yml
+command: >-
+  python -m fraud_detection.ingestion
+  --source ${{inputs.source}}
+  $[[--staged-csv ${{inputs.staged_csv}}]]
+  --data-out ${{outputs.data}}
+  --report-out ${{outputs.report}}
