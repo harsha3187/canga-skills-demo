@@ -87,8 +87,9 @@ checkpoints/
 *.pickle
 *.joblib
 # A fitted feature transform holds the means and scales of the train rows, so it
-# is part of a model. Writers stage a file as .<name>.<random>.partial in its
-# folder, then rename it, so a crash can leave one behind.
+# is part of a model. Writers stage a file as .<name>.partial or
+# .<name>.<random>.partial in its folder, then rename it, so a crash can leave
+# one behind.
 feature_transform.json
 .*.partial
 
