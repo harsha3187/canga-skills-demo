@@ -34,5 +34,8 @@ def average_precision(labels: ArrayLike, scores: ArrayLike) -> float:
     threshold_ends = np.append(np.flatnonzero(np.diff(sorted_scores)), s.size - 1)
     true_positives = np.cumsum(y[order])[threshold_ends]
     precision = true_positives / (threshold_ends + 1)
-    recall = true_positives / fraud_total
-    return float(np.sum(np.diff(recall, prepend=0.0) * precision))
+    recall_gain = np.diff(true_positives, prepend=0.0) / fraud_total
+    # Sum only the thresholds that gain recall: thresholds with only legitimate rows add nothing,
+    # but they would change NumPy's summation order and so the last bit of AP.
+    gained = recall_gain > 0
+    return float(np.sum(recall_gain[gained] * precision[gained]))

@@ -34,6 +34,17 @@ def test_large_scores_keep_their_order():
     assert average_precision([1, 0], [100.0, 90.0]) == 1.0
 
 
+def test_tying_legitimate_rows_between_fraud_rows_leaves_ap_exactly_the_same():
+    # Fraud rows stay at ranks 2, 5 and 8, so AP is (1/2 + 2/5 + 3/8) / 3 either way. Early
+    # stopping counts only a strictly higher AP, so one ranking must give one AP to the last bit.
+    labels = [0, 1, 0, 0, 1, 0, 0, 1]
+
+    distinct = average_precision(labels, [8, 7, 6, 5, 4, 3, 2, 1])
+    tied = average_precision(labels, [8, 7, 6, 6, 4, 3, 3, 1])
+
+    assert distinct == tied == pytest.approx(0.425)
+
+
 @pytest.mark.parametrize(
     ("labels", "scores", "message"),
     [
