@@ -419,49 +419,9 @@ def test_an_unwritable_report_folder_exits_2_and_leaves_no_csv(data, outs, workd
     assert list(outs["data_out"].iterdir()) == []
 
 
-# The Azure ML component definition. CI has no PyYAML, so the file keeps to a small YAML subset:
-# nested mappings, plain scalars, inline lists and `>-` folded blocks.
-
-
-def read_component_yaml(text):
-    root = {}
-    stack = [(-1, root)]
-    lines = text.splitlines()
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        index += 1
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        key, colon, value = line.strip().partition(":")
-        assert colon, f"line {index} is outside the YAML subset"
-        value = value.strip()
-        while stack[-1][0] >= indent:
-            stack.pop()
-        parent = stack[-1][1]
-        assert key not in parent, f"line {index} repeats a key"
-        if value == ">-":
-            block = []
-            while index < len(lines) and (
-                not lines[index].strip() or len(lines[index]) - len(lines[index].lstrip()) > indent
-            ):
-                block.append(lines[index].strip())
-                index += 1
-            parent[key] = " ".join(part for part in block if part)
-        elif value == "":
-            parent[key] = child = {}
-            stack.append((indent, child))
-        elif value.startswith("[") and value.endswith("]"):
-            parent[key] = [item.strip() for item in value[1:-1].split(",")]
-        else:
-            parent[key] = value.strip('"')
-    return root
-
-
 @pytest.fixture(scope="module")
-def component():
-    return read_component_yaml((COMPONENT / "component.yml").read_text(encoding="utf-8"))
+def component(read_component_yaml):
+    return read_component_yaml(COMPONENT / "component.yml")
 
 
 def test_the_component_reruns_its_checks_and_declares_no_variables_or_secrets(component):
