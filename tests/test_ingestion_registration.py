@@ -515,6 +515,10 @@ def test_the_adapter_shortens_only_its_own_workspace_paths(azure):
     assert stored(own + tail).path == STORE + "x/creditcard.csv"
     assert stored(own + tail).tags == {}
     assert stored(other + tail).path == other + tail
+    assets = AzureMLDataAssets(FakeMLClient(), None)
+    assert assets.short_uri(own + tail) == STORE + "x/creditcard.csv"
+    assert assets.short_uri(other + tail) == other + tail
+    assert assets.short_uri(STORE + "x/creditcard.csv") == STORE + "x/creditcard.csv"
 
 
 @pytest.mark.parametrize("error", [Exists("exists"), PathChanged("path")])

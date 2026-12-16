@@ -191,14 +191,25 @@ def test_reading_stops_once_there_are_more_rows_than_expected(rows, kaggle_csv):
 
 
 def test_a_line_without_breaks_stops_reading(monkeypatch, rows, kaggle_csv):
-    monkeypatch.setattr(validation, "MAX_LINE_CHARS", 1024)
+    monkeypatch.setattr(validation, "MAX_RECORD_CHARS", 1024)
     data = kaggle_csv(rows) + b"1" * 5000
 
     report = check(data)
 
     assert (
-        report.problems[-1] == f"row {ROWS + 1}: line longer than 1024 characters; reading stopped"
+        report.problems[-1]
+        == f"row {ROWS + 1}: record longer than 1024 characters; reading stopped"
     )
+    assert report.size_bytes == len(data)
+
+
+def test_a_quoted_field_over_many_short_lines_stops_reading(monkeypatch, rows, kaggle_csv):
+    monkeypatch.setattr(validation, "MAX_RECORD_CHARS", 1024)
+    data = kaggle_csv(rows[:1]) + b'"' + b"1\n" * 600 + b'"\n'
+
+    report = check(data)
+
+    assert report.problems[-1] == "row 2: record longer than 1024 characters; reading stopped"
     assert report.size_bytes == len(data)
 
 
@@ -219,7 +230,9 @@ def test_verified_copy_keeps_a_matching_copy(tmp_path):
     destination.parent.mkdir()
 
     result = verified_copy(
-        source, destination, hashlib.sha256(b"synthetic bytes").hexdigest().upper()
+        source,
+        destination,
+        pinned_sha256=hashlib.sha256(b"synthetic bytes").hexdigest().upper(),
     )
 
     assert result == destination
@@ -233,7 +246,64 @@ def test_verified_copy_leaves_nothing_on_a_mismatch(tmp_path):
     destination = tmp_path / "local" / "creditcard.csv"
     destination.parent.mkdir()
 
-    with pytest.raises(ChecksumMismatch, match="does not match the expected"):
-        verified_copy(source, destination, hashlib.sha256(b"registered").hexdigest())
+    with pytest.raises(ChecksumMismatch, match="does not match the pinned"):
+        verified_copy(source, destination, pinned_sha256=hashlib.sha256(b"registered").hexdigest())
 
     assert list(destination.parent.iterdir()) == []
+
+
+def test_verified_copy_refuses_while_no_digest_is_pinned(tmp_path):
+    source = tmp_path / "mounted.csv"
+    source.write_bytes(b"synthetic bytes")
+    destination = tmp_path / "local" / "creditcard.csv"
+    destination.parent.mkdir()
+
+    with pytest.raises(ChecksumMismatch, match="no version 3 digest is pinned"):
+        verified_copy(source, destination, pinned_sha256=None)
+
+    assert list(destination.parent.iterdir()) == []
+
+
+class _ReaderThatLetsAnotherCopyRun(io.BytesIO):
+    def __init__(self, data, other_copy):
+        super().__init__(data)
+        self._other_copy = other_copy
+
+    def read(self, size=-1):
+        chunk = super().read(size)
+        if not chunk and self._other_copy is not None:
+            other_copy, self._other_copy = self._other_copy, None
+            other_copy()
+        return chunk
+
+
+class _SourceThatLetsAnotherCopyRun:
+    """Starts a second verified_copy to the same destination just as this one finishes reading."""
+
+    name = "mounted.csv"
+
+    def __init__(self, data, other_copy):
+        self._data = data
+        self._other_copy = other_copy
+
+    def open(self, mode):
+        return _ReaderThatLetsAnotherCopyRun(self._data, self._other_copy)
+
+
+def test_verified_copy_is_not_disturbed_by_another_copy_to_the_same_destination(tmp_path):
+    registered = b"registered bytes"
+    pinned = hashlib.sha256(registered).hexdigest()
+    changed = tmp_path / "changed.csv"
+    changed.write_bytes(b"changed in storage")
+    destination = tmp_path / "local" / "creditcard.csv"
+    destination.parent.mkdir()
+
+    def other_copy():
+        with pytest.raises(ChecksumMismatch):
+            verified_copy(changed, destination, pinned_sha256=pinned)
+
+    source = _SourceThatLetsAnotherCopyRun(registered, other_copy)
+    result = verified_copy(source, destination, pinned_sha256=pinned)
+
+    assert result.read_bytes() == registered
+    assert list(destination.parent.iterdir()) == [destination]

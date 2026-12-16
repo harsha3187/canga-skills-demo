@@ -359,9 +359,11 @@ line or an unexpected error. A passing run prints lines like these:
 
 ```text
 source: kaggle (mlg-ulb/creditcardfraud/versions/3)
+license: Database: Open Database License (ODbL) 1.0, <link>; contents: Database Contents License (DbCL) 1.0, <link>
 sha256: <64 hex characters> (<size> bytes)
 rows: 284807 of 284807 expected; fraud rows: 492 of 492 expected
 duplicate rows: <n>; conflicting label groups: <n> (kept, not dropped)
+report: report.json in --report-out
 result: passed
 ```
 
@@ -381,12 +383,21 @@ trust the report alone. It reads the stored CSV again, checks it fully, and requ
 Only URIs of the form `azureml://datastores/workspaceblobstore/paths/<path>.csv` are accepted. The driver's
 token is sent only to the workspace's own storage account.
 
+Azure ML can give a job output's URI in a long form that names the workspace, such as
+`azureml://subscriptions/<id>/resourcegroups/<group>/workspaces/<name>/datastores/workspaceblobstore/paths/<path>`.
+Pass it through `AzureMLDataAssets.short_uri` first. It shortens a URI only when it names the client's own
+workspace, and returns any other URI unchanged, so registration refuses it.
+
 ### Reading the asset, for #20 and later
 
 A stored file can change after it's registered, so don't read the asset in place. Call
-`verified_copy(source, destination, sha256)` from `fraud_detection.ingestion.validation` with the SHA-256 from
-the asset's properties. It copies the file to local disk while hashing it and keeps the copy only if the hash
-matches. Then read only that copy.
+`verified_copy(source, destination)` from `fraud_detection.ingestion.validation`. It copies the file to local
+disk while hashing it, and keeps the copy only if the hash matches `KAGGLE_V3_SHA256`. Then read only that copy.
+
+It checks against the digest pinned in code, never the SHA-256 in the asset's properties. Whoever creates a
+version sets those properties. For example, someone who uploads their own file and creates `creditcardfraud`
+version 1 before the driver does can put their file's hash there, so a check against it would pass. While no
+digest is pinned, `verified_copy` refuses.
 
 ### Dataset license
 

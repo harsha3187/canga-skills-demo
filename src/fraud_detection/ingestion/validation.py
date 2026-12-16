@@ -8,20 +8,21 @@ import csv
 import hashlib
 import io
 import math
+import os
 import re
 import struct
+import tempfile
 from collections import Counter
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from fraud_detection.ingestion.source import KAGGLE_V3, ExpectedDataset
+from fraud_detection.ingestion.source import KAGGLE_V3, KAGGLE_V3_SHA256, ExpectedDataset
 
 MAX_MESSAGES = 20
-# A real row is about 500 characters. A longer line cannot be valid, and the limit keeps a file
-# without line breaks from being read into memory whole.
-MAX_LINE_CHARS = 64 * 1024
+# A real row is about 500 characters. A longer record cannot be valid, and the limit keeps a file
+# without line breaks, or one quoted field over many short lines, from being read into memory whole.
+MAX_RECORD_CHARS = 64 * 1024
 _CHUNK_BYTES = 1024 * 1024
 _NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", re.ASCII)
 _NON_FINITE = frozenset(
@@ -95,7 +96,7 @@ class _Problems:
             self.messages.append(message)
 
 
-class _LineTooLong(Exception):
+class _RecordTooLong(Exception):
     pass
 
 
@@ -103,11 +104,29 @@ class _StopReading(Exception):
     pass
 
 
-def _lines(text: io.TextIOBase) -> Iterator[str]:
-    while line := text.readline(MAX_LINE_CHARS):
-        if len(line) >= MAX_LINE_CHARS and not line.endswith(("\n", "\r")):
-            raise _LineTooLong
-        yield line
+class _Lines:
+    """Feed csv.reader one line at a time, and stop once one record passes MAX_RECORD_CHARS.
+
+    The caller sets `record_chars` back to 0 after each record that csv.reader returns.
+    """
+
+    def __init__(self, text: io.TextIOBase) -> None:
+        self._text = text
+        self.record_chars = 0
+
+    def __iter__(self) -> "_Lines":
+        return self
+
+    def __next__(self) -> str:
+        line = self._text.readline(MAX_RECORD_CHARS)
+        if not line:
+            raise StopIteration
+        self.record_chars += len(line)
+        if self.record_chars > MAX_RECORD_CHARS or (
+            len(line) >= MAX_RECORD_CHARS and not line.endswith(("\n", "\r"))
+        ):
+            raise _RecordTooLong
+        return line
 
 
 def _cell_problem(cell: str) -> str | None:
@@ -147,7 +166,8 @@ def validate_stream(stream: BinaryIO, expected: ExpectedDataset = KAGGLE_V3) -> 
     text = io.TextIOWrapper(
         io.BufferedReader(hashing), encoding="utf-8", errors="strict", newline=""
     )
-    reader = csv.reader(_lines(text), strict=True)
+    lines = _Lines(text)
+    reader = csv.reader(lines, strict=True)
     problems = _Problems()
     columns = expected.columns
     label_index = len(columns) - 1
@@ -164,7 +184,9 @@ def validate_stream(stream: BinaryIO, expected: ExpectedDataset = KAGGLE_V3) -> 
             problems.add(message)
             raise _StopReading
 
+        lines.record_chars = 0
         for row in reader:
+            lines.record_chars = 0
             rows += 1
             if rows > expected.rows:
                 problems.add(f"rows: more than the expected {expected.rows}; reading stopped")
@@ -191,9 +213,9 @@ def validate_stream(stream: BinaryIO, expected: ExpectedDataset = KAGGLE_V3) -> 
         complete = True
     except _StopReading:
         pass
-    except _LineTooLong:
+    except _RecordTooLong:
         problems.add(
-            f"row {rows + 1}: line longer than {MAX_LINE_CHARS} characters; reading stopped"
+            f"row {rows + 1}: record longer than {MAX_RECORD_CHARS} characters; reading stopped"
         )
     except UnicodeDecodeError:
         problems.add(f"row {rows + 1}: bytes are not valid UTF-8; reading stopped")
@@ -249,27 +271,38 @@ def file_sha256(path: Path) -> str:
         return stream_sha256(stream)
 
 
-def verified_copy(source: Path, destination: Path, sha256: str) -> Path:
+def verified_copy(
+    source: Path, destination: Path, *, pinned_sha256: str | None = KAGGLE_V3_SHA256
+) -> Path:
     """Copy source to destination while hashing it, and keep the copy only if its SHA-256 matches.
 
-    Consumers of the registered asset (#20 on) call this with the sha256 from the asset's
-    properties and a destination on local disk, then read only the returned copy. The checked bytes
-    and the bytes read are then the same, even if the stored blob changes later. On a mismatch
-    nothing is left at destination, and ChecksumMismatch is raised.
+    Consumers of the registered asset (#20 on) call this with a destination on local disk, then
+    read only the returned copy. The checked bytes and the bytes read are then the same, even if
+    the stored blob changes later. The digest is the one pinned in code, never the asset's own
+    properties: whoever creates a version sets those. On a mismatch, or while no digest is pinned,
+    nothing is left at destination and ChecksumMismatch is raised.
     """
-    partial = destination.with_name(f".{destination.name}.partial")
+    if pinned_sha256 is None:
+        raise ChecksumMismatch(
+            "no version 3 digest is pinned in KAGGLE_V3_SHA256 yet, so no copy can be verified"
+        )
+    # A private, uniquely named partial file, so two copies to one destination never share it.
+    handle, name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".partial", dir=destination.parent
+    )
+    partial = Path(name)
     digest = hashlib.sha256()
     try:
-        with source.open("rb") as reader, partial.open("wb") as writer:
+        with os.fdopen(handle, "wb") as writer, source.open("rb") as reader:
             while chunk := reader.read(_CHUNK_BYTES):
                 digest.update(chunk)
                 writer.write(chunk)
         actual = digest.hexdigest()
-        if actual != sha256.lower():
+        if actual != pinned_sha256.lower():
             raise ChecksumMismatch(
-                f"{source.name}: SHA-256 {actual} does not match the expected {sha256}"
+                f"{source.name}: SHA-256 {actual} does not match the pinned {pinned_sha256}"
             )
-        partial.replace(destination)
+        os.replace(partial, destination)
     finally:
         partial.unlink(missing_ok=True)
     return destination

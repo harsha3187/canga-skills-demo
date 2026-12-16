@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import shlex
+import shutil
 from pathlib import Path
 
 import pytest
@@ -336,9 +337,10 @@ def test_the_command_line_exits_0_on_a_pass_and_never_prints_a_cell(data, rows, 
         "duplicate rows: 0; conflicting label groups: 0 (kept, not dropped)",
     ]
     assert out.splitlines()[-2:] == [
-        f"report: {outs['report_out'] / REPORT_NAME}",
+        f"report: {REPORT_NAME} in --report-out",
         "result: passed",
     ]
+    assert str(outs["report_out"]) not in out
     assert err == ""
     report_text = (outs["report_out"] / REPORT_NAME).read_text()
     cells = {repr(float(row[f"V{i}"])) for row in rows for i in range(1, 29)}
@@ -404,14 +406,17 @@ def test_an_unexpected_error_prints_only_its_type(outs, capsys, monkeypatch):
     assert MARKER not in out
 
 
-def test_an_unwritable_report_folder_exits_2_and_publishes_no_csv(data, outs, capsys):
+def test_an_unwritable_report_folder_exits_2_and_leaves_no_csv(data, outs, workdir, capsys):
+    assert run("kaggle", outs, workdir, fetch=FakeFetch(data)).passed
+    (outs["data_out"] / ".creditcard.csv.partial").write_bytes(b"stale")
+    shutil.rmtree(outs["report_out"])
     outs["report_out"].write_text("a file, not a folder")
 
     code = run_cli(cli_args(outs, "--source", "kaggle"), fetch=FakeFetch(data))
 
     assert code == 2
     assert capsys.readouterr().err == "error: unexpected FileExistsError; details are hidden\n"
-    assert not (outs["data_out"] / "creditcard.csv").exists()
+    assert list(outs["data_out"].iterdir()) == []
 
 
 # The Azure ML component definition. CI has no PyYAML, so the file keeps to a small YAML subset:

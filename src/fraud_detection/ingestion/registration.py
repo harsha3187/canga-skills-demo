@@ -249,12 +249,17 @@ class AzureMLDataAssets:
         self._client = ml_client
         self._credential = credential
 
-    def _short_path(self, path: str) -> str:
-        # Azure ML returns asset paths in the long form that names the workspace. Shorten one only
-        # when it names this client's own workspace; any other stays long and fails the URI rule.
-        match = _LONG_URI.fullmatch(path)
+    def short_uri(self, uri: str) -> str:
+        """Shorten a long-form azureml:// URI that names this client's workspace.
+
+        Azure ML returns asset and job output paths in a long form that names the subscription,
+        resource group and workspace. Only one that names this client's own workspace becomes
+        `azureml://datastores/...`; any other URI is returned unchanged, and the URI rule refuses
+        it.
+        """
+        match = _LONG_URI.fullmatch(uri)
         if match is None:
-            return path
+            return uri
         scope = (
             self._client.subscription_id,
             self._client.resource_group_name,
@@ -263,14 +268,14 @@ class AzureMLDataAssets:
         if tuple(part.lower() for part in match.groups()[:3]) != tuple(
             str(part).lower() for part in scope
         ):
-            return path
+            return uri
         return f"azureml://datastores/{match.group(4)}"
 
     def _record(self, data: Any) -> AssetRecord:
         return AssetRecord(
             name=str(data.name),
             version=str(data.version),
-            path=self._short_path(str(data.path)),
+            path=self.short_uri(str(data.path)),
             asset_type=str(data.type),
             tags=dict(data.tags or {}),
             properties=dict(data.properties or {}),

@@ -5,6 +5,7 @@ Outputs from an earlier run are removed first, and each output appears under its
 once it is complete. On an unexpected error every output is removed.
 """
 
+import contextlib
 import json
 import os
 import shutil
@@ -179,13 +180,15 @@ def ingest(
     if (mode == "staged") != (staged_csv is not None):
         raise ValueError("staged_csv is required in staged mode, and only there")
 
-    data_out.mkdir(parents=True, exist_ok=True)
-    report_out.mkdir(parents=True, exist_ok=True)
     csv_path = data_out / FILE_NAME
     report_path = report_out / REPORT_NAME
     outputs = (csv_path, _partial(csv_path), report_path, _partial(report_path))
+    # Earlier outputs go first, so a folder that cannot be made below never leaves an old CSV.
     for path in outputs:
-        path.unlink(missing_ok=True)
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            path.unlink()
+    data_out.mkdir(parents=True, exist_ok=True)
+    report_out.mkdir(parents=True, exist_ok=True)
 
     temp = Path(tempfile.mkdtemp(prefix="ingest-", dir=workdir))
     try:

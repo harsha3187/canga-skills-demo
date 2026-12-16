@@ -95,7 +95,7 @@ def main(
     hidden = report["problem_count"] - len(report["problems"])
     if hidden > 0:
         print(f"error: {hidden} more problems not listed", file=sys.stderr)
-    print(f"report: {args.report_out / REPORT_NAME}")
+    print(f"report: {REPORT_NAME} in --report-out")
     print(f"result: {'passed' if result.passed else 'failed'}")
     return 0 if result.passed else 1
 
