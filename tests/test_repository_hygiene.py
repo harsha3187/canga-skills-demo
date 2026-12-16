@@ -5,10 +5,13 @@ excludes cannot make these tests pass on one machine and fail on another.
 """
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from fraud_detection.workspace.config import DEFAULT_PRIVATE_PATH, RENDER_DIR
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +24,11 @@ MUST_BE_IGNORED = (
     ".azure/config",
     ".azureml/config.json",
     ".azureml/workspace.yaml",
+    ".azureml/private.toml",
+    ".azureml/rendered/target.json",
+    "azureml/private.toml",
+    "azureml/private.local.toml",
+    "azureml/rendered/workspace.yml",
     "config.json",
     ".kaggle/access_token",
     ".kaggle/profile.yaml",
@@ -75,7 +83,18 @@ MUST_BE_COMMITTABLE = (
     "tools/uv-requirements.txt",
     "src/fraud_detection/synthetic.py",
     "tests/test_synthetic.py",
+    "azureml/workspace.toml",
+    "azureml/private.example.toml",
+    "src/fraud_detection/workspace/config.py",
 )
+
+# A subscription or tenant ID is a GUID. Only the all-zero GUID and the synthetic one used in tests
+# may appear in tracked files.
+GUID_RE = re.compile(rb"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+ALLOWED_GUIDS = {
+    b"00000000-0000-0000-0000-000000000000",
+    b"11111111-2222-3333-4444-555555555555",
+}
 
 
 def _git(*args: str, ok_codes: tuple[int, ...] = (0,)) -> str:
@@ -118,3 +137,24 @@ def test_gitignore_ignores(path):
 @pytest.mark.parametrize("path", MUST_BE_COMMITTABLE)
 def test_gitignore_does_not_ignore(path):
     assert not _ignored_by_gitignore(path)
+
+
+def test_workspace_tool_writes_private_files_where_gitignore_ignores_them():
+    paths = [DEFAULT_PRIVATE_PATH] + [
+        RENDER_DIR / name for name in ("workspace.yml", "compute.yml", "target.json")
+    ]
+    assert all(_ignored_by_gitignore(path.as_posix()) for path in paths)
+
+
+def test_no_tracked_file_holds_a_real_guid():
+    found = {}
+    for name in _git("ls-files", "-z").split("\0"):
+        path = REPO_ROOT / name
+        if not name or path.is_symlink() or not path.is_file():
+            continue
+        guids = {match.lower() for match in GUID_RE.findall(path.read_bytes())} - ALLOWED_GUIDS
+        if guids:
+            found[name] = len(guids)
+
+    # Only file names and counts are reported, never the GUIDs themselves.
+    assert found == {}

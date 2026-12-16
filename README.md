@@ -130,6 +130,147 @@ Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, whi
 Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
 `tests/test_repository_hygiene.py` fails if one of them would be committed.
 
+## Prepare the Azure ML workspace configuration
+
+Phase 1 runs in its own Azure ML workspace. This repo holds the plan for it. Nothing here signs in to Azure or
+creates anything; #18 does that after approval.
+
+- `azureml/workspace.toml` is committed. It sets the region order, the CPU cluster (0 to 4 `Standard_D8s_v3`
+  nodes), the job limits, the demo endpoint, the role grants and the cost allowances. The tool rejects values
+  outside the approved limits. For example, a GPU size fails, because a GPU needs separate approval.
+- `.azureml/private.toml` is ignored by Git. It names the subscription, resource group and workspace, and holds
+  the results of the read-only checks. Start from the template, then replace every `<...>` value:
+
+```sh
+mkdir -p .azureml && cp azureml/private.example.toml .azureml/private.toml
+```
+
+The project isn't installed as a package, so the commands add `src` to `PYTHONPATH`:
+
+```sh
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace validate
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace render
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace estimate
+```
+
+| Command | What it does |
+|---|---|
+| `validate` | Checks both files and picks the region. Output says private values are set, never what they are. |
+| `render` | Writes `workspace.yml`, `compute.yml` and `target.json` to `.azureml/rendered/`, for the chosen region only. |
+| `estimate` | Prices the plan with public list prices. `--region westus3 --what-if` prices another region as a what-if. |
+
+The tool refuses a private file or an output folder that Git could commit, such as a copy at the repo root.
+
+### How the region is chosen
+
+East US 2 is tried first, then any `fallback_regions` in order. The first region whose checks pass is chosen. A
+region is skipped when policy blocks it, when Azure ML doesn't offer `Standard_D8s_v3` there, or when fewer than 32
+cores are free (4 nodes × 8 cores) in the DSv3 family or the regional total. For example, if East US 2 has 24 free
+DSv3 cores, it is skipped and the next region is tried.
+
+- A region with no `[checks.<region>]` table stops the walk as **pending**, so a later region never wins by
+  accident.
+- Checks more than 7 days old count as not checked, because quota and policy change. For example, checks
+  recorded on 1 March still count on 8 March, and the region is pending again on 9 March. A `checked_on` date in
+  the future is also pending.
+- When every region is skipped, the answer is **stop**. Nothing else is tried instead, such as a GPU or a smaller
+  size.
+- Gaps for the endpoint (8 DSv2 cores with Azure ML's upgrade reserve, and 40 regional cores while the cluster is
+  full) don't block the choice. They are printed as open items for #28.
+
+### The read-only checks, for #18
+
+Run these for each candidate region and record the results in `[checks.<region>]`. Free cores are the limit
+minus the current value in the usages output. Each table also records `target`, which `validate` prints for each
+candidate region, such as `checks target for eastus2: 3f2a…`. It changes when the subscription, resource group,
+workspace name or committed settings change. For example, if you rename the resource group after recording the
+checks, the region is pending again until you run the checks again and record the new target.
+
+```sh
+az account show --subscription "$SUBSCRIPTION_ID" --query "{name:name, state:state}"
+az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/usages?api-version=2025-04-01"
+az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/vmSizes?api-version=2025-04-01"
+az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, overrides:overrides, selectors:resourceSelectors, notScopes:notScopes}"
+az policy exemption list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn, selectors:resourceSelectors}"
+az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
+```
+
+| Field | Where it comes from |
+|---|---|
+| `target` | The line `validate` prints for the region |
+| `checked_on` | The date you ran them, such as `2026-03-01` |
+| `family_cores_free` | "Standard DSv3 Family Cluster Dedicated vCPUs" in the usages output |
+| `regional_cores_free` | "Total Cluster Dedicated Regional vCPUs" in the usages output |
+| `hosting_family_cores_free` | "Standard DSv2 Family Cluster Dedicated vCPUs" in the usages output |
+| `size_supported` | `Standard_D8s_v3` is listed in the vmSizes output |
+| `policy_permitted` | No enforced assignment denies the region, the tags the plan sets, or a resource the plan creates. See below. |
+
+To set `policy_permitted`, read each assignment's definition with the last command, setting `DEFINITION_ID` to
+its `definition`. An initiative lists its policies under `policies`; read each of those too. The effect is often a
+parameter, so read the assignment's `parameters` as well, and its `overrides`, which can turn any effect into
+deny. Look for deny effects on:
+
+- locations. For example, an "Allowed locations" assignment whose list doesn't include `eastus2` blocks East US 2.
+- tags, such as a required tag the plan doesn't set.
+- the resources the workspace creates: the workspace, its storage account, key vault, container registry,
+  Application Insights and Log Analytics workspace, and the compute cluster.
+- the container registry's admin user, which Azure ML may turn on.
+
+An assignment applies only when its `scope` is the subscription (`/subscriptions/<the subscription>`) or a
+management group above it; `--disable-scope-strict-match` also lists assignments on other resource groups, which
+don't touch the new one. One whose `selectors` plainly leave out the region, or every resource the plan creates,
+doesn't apply there either. For example, a deny whose location selector is `in` only `westus3` doesn't block East
+US 2. Don't count on `notScopes` to leave out the new resource group; treat the assignment as applying. An
+assignment with `enforcement` set to `DoNotEnforce` doesn't block. An exemption clears a deny only when all of
+these hold:
+
+- its `assignment` is the denying assignment's `id`, exactly;
+- its `id` starts with `/subscriptions/<the subscription>/providers/` or names a management group above the
+  subscription. `--disable-scope-strict-match` also lists exemptions on other resource groups, which don't cover
+  the new one;
+- `policies` is empty or names the denying policy inside an initiative;
+- `expires` is empty or later than the day #18 creates the workspace;
+- `selectors` is empty. Selectors limit an exemption to some locations or resource types, so treat one with
+  selectors as not clearing the deny.
+
+For example, an exemption for "Allowed locations" on another team's resource group doesn't let East US 2 through,
+and neither does a subscription exemption whose selectors name only `westus3`. `--disable-scope-strict-match`
+includes assignments and exemptions inherited from management groups. If you can't tell, leave the region's table
+out, so the region stays pending.
+
+Azure ML quota is separate from VM quota, so check the Azure ML usages, not `az vm list-usage`. Quota is a limit,
+not a promise: a region can still run out of nodes, so #18 checks again just before it creates anything.
+
+### Applying the files, for #18
+
+After approval, #18 applies the rendered files with the values from `target.json`, so they go to the subscription
+that was checked. The workspace name comes from `workspace.yml`:
+
+```sh
+az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP"
+az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+```
+
+Before that, #18 checks that `workspace.yml`, `compute.yml` and `target.json` show the same fingerprint as the
+approved estimate. The fingerprint covers the settings, the private values and the region, and also the files
+`render` writes and the meters `estimate` prices. So a different fingerprint means the files and the estimate came
+from different plans or different code, for example a new meter added after the estimate. Render and estimate
+again.
+
+`workspace.yml` sets `allow_roleassignment_on_rg: true`. It's Azure ML's default, written out so it's approved on
+purpose (D-17): the workspace's managed identity gets the Azure AI Administrator role on its own resource group.
+That's one reason the resource group holds this workspace only.
+
+### The estimate
+
+`estimate` prints a subtotal for the usage it models: 34 one-hour training runs plus 5 idle minutes after each and
+6 hours of overhead, the cluster's load balancer and a public IP address for 30 days, 2 hours of one
+`Standard_DS3_v2` endpoint, 10 GB of blob storage, the container registry for 30 days, and 5 GB of data out. The
+public IP is an allowance: Learn's cost page names the load balancer but not the IP, so the estimate leans high. It
+lists what it leaves out, such as Key Vault operations and log ingestion. It uses public list prices, so an MCAPS
+subscription may be billed differently. The output names the region and a fingerprint of the plan, so keep it
+private and don't paste it into GitHub.
+
 ## Tune the loop
 
 The loop's settings are in `instructions/build.md`. Change them between runs and compare the results.

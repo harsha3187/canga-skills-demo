@@ -1,0 +1,71 @@
+# Shared, non-secret settings for the dedicated Azure ML workspace (#17).
+#
+# Private values (subscription, resource group, workspace name and the read-only check results) go
+# in .azureml/private.toml, which Git ignores; start from azureml/private.example.toml.
+# `python -m fraud_detection.workspace validate` checks both files. The limits below come from
+# Decisions #9 and #14; changing one needs a new decision, so the validator rejects other values.
+
+[regions]
+# Candidate regions in order. East US 2 must stay first (Decision #14).
+preference = ["eastus2"]
+
+[workspace]
+display_name = "Fraud detection (Phase 1)"
+description = "Dedicated workspace for the credit card fraud detection demo. Delete after the demo."
+hbi_workspace = false
+
+[workspace.tags]
+project = "fraud-detection"
+phase = "1"
+cleanup = "after-demo"
+
+[compute]
+# One CPU cluster: 0 to 4 eight-core nodes, scaled to zero after five idle minutes.
+# There is no GPU or other-size fallback; a GPU needs separate approval (Decision #9).
+name = "cpu-d8s-v3"
+size = "Standard_D8s_v3"
+tier = "dedicated"
+min_instances = 0
+max_instances = 4
+idle_time_before_scale_down = 300
+ssh_public_access_enabled = false
+identity = "system_assigned"
+
+[jobs]
+# Limits that the cluster cannot enforce by itself; the pipelines (#25) apply them per job.
+nodes_per_job = 1
+max_concurrent_jobs = 4
+max_run_minutes = 60
+planned_runs = 34
+training_node_hours = 34
+
+[hosting]
+# One demo replica on a managed online endpoint, deleted within two hours (#28).
+instance_type = "Standard_DS3_v2"
+instance_count = 1
+max_hours = 2
+
+# Role assignments for the cluster's managed identity, granted in #18. Only data-plane roles on
+# resources the workspace owns are allowed.
+[[roles]]
+principal = "compute_identity"
+role = "Storage Blob Data Contributor"
+scope = "workspace_storage_account"
+when = "after_workspace_created"
+
+[[roles]]
+# Azure ML creates the workspace's container registry on the first image build.
+principal = "compute_identity"
+role = "AcrPull"
+scope = "workspace_container_registry"
+when = "after_registry_created"
+
+[estimate]
+# Allowances for costs that the 34 node-hours leave out. `estimate` prices them with public list
+# prices; the result stays private.
+currency = "USD"
+overhead_node_hours = 6
+days = 30
+storage_gb = 10
+egress_gb = 5
+registry_sku = "Standard"
