@@ -4,6 +4,7 @@ The private values are synthetic. Every failure message and CLI output is checke
 change that prints a private value fails here.
 """
 
+import datetime as dt
 import json
 import os
 import stat
@@ -31,13 +32,15 @@ SETTINGS = REPO_ROOT / "azureml" / "workspace.toml"
 TEMPLATE = REPO_ROOT / "azureml" / "private.example.toml"
 
 SUB = "11111111-2222-3333-4444-555555555555"
+OTHER_SUB = "00000000-0000-0000-0000-000000000000"
 RG = "rg-synthetic-fraud-demo"
 WS = "mlw-synthetic-fraud-demo"
 PRIVATE_VALUES = (SUB, RG, WS)
 HEAD = f'subscription_id = "{SUB}"\nresource_group = "{RG}"\nworkspace_name = "{WS}"\n'
 
 PASSING = {
-    "checked_on": "2026-01-31",
+    "subscription_id": f'"{SUB}"',
+    "checked_on": config.today().isoformat(),
     "policy_permitted": True,
     "size_supported": True,
     "family_cores_free": 32,
@@ -136,11 +139,13 @@ def test_template_must_be_filled_in(tmp_path, settings):
         (HEAD.replace(WS, "ws"), "", "workspace_name must be"),
         (HEAD, 'fallback_regions = ["eastus2"]\n', "repeats a region"),
         (HEAD, 'fallback_regions = ["East US"]\n', "Azure region names"),
-        (HEAD, _check("westus3"), "westus3, which is not a candidate region"),
+        (HEAD, _check("westus3"), r"not a candidate \(name not shown\)"),
+        (HEAD, _check("eastus2", subscription_id=f'"{OTHER_SUB}"'), "run the checks again"),
         (HEAD, _check("eastus2", checked_on="2026-01-31T10:00:00"), "must be a date"),
         (HEAD, _check("eastus2", family_cores_free=-1), "family_cores_free must be from 0"),
         (HEAD, _check("eastus2", policy_permitted='"yes"'), "must be true or false"),
-        (HEAD, f'note = "{SUB}"\n', "unknown key note"),
+        (HEAD, f'note = "{SUB}"\n', r"unknown key \(name not shown\)"),
+        (HEAD, f"{WS.replace('-', '_')} = 1\n", r"unknown key \(name not shown\)"),
         (HEAD, f'"{SUB}" = 1\n', r"unknown key \(name not shown\)"),
         (HEAD, f'broken = "{SUB}\n', "not valid TOML near line 4"),
     ],
@@ -152,7 +157,8 @@ def test_private_problems_name_the_field_never_the_value(tmp_path, settings, hea
         load_private(path, settings)
 
     _assert_private_values_hidden(str(info.value))
-    assert "not-a-guid" not in str(info.value)
+    for value in ("not-a-guid", "westus3", OTHER_SUB, WS.replace("-", "_")):
+        assert value not in str(info.value)
     assert info.value.__cause__ is None
 
 
@@ -214,6 +220,45 @@ def test_rejected_region_is_explained_and_hosting_gaps_are_open_items(tmp_path, 
     assert len(choice.open_items) == 2
     assert "standardDSv2Family has 4 free cores in westus3, 8 needed" in choice.open_items[0]
     assert "40 regional vCPUs are needed" in choice.open_items[1]
+
+
+CHECKED = dt.date(2026, 1, 31)
+
+
+@pytest.mark.parametrize(
+    ("checks", "on", "status", "note"),
+    [
+        ((_check("eastus2", checked_on=CHECKED),), CHECKED + dt.timedelta(days=7), "chosen", ""),
+        (
+            (_check("eastus2", checked_on=CHECKED),),
+            CHECKED + dt.timedelta(days=8),
+            "pending",
+            "eastus2: checked 8 days ago, more than 7",
+        ),
+        (
+            (_check("eastus2", checked_on=CHECKED),),
+            CHECKED - dt.timedelta(days=1),
+            "pending",
+            "eastus2: checked_on is in the future",
+        ),
+        (
+            (
+                _check("eastus2", checked_on=CHECKED - dt.timedelta(days=30), size_supported=False),
+                _check("westus3", checked_on=CHECKED),
+            ),
+            CHECKED,
+            "pending",
+            "eastus2: checked 30 days ago",
+        ),
+    ],
+)
+def test_old_or_future_checks_count_as_not_checked(tmp_path, settings, checks, on, status, note):
+    private = load_private(_private(tmp_path, *checks, fallbacks=("westus3",)), settings)
+
+    choice = choose_region(settings, private, on)
+
+    assert choice.status == status
+    assert note in " ".join(choice.notes)
 
 
 def _git(cwd, *args):
@@ -306,6 +351,7 @@ def test_render_is_deterministic_and_matches_the_approved_cluster(tmp_path, sett
         RG,
         "eastus2",
     )
+    assert workspace["allow_roleassignment_on_rg"] is True
     compute = json.loads(specs["compute.yml"].partition("\n")[2])
     assert {key: compute[key] for key in ("size", "tier", "min_instances", "max_instances")} == {
         "size": "Standard_D8s_v3",
@@ -351,6 +397,29 @@ def test_write_specs_writes_owner_only_files_to_ignored_paths(repo, tmp_path, se
     with pytest.raises(ConfigError, match="Git could commit"):
         write_specs(specs, repo / "rendered")
     assert not (repo / "rendered").exists()
+
+
+def test_failed_rewrite_keeps_the_previous_files(repo, tmp_path, settings, monkeypatch):
+    private, choice = _chosen(tmp_path, settings)
+    specs = render_specs(settings, private, choice)
+    out_dir = repo / ".azureml" / "rendered"
+    write_specs(specs, out_dir)
+    newer = {name: text.replace("eastus2", "westus3") for name, text in specs.items()}
+    real_open = os.open
+    staged = []
+
+    def open_failing_on_the_third_file(path, *args):
+        if str(path).endswith(".partial"):
+            staged.append(path)
+            if len(staged) == 3:
+                raise OSError("disk full")
+        return real_open(path, *args)
+
+    monkeypatch.setattr(os, "open", open_failing_on_the_third_file)
+    with pytest.raises(OSError, match="disk full"):
+        write_specs(newer, out_dir)
+
+    assert {path.name: path.read_text(encoding="utf-8") for path in out_dir.iterdir()} == specs
 
 
 def _run(capsys, *argv, fetch=None):

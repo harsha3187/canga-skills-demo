@@ -15,8 +15,10 @@ workspace_name = "<new workspace name>"
 # fallback_regions = ["<region>"]
 
 # Results of the read-only checks in #18, one table per region; see the README. A region with no
-# table counts as "not checked yet", and no later region is chosen until it is checked.
+# table, or with checks more than 7 days old, counts as "not checked yet", and no later region is
+# chosen until it is checked. subscription_id must be the same GUID as at the top of this file.
 # [checks.eastus2]
+# subscription_id = "<the same subscription GUID>"
 # checked_on = 2026-01-31
 # policy_permitted = true
 # size_supported = true

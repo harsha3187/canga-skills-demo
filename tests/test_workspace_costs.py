@@ -64,15 +64,18 @@ def test_estimate_prices_each_line_from_its_own_meter(settings, prices, syntheti
     assert [line.category for line in lines] == [
         "compute",
         "compute",
+        "compute",
         "hosting",
         "storage",
         "storage",
         "data",
     ]
     assert [line.quantity for line in lines] == pytest.approx(
-        [34 + 34 * 300 / 3600 + 6, 30 * 24, 2, 10, 30, 5]
+        [34 + 34 * 300 / 3600 + 6, 30 * 24, 30 * 24, 2, 10, 30, 5]
     )
-    assert [line.unit_price for line in lines] == pytest.approx([1.0, 0.01, 0.5, 0.02, 0.1, 0.08])
+    assert [line.unit_price for line in lines] == pytest.approx(
+        [1.0, 0.01, 0.005, 0.5, 0.02, 0.1, 0.08]
+    )
     assert estimate.subtotal == pytest.approx(synthetic_subtotal)
 
 

@@ -36,6 +36,7 @@ def _regional_items(region):
     registry = "Container Registry"
     blob = "General Block Blob v2"
     egress = ("Bandwidth", region, "Rtn Preference: MGN", "Standard", "Standard Data Transfer Out")
+    ip = ("Virtual Network", region, "IP Addresses")
     return [
         _item(vm, region, dsv3, "D8s v3", "D8s v3", "1 Hour", 1.0, **d8),
         _item(vm, region, f"{dsv3} Windows", "D8s v3", "D8s v3", "1 Hour", 2.0, **d8),
@@ -44,6 +45,8 @@ def _regional_items(region):
         _item(vm, region, dsv3, "D8s v3", "D8s v3", "1 Hour", 5000.0, kind="Reservation", **d8),
         _item(vm, region, dsv2, "DS3 v2", "DS3 v2", "1 Hour", 0.5, **ds3),
         _item(vm, region, f"{dsv2} Windows", "DS3 v2", "DS3 v2", "1 Hour", 0.9, **ds3),
+        _item(*ip, "Standard", "Standard IPv4 Static Public IP", "1 Hour", 0.005),
+        _item(*ip, "Basic", "Basic IPv4 Dynamic Public IP", "1 Hour", 0.004),
         _item("Storage", region, blob, "Hot LRS", "Hot LRS Data Stored", "1 GB/Month", 0.02),
         _item(
             "Storage", region, blob, "Hot LRS", "Hot LRS Data Stored", "1 GB/Month", 0.019, tier=50
@@ -68,9 +71,9 @@ def synthetic_catalog(regions=("eastus2",)):
 
 
 # With the catalog above, the committed settings cost, in synthetic dollars:
-# training 42.8333 h x 1.0 + load balancer 720 h x 0.01 + hosting 2 h x 0.5
-# + storage 10 GB-months x 0.02 + registry 30 days x 0.1 + egress 5 GB x 0.08.
-SYNTHETIC_SUBTOTAL = 42.8333333333 + 7.2 + 1.0 + 0.2 + 3.0 + 0.4
+# training 42.8333 h x 1.0 + load balancer 720 h x 0.01 + public IP 720 h x 0.005
+# + hosting 2 h x 0.5 + storage 10 GB-months x 0.02 + registry 30 days x 0.1 + egress 5 GB x 0.08.
+SYNTHETIC_SUBTOTAL = 42.8333333333 + 7.2 + 3.6 + 1.0 + 0.2 + 3.0 + 0.4
 
 
 class FakePrices:

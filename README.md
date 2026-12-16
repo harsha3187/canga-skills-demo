@@ -164,6 +164,9 @@ DSv3 cores, it is skipped and the next region is tried.
 
 - A region with no `[checks.<region>]` table stops the walk as **pending**, so a later region never wins by
   accident.
+- Checks more than 7 days old count as not checked, because quota and policy change. For example, checks
+  recorded on 1 March still count on 8 March, and the region is pending again on 9 March. A `checked_on` date in
+  the future is also pending.
 - When every region is skipped, the answer is **stop**. Nothing else is tried instead, such as a GPU or a smaller
   size.
 - Gaps for the endpoint (8 DSv2 cores with Azure ML's upgrade reserve, and 40 regional cores while the cluster is
@@ -172,35 +175,73 @@ DSv3 cores, it is skipped and the next region is tried.
 ### The read-only checks, for #18
 
 Run these for each candidate region and record the results in `[checks.<region>]`. Free cores are the limit
-minus the current value in the usages output.
+minus the current value in the usages output. Each table also records `subscription_id`, the subscription the
+checks ran in. It must match the one at the top of the file, so checks from another subscription can't be reused
+by mistake.
 
 ```sh
 az account show --subscription "$SUBSCRIPTION_ID" --query "{name:name, state:state}"
 az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/usages?api-version=2025-04-01"
 az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/vmSizes?api-version=2025-04-01"
-az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{name:displayName, scope:scope}"
+az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, notScopes:notScopes}"
+az policy exemption list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{name:displayName, assignment:policyAssignmentId, category:exemptionCategory, expires:expiresOn}"
+az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
 ```
 
 | Field | Where it comes from |
 |---|---|
+| `subscription_id` | The subscription the commands above ran in |
+| `checked_on` | The date you ran them, such as `2026-03-01` |
 | `family_cores_free` | "Standard DSv3 Family Cluster Dedicated vCPUs" in the usages output |
 | `regional_cores_free` | "Total Cluster Dedicated Regional vCPUs" in the usages output |
 | `hosting_family_cores_free` | "Standard DSv2 Family Cluster Dedicated vCPUs" in the usages output |
 | `size_supported` | `Standard_D8s_v3` is listed in the vmSizes output |
-| `policy_permitted` | No assignment denies the region or the resource types, or requires tags the plan doesn't set. `--disable-scope-strict-match` includes assignments inherited from management groups. |
+| `policy_permitted` | No enforced assignment denies the region, the tags the plan sets, or a resource the plan creates. See below. |
+
+To set `policy_permitted`, read each assignment's definition with the last command, setting `DEFINITION_ID` to
+its `definition`. An initiative lists its policies under `policies`; read each of those too. The effect is often a
+parameter, so read the assignment's `parameters` as well. Look for deny effects on:
+
+- locations. For example, an "Allowed locations" assignment whose list doesn't include `eastus2` blocks East US 2.
+- tags, such as a required tag the plan doesn't set.
+- the resources the workspace creates: the workspace, its storage account, key vault, container registry,
+  Application Insights and Log Analytics workspace, and the compute cluster.
+- the container registry's admin user, which Azure ML may turn on.
+
+An assignment with `enforcement` set to `DoNotEnforce`, or one covered by an exemption, doesn't block.
+`--disable-scope-strict-match` includes assignments and exemptions inherited from management groups. If you can't
+tell, leave the region's table out, so the region stays pending.
 
 Azure ML quota is separate from VM quota, so check the Azure ML usages, not `az vm list-usage`. Quota is a limit,
-not a promise: a region can still run out of nodes, so #18 checks again just before it creates anything. After
-approval, #18 passes `--subscription`, `--resource-group` and `--workspace-name` from `target.json` to `az ml`, so
-the files go to the subscription that was checked.
+not a promise: a region can still run out of nodes, so #18 checks again just before it creates anything.
+
+### Applying the files, for #18
+
+After approval, #18 applies the rendered files with the values from `target.json`, so they go to the subscription
+that was checked. The workspace name comes from `workspace.yml`:
+
+```sh
+az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP"
+az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+```
+
+Before that, #18 checks that `workspace.yml`, `compute.yml` and `target.json` show the same fingerprint as the
+approved estimate. A different fingerprint means the files and the estimate came from different plans, so render
+and estimate again.
+
+`workspace.yml` sets `allow_roleassignment_on_rg: true`. It's Azure ML's default, written out so it's approved on
+purpose (D-17): the workspace's managed identity gets the Azure AI Administrator role on its own resource group.
+That's one reason the resource group holds this workspace only.
 
 ### The estimate
 
 `estimate` prints a subtotal for the usage it models: 34 one-hour training runs plus 5 idle minutes after each and
-6 hours of overhead, the cluster's load balancer for 30 days, 2 hours of one `Standard_DS3_v2` endpoint, 10 GB of
-blob storage, the container registry for 30 days, and 5 GB of data out. It lists what it leaves out, such as Key
-Vault operations and log ingestion. It uses public list prices, so an MCAPS subscription may be billed differently.
-The output names the region and a fingerprint of the plan, so keep it private and don't paste it into GitHub.
+6 hours of overhead, the cluster's load balancer and a public IP address for 30 days, 2 hours of one
+`Standard_DS3_v2` endpoint, 10 GB of blob storage, the container registry for 30 days, and 5 GB of data out. The
+public IP is an allowance: Learn's cost page names the load balancer but not the IP, so the estimate leans high. It
+lists what it leaves out, such as Key Vault operations and log ingestion. It uses public list prices, so an MCAPS
+subscription may be billed differently. The output names the region and a fingerprint of the plan, so keep it
+private and don't paste it into GitHub.
 
 ## Tune the loop
 

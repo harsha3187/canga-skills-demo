@@ -48,6 +48,9 @@ def render_specs(
         "display_name": workspace.display_name,
         "description": workspace.description,
         "hbi_workspace": workspace.hbi_workspace,
+        # Azure ML's default, written out so it is approved knowingly (D-17): the workspace
+        # identity gets the Azure AI Administrator role on its dedicated resource group.
+        "allow_roleassignment_on_rg": True,
         "tags": dict(sorted(workspace.tags.items())),
     }
     compute_spec = {
@@ -78,15 +81,28 @@ def render_specs(
 
 
 def write_specs(specs: dict[str, str], out_dir: Path) -> list[Path]:
-    """Write the files, readable only by their owner, after checking that Git ignores each one."""
+    """Write the files, readable only by their owner, after checking that Git ignores each one.
+
+    Every file is staged first and only then moved into place, so a failed write leaves the
+    previous set of files as it was. Each file carries the plan's fingerprint, so a mixed set can
+    still be spotted.
+    """
     paths = [out_dir / name for name in sorted(specs)]
-    for path in paths:
+    staged = {path: path.with_name(f".{path.name}.partial") for path in paths}
+    for path in [*paths, *staged.values()]:
         ensure_git_ignored(path, "rendered file")
     out_dir.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    for path in paths:
-        descriptor = os.open(path, flags, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(specs[path.name])
-        path.chmod(0o600)
+    try:
+        for path, partial in staged.items():
+            descriptor = os.open(partial, flags, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(specs[path.name])
+            partial.chmod(0o600)
+    except BaseException:
+        for partial in staged.values():
+            partial.unlink(missing_ok=True)
+        raise
+    for path, partial in staged.items():
+        os.replace(partial, path)
     return paths

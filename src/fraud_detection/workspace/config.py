@@ -35,6 +35,8 @@ MAX_NODES = 4
 IDLE_SECONDS = 300
 MAX_RUN_MINUTES = 60
 MAX_HOSTING_HOURS = 2
+# Quota and policy change, so recorded checks older than this count as not checked.
+MAX_CHECK_AGE_DAYS = 7
 
 ALLOWED_GRANTS = (
     ("Storage Blob Data Reader", "workspace_storage_account"),
@@ -180,12 +182,17 @@ class RegionChoice:
 class _Table:
     """Read typed values from one TOML table, collecting problems instead of stopping at the first.
 
-    Messages never include a value, so the same reader is safe for the private file.
+    Messages never include a value, so the same reader is safe for the private file. With
+    `hide_keys`, unknown key names aren't shown either, because a mistyped line in the private file
+    can put a private value where a key belongs.
     """
 
-    def __init__(self, data: Any, where: str, problems: list[str]) -> None:
+    def __init__(
+        self, data: Any, where: str, problems: list[str], *, hide_keys: bool = False
+    ) -> None:
         self.where = where
         self.problems = problems
+        self.hide_keys = hide_keys
         self.data: dict[str, Any] = data if isinstance(data, dict) else {}
         self.used: set[str] = set()
         if not isinstance(data, dict):
@@ -296,12 +303,16 @@ class _Table:
         value = self._value(key, optional)
         if value is _MISSING:
             return None
-        return _Table(value, f"{self.where}.{key}", self.problems)
+        return _Table(value, f"{self.where}.{key}", self.problems, hide_keys=self.hide_keys)
 
     def finish(self) -> None:
         for key in self.data:
             if key not in self.used:
-                shown = key if _SHOWN_KEY_RE.fullmatch(key) else "(name not shown)"
+                shown = (
+                    key
+                    if not self.hide_keys and _SHOWN_KEY_RE.fullmatch(key)
+                    else "(name not shown)"
+                )
                 self.problems.append(f"{self.where} has an unknown key {shown}")
 
 
@@ -502,7 +513,7 @@ def load_private(path: Path, settings: Settings) -> PrivateConfig:
     """Load the private file after checking that Git ignores it."""
     ensure_git_ignored(path, "private file")
     problems: list[str] = []
-    root = _Table(_read_toml(path, "private"), "private", problems)
+    root = _Table(_read_toml(path, "private"), "private", problems, hide_keys=True)
 
     subscription_id = root.text("subscription_id", "a subscription GUID", GUID_RE)
     if subscription_id is not None and not subscription_id.strip("0-"):
@@ -523,7 +534,9 @@ def load_private(path: Path, settings: Settings) -> PrivateConfig:
         root.fail("fallback_regions", "repeats a region from the committed preference")
         fallbacks = None
     candidates = settings.region_preference + (fallbacks or ())
-    checks = _read_checks(root.table("checks", optional=True), candidates, problems)
+    checks = _read_checks(
+        root.table("checks", optional=True), candidates, subscription_id, problems
+    )
     root.finish()
 
     if problems:
@@ -532,22 +545,38 @@ def load_private(path: Path, settings: Settings) -> PrivateConfig:
 
 
 def _read_checks(
-    table: _Table | None, candidates: tuple[str, ...], problems: list[str]
+    table: _Table | None,
+    candidates: tuple[str, ...],
+    subscription_id: str | None,
+    problems: list[str],
 ) -> dict[str, RegionCheck]:
+    """Read one table per region. Each must name the subscription it was checked in."""
     checks: dict[str, RegionCheck] = {}
     if table is None:
         return checks
     for region in list(table.data):
-        if not REGION_RE.fullmatch(region) or region not in candidates:
-            shown = region if REGION_RE.fullmatch(region) else "(name not shown)"
+        if region not in candidates:
             problems.append(
-                f"{table.where} has a table for {shown}, which is not a candidate region"
+                f"{table.where} has a table for a region that is not a candidate (name not"
+                " shown); candidates are the committed preference and fallback_regions"
             )
             table.used.add(region)
             continue
         entry = table.table(region)
         if entry is None:
             continue
+        checked_in = entry.text("subscription_id", "a subscription GUID", GUID_RE)
+        if (
+            checked_in is not None
+            and subscription_id is not None
+            and checked_in.lower() != subscription_id.lower()
+        ):
+            entry.fail(
+                "subscription_id",
+                "is not the subscription_id at the top of the file; run the checks again in"
+                " that subscription",
+            )
+            checked_in = None
         checked_on = _read_date(entry, "checked_on")
         policy = entry.flag("policy_permitted")
         supported = entry.flag("size_supported")
@@ -556,7 +585,7 @@ def _read_checks(
         hosting = entry.integer("hosting_family_cores_free", 0, 1_000_000)
         entry.finish()
         values = (checked_on, policy, supported, family, regional, hosting)
-        if all(value is not None for value in values):
+        if checked_in is not None and all(value is not None for value in values):
             checks[region] = RegionCheck(*values)
     table.finish()
     return checks
@@ -654,13 +683,22 @@ def hosting_cores_needed(settings: Settings) -> int:
     return instances * settings.hosting.cores_per_instance
 
 
-def choose_region(settings: Settings, private: PrivateConfig) -> RegionChoice:
+def today() -> dt.date:
+    """Today's local date, the calendar people use when they record `checked_on`."""
+    return dt.date.today()
+
+
+def choose_region(
+    settings: Settings, private: PrivateConfig, on: dt.date | None = None
+) -> RegionChoice:
     """Pick the first candidate with permitted capacity, in order, East US 2 first.
 
-    A candidate with no recorded check stops the walk as "pending", so a later region is chosen
-    only when every earlier one was checked and rejected. Training capacity decides; hosting gaps
-    become open items. When nothing qualifies the answer is "stop", never another size.
+    A candidate with no recorded check, or a check more than MAX_CHECK_AGE_DAYS old on `on`
+    (default today), stops the walk as "pending", so a later region is chosen only when every
+    earlier one was checked recently and rejected. Training capacity decides; hosting gaps become
+    open items. When nothing qualifies the answer is "stop", never another size.
     """
+    on = on or today()
     compute = settings.compute
     hosting = settings.hosting
     need = training_cores_needed(settings)
@@ -671,6 +709,16 @@ def choose_region(settings: Settings, private: PrivateConfig) -> RegionChoice:
         if check is None:
             notes.append(
                 f"{region}: not checked yet; record the read-only checks in [checks.{region}]"
+            )
+            return RegionChoice(None, "pending", tuple(notes), ())
+        age = (on - check.checked_on).days
+        if age < 0:
+            notes.append(f"{region}: checked_on is in the future; fix the date")
+            return RegionChoice(None, "pending", tuple(notes), ())
+        if age > MAX_CHECK_AGE_DAYS:
+            notes.append(
+                f"{region}: checked {age} days ago, more than {MAX_CHECK_AGE_DAYS}; run the"
+                " read-only checks again"
             )
             return RegionChoice(None, "pending", tuple(notes), ())
         reasons = []

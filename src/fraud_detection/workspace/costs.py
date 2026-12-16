@@ -239,6 +239,20 @@ def plan_lines(settings: Settings, region: str) -> tuple[MeterQuery, ...]:
             ),
         ),
         MeterQuery(
+            "Cluster public IP allowance, all days",
+            "compute",
+            inputs.days * 24,
+            "1 Hour",
+            (
+                ("serviceName", "Virtual Network"),
+                ("armRegionName", region),
+                ("productName", "IP Addresses"),
+                ("skuName", "Standard"),
+                ("meterName", "Standard IPv4 Static Public IP"),
+                ("priceType", "Consumption"),
+            ),
+        ),
+        MeterQuery(
             f"Online endpoint ({hosting.instance_count} x {hosting.instance_type})",
             "hosting",
             hosting.instance_count * hosting.max_hours,
