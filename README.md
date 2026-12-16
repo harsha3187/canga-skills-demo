@@ -124,6 +124,84 @@ Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, whi
 Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
 `tests/test_repository_hygiene.py` fails if one of them would be committed.
 
+## Prepare the Azure ML workspace configuration
+
+Phase 1 runs in its own Azure ML workspace. This repo holds the plan for it. Nothing here signs in to Azure or
+creates anything; #18 does that after approval.
+
+- `azureml/workspace.toml` is committed. It sets the region order, the CPU cluster (0 to 4 `Standard_D8s_v3`
+  nodes), the job limits, the demo endpoint, the role grants and the cost allowances. The tool rejects values
+  outside the approved limits. For example, a GPU size fails, because a GPU needs separate approval.
+- `.azureml/private.toml` is ignored by Git. It names the subscription, resource group and workspace, and holds
+  the results of the read-only checks. Start from the template, then replace every `<...>` value:
+
+```sh
+mkdir -p .azureml && cp azureml/private.example.toml .azureml/private.toml
+```
+
+The project isn't installed as a package, so the commands add `src` to `PYTHONPATH`:
+
+```sh
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace validate
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace render
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace estimate
+```
+
+| Command | What it does |
+|---|---|
+| `validate` | Checks both files and picks the region. Output says private values are set, never what they are. |
+| `render` | Writes `workspace.yml`, `compute.yml` and `target.json` to `.azureml/rendered/`, for the chosen region only. |
+| `estimate` | Prices the plan with public list prices. `--region westus3 --what-if` prices another region as a what-if. |
+
+The tool refuses a private file or an output folder that Git could commit, such as a copy at the repo root.
+
+### How the region is chosen
+
+East US 2 is tried first, then any `fallback_regions` in order. The first region whose checks pass is chosen. A
+region is skipped when policy blocks it, when Azure ML doesn't offer `Standard_D8s_v3` there, or when fewer than 32
+cores are free (4 nodes × 8 cores) in the DSv3 family or the regional total. For example, if East US 2 has 24 free
+DSv3 cores, it is skipped and the next region is tried.
+
+- A region with no `[checks.<region>]` table stops the walk as **pending**, so a later region never wins by
+  accident.
+- When every region is skipped, the answer is **stop**. Nothing else is tried instead, such as a GPU or a smaller
+  size.
+- Gaps for the endpoint (8 DSv2 cores with Azure ML's upgrade reserve, and 40 regional cores while the cluster is
+  full) don't block the choice. They are printed as open items for #28.
+
+### The read-only checks, for #18
+
+Run these for each candidate region and record the results in `[checks.<region>]`. Free cores are the limit
+minus the current value in the usages output.
+
+```sh
+az account show --subscription "$SUBSCRIPTION_ID" --query "{name:name, state:state}"
+az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/usages?api-version=2025-04-01"
+az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/vmSizes?api-version=2025-04-01"
+az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{name:displayName, scope:scope}"
+```
+
+| Field | Where it comes from |
+|---|---|
+| `family_cores_free` | "Standard DSv3 Family Cluster Dedicated vCPUs" in the usages output |
+| `regional_cores_free` | "Total Cluster Dedicated Regional vCPUs" in the usages output |
+| `hosting_family_cores_free` | "Standard DSv2 Family Cluster Dedicated vCPUs" in the usages output |
+| `size_supported` | `Standard_D8s_v3` is listed in the vmSizes output |
+| `policy_permitted` | No assignment denies the region or the resource types, or requires tags the plan doesn't set. `--disable-scope-strict-match` includes assignments inherited from management groups. |
+
+Azure ML quota is separate from VM quota, so check the Azure ML usages, not `az vm list-usage`. Quota is a limit,
+not a promise: a region can still run out of nodes, so #18 checks again just before it creates anything. After
+approval, #18 passes `--subscription`, `--resource-group` and `--workspace-name` from `target.json` to `az ml`, so
+the files go to the subscription that was checked.
+
+### The estimate
+
+`estimate` prints a subtotal for the usage it models: 34 one-hour training runs plus 5 idle minutes after each and
+6 hours of overhead, the cluster's load balancer for 30 days, 2 hours of one `Standard_DS3_v2` endpoint, 10 GB of
+blob storage, the container registry for 30 days, and 5 GB of data out. It lists what it leaves out, such as Key
+Vault operations and log ingestion. It uses public list prices, so an MCAPS subscription may be billed differently.
+The output names the region and a fingerprint of the plan, so keep it private and don't paste it into GitHub.
+
 ## Tune the loop
 
 The loop's settings are in `instructions/build.md`. Change them between runs and compare the results.

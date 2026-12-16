@@ -1,0 +1,121 @@
+"""Shared test fixtures. The fake price API answers from a synthetic catalog, so no test needs the
+network or real prices."""
+
+import re
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import pytest
+
+from fraud_detection.workspace.costs import PRICES_URL
+
+_CLAUSE_RE = re.compile(r"(\w+) eq '([^']*)'")
+
+
+def _item(service, region, product, sku, meter, unit, price, *, arm_sku="", tier=0.0, kind=None):
+    return {
+        "currencyCode": "USD",
+        "serviceName": service,
+        "armRegionName": region,
+        "armSkuName": arm_sku,
+        "productName": product,
+        "skuName": sku,
+        "meterName": meter,
+        "unitOfMeasure": unit,
+        "retailPrice": price,
+        "tierMinimumUnits": tier,
+        "type": kind or "Consumption",
+    }
+
+
+def _regional_items(region):
+    vm = "Virtual Machines"
+    d8 = {"arm_sku": "Standard_D8s_v3"}
+    ds3 = {"arm_sku": "Standard_DS3_v2"}
+    dsv3 = "Virtual Machines DSv3 Series"
+    dsv2 = "Virtual Machines DSv2 Series"
+    registry = "Container Registry"
+    blob = "General Block Blob v2"
+    egress = ("Bandwidth", region, "Rtn Preference: MGN", "Standard", "Standard Data Transfer Out")
+    return [
+        _item(vm, region, dsv3, "D8s v3", "D8s v3", "1 Hour", 1.0, **d8),
+        _item(vm, region, f"{dsv3} Windows", "D8s v3", "D8s v3", "1 Hour", 2.0, **d8),
+        _item(vm, region, dsv3, "D8s v3 Spot", "D8s v3 Spot", "1 Hour", 0.1, **d8),
+        _item(vm, region, dsv3, "D8s v3 Low Priority", "D8s v3 Low Priority", "1 Hour", 0.2, **d8),
+        _item(vm, region, dsv3, "D8s v3", "D8s v3", "1 Hour", 5000.0, kind="Reservation", **d8),
+        _item(vm, region, dsv2, "DS3 v2", "DS3 v2", "1 Hour", 0.5, **ds3),
+        _item(vm, region, f"{dsv2} Windows", "DS3 v2", "DS3 v2", "1 Hour", 0.9, **ds3),
+        _item("Storage", region, blob, "Hot LRS", "Hot LRS Data Stored", "1 GB/Month", 0.02),
+        _item(
+            "Storage", region, blob, "Hot LRS", "Hot LRS Data Stored", "1 GB/Month", 0.019, tier=50
+        ),
+        _item(registry, region, registry, "Standard", "Standard Registry Unit", "1/Day", 0.1),
+        _item(registry, region, registry, "Standard", "Standard Data Stored", "1 GB/Month", 0.7),
+        _item(registry, region, registry, "Standard", "Task vCPU Duration", "1 Second", 0.3),
+        _item(*egress, "1 GB", 0.0),
+        _item(*egress, "1 GB", 0.08, tier=100),
+        _item(*egress, "1 GB", 0.06, tier=10240),
+    ]
+
+
+def synthetic_catalog(regions=("eastus2",)):
+    lb_meter = "Standard Included LB Rules and Outbound Rules"
+    items = [
+        _item("Load Balancer", "Global", "Load Balancer", "Standard", lb_meter, "1 Hour", 0.01)
+    ]
+    for region in regions:
+        items.extend(_regional_items(region))
+    return items
+
+
+# With the catalog above, the committed settings cost, in synthetic dollars:
+# training 42.8333 h x 1.0 + load balancer 720 h x 0.01 + hosting 2 h x 0.5
+# + storage 10 GB-months x 0.02 + registry 30 days x 0.1 + egress 5 GB x 0.08.
+SYNTHETIC_SUBTOTAL = 42.8333333333 + 7.2 + 1.0 + 0.2 + 3.0 + 0.4
+
+
+class FakePrices:
+    """Answer price API URLs from a list of items, applying $filter and paging like the real API."""
+
+    def __init__(self, items, page_size=100):
+        self.items = items
+        self.page_size = page_size
+        self.urls = []
+
+    def __call__(self, url):
+        self.urls.append(url)
+        assert url.startswith(PRICES_URL + "?")
+        query = {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
+        assert query["currencyCode"] == "'USD'"
+        clauses = _CLAUSE_RE.findall(query["$filter"])
+        assert " and ".join(f"{key} eq '{value}'" for key, value in clauses) == query["$filter"]
+        keys = {"priceType": "type"}
+        matches = [
+            item
+            for item in self.items
+            if all(item.get(keys.get(key, key)) == value for key, value in clauses)
+        ]
+        skip = int(query.get("$skip", "0"))
+        next_link = None
+        if skip + self.page_size < len(matches):
+            next_link = f"{PRICES_URL}?{urlencode({**query, '$skip': skip + self.page_size})}"
+        return {"Items": matches[skip : skip + self.page_size], "NextPageLink": next_link}
+
+
+@pytest.fixture
+def prices():
+    return FakePrices(synthetic_catalog(("eastus2", "westus3")))
+
+
+@pytest.fixture
+def make_prices():
+    return FakePrices
+
+
+@pytest.fixture
+def catalog():
+    return synthetic_catalog
+
+
+@pytest.fixture
+def synthetic_subtotal():
+    return SYNTHETIC_SUBTOTAL

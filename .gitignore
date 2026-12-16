@@ -15,6 +15,11 @@ Thumbs.db
 .azure/
 .azureml/
 config.json
+# The Azure ML settings in azureml/ are committed, but a private copy or rendered files that land
+# there by mistake name private resources too.
+azureml/private*.toml
+!azureml/private.example.toml
+azureml/rendered/
 .kaggle/
 kaggle.json
 access_token

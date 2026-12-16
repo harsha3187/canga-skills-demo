@@ -1,0 +1,25 @@
+# Template for the private workspace settings. Copy it to the Git-ignored .azureml/ folder:
+#
+#   mkdir -p .azureml && cp azureml/private.example.toml .azureml/private.toml
+#
+# Then replace every <...> value. Never commit the copy, and never paste its values into GitHub.
+
+# The subscription to create the workspace in, chosen explicitly (a GUID).
+subscription_id = "<subscription GUID>"
+# A new resource group for this workspace only.
+resource_group = "<new resource group name>"
+# The new workspace's name: 3 to 33 letters, digits, '-' or '_'.
+workspace_name = "<new workspace name>"
+
+# Optional regions to try after East US 2, in order, if East US 2 lacks capacity.
+# fallback_regions = ["<region>"]
+
+# Results of the read-only checks in #18, one table per region; see the README. A region with no
+# table counts as "not checked yet", and no later region is chosen until it is checked.
+# [checks.eastus2]
+# checked_on = 2026-01-31
+# policy_permitted = true
+# size_supported = true
+# family_cores_free = 0
+# regional_cores_free = 0
+# hosting_family_cores_free = 0
