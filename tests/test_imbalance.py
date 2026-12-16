@@ -125,8 +125,10 @@ def test_oversampling_appends_copies_of_fraud_rows_only(
     np.testing.assert_array_equal(new_features[: labels.size], features)
     np.testing.assert_array_equal(new_labels[: labels.size], labels)
     copies, copy_labels = new_features[labels.size :], new_labels[labels.size :]
+    sources = copies[:, 0].astype(int)
     assert (copy_labels == 1).all()
-    np.testing.assert_array_equal(copies, features[copies[:, 0].astype(int)])
+    assert (labels[sources] == 1).all()
+    np.testing.assert_array_equal(copies, features[sources])
     assert np.count_nonzero(new_labels == 0) == n_legitimate
     assert np.count_nonzero(new_labels == 1) == expected_fraud
 

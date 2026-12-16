@@ -7,7 +7,12 @@ import torch
 from torch import nn
 
 from fraud_detection import training
-from fraud_detection.imbalance import IMBALANCE_OPTIONS, make_loss, positive_class_weight
+from fraud_detection.imbalance import (
+    IMBALANCE_OPTIONS,
+    make_loss,
+    oversample_minority,
+    positive_class_weight,
+)
 from fraud_detection.metrics import average_precision
 from fraud_detection.models import MODEL_NAMES, build_model
 from fraud_detection.synthetic import LABEL_COLUMN, make_transactions
@@ -248,12 +253,17 @@ def test_validation_rows_never_reach_training(option, monkeypatch):
     # Validation splits differ in size, fraud rate and features: +100 rows can't hide in training.
     splits = [(small_x, small_y), (large_x + 100.0, large_y)]
     assert len({positive_class_weight(y) for y in (train_y, small_y, large_y)}) == 3
-    loss_calls, ap_calls = [], []
+    loss_calls, ap_calls, batch_labels = [], [], []
 
     def recording_make_loss(option_, labels, **kwargs):
         loss = make_loss(option_, labels, **kwargs)
         loss_calls.append((np.array(labels, copy=True), loss))
-        return loss
+
+        def recording_loss(logits, labels_):
+            batch_labels.append(labels_.clone())
+            return loss(logits, labels_)
+
+        return recording_loss
 
     def recording_average_precision(labels, scores):
         ap_calls.append((np.array(labels, copy=True), len(scores)))
@@ -263,13 +273,16 @@ def test_validation_rows_never_reach_training(option, monkeypatch):
     monkeypatch.setattr(training, "average_precision", recording_average_precision)
     start = build_model("mlp", N_FEATURES, dropout=0.2, seed=0)
     config = TrainingConfig(imbalance=option, seed=7, batch_size=64, max_epochs=3)
-    training_rows = {row.tobytes() for row in train_x}
+    training_pairs = {
+        (row.tobytes(), float(label)) for row, label in zip(train_x, train_y, strict=True)
+    }
     train_losses = []
 
     for validation_x, validation_y in splits:
         originals = (validation_x.copy(), validation_y.copy())
         loss_calls.clear()
         ap_calls.clear()
+        batch_labels.clear()
         model = _Recorder(copy.deepcopy(start))
 
         result = train_model(model, config, train_x, train_y, validation_x, validation_y)
@@ -283,10 +296,14 @@ def test_validation_rows_never_reach_training(option, monkeypatch):
         for ap_labels, n_scores in ap_calls:
             np.testing.assert_array_equal(ap_labels, validation_y)
             assert n_scores == validation_y.size
+        # Each row the loss sees carries its own training label, so no row is relabelled.
+        training_batches = [rows for is_training, rows in model.calls if is_training]
+        for rows, labels in zip(training_batches, batch_labels, strict=True):
+            for row, label in zip(rows, labels, strict=True):
+                assert (row.numpy().tobytes(), label.item()) in training_pairs
         epochs = model.epochs()
         assert len(epochs) == 3
         for rows_trained, rows_scored in epochs:
-            assert all(row.numpy().tobytes() in training_rows for row in rows_trained)
             if option == "oversample":
                 assert rows_trained.shape[0] > train_x.shape[0]
             else:
@@ -298,6 +315,45 @@ def test_validation_rows_never_reach_training(option, monkeypatch):
     assert train_losses[0] == train_losses[1]
 
 
+@pytest.mark.parametrize("option", IMBALANCE_OPTIONS)
+def test_each_treatment_steps_on_its_own_loss_and_rows(option, monkeypatch):
+    train_x, train_y = _split(120, 12, seed=1)
+    validation_x, validation_y = _split(40, 4, seed=2)
+    start = build_model("mlp", N_FEATURES, dropout=0.0, seed=0)
+    # One batch holds every row, so the step's gradient doesn't depend on the shuffle.
+    config = TrainingConfig(imbalance=option, seed=5, batch_size=1000, max_epochs=1)
+    stepped_gradients = []
+
+    class RecordingAdamW(torch.optim.AdamW):
+        def step(self, closure=None):
+            parameters = [p for group in self.param_groups for p in group["params"]]
+            stepped_gradients.append([p.grad.clone() for p in parameters])
+            return super().step(closure)
+
+    monkeypatch.setattr(torch.optim, "AdamW", RecordingAdamW)
+
+    result = train_model(copy.deepcopy(start), config, train_x, train_y, validation_x, validation_y)
+
+    def loss_and_gradients(loss_function, x, y):
+        model = copy.deepcopy(start)
+        loss = loss_function(model(torch.from_numpy(x)), torch.from_numpy(y))
+        loss.backward()
+        return loss.item(), [p.grad for p in model.parameters()]
+
+    rows_x, rows_y = train_x, train_y
+    if option == "oversample":
+        rows_x, rows_y = oversample_minority(train_x, train_y, seed=5)
+    expected_loss, expected = loss_and_gradients(make_loss(option, train_y), rows_x, rows_y)
+    _, plain = loss_and_gradients(nn.BCEWithLogitsLoss(), train_x, train_y)
+    [gradients] = stepped_gradients
+
+    assert result.history[0].train_loss == pytest.approx(expected_loss, rel=1e-5)
+    for got, want in zip(gradients, expected, strict=True):
+        torch.testing.assert_close(got, want)
+    if option != "standard":
+        assert not all(torch.allclose(g, p) for g, p in zip(gradients, plain, strict=True))
+
+
 def test_predictions_are_batched_and_handle_no_rows():
     model = build_model("mlp", N_FEATURES, dropout=0.3, seed=0)
     features, _ = _split(10, 1, seed=1)
@@ -305,11 +361,28 @@ def test_predictions_are_batched_and_handle_no_rows():
     logits = predict_logits(model, features)
 
     assert logits.dtype == np.float64
-    np.testing.assert_array_equal(predict_logits(model, features, batch_size=3), logits)
+    # float32 kernels may round differently for other batch sizes, as they do on x86_64 CPUs.
+    np.testing.assert_allclose(
+        predict_logits(model, features, batch_size=3), logits, rtol=1e-5, atol=1e-6
+    )
     np.testing.assert_allclose(predict_scores(model, features), 1 / (1 + np.exp(-logits)))
     assert predict_logits(model, np.empty((0, N_FEATURES))).shape == (0,)
     with pytest.raises(ValueError, match="batch_size"):
         predict_logits(model, features, batch_size=0)
+
+
+def test_read_only_arrays_and_a_numpy_seed_are_accepted():
+    # Prepared splits may arrive read-only (for example memory-mapped) with seeds from NumPy.
+    train_x, train_y = _split(60, 6, seed=1)
+    validation_x, validation_y = _split(40, 4, seed=2)
+    for array in (train_x, train_y, validation_x, validation_y):
+        array.setflags(write=False)
+    model = build_model("mlp", N_FEATURES, dropout=0.0, seed=0)
+    config = TrainingConfig(seed=np.int64(3), max_epochs=1)
+
+    train_model(model, config, train_x, train_y, validation_x, validation_y)
+
+    assert predict_logits(model, validation_x).shape == (40,)
 
 
 def _invalid_inputs():
@@ -354,9 +427,14 @@ def test_data_with_a_different_width_from_the_model_is_rejected():
         ({"max_epochs": 0}, "max_epochs"),
         ({"batch_size": 0}, "batch_size"),
         ({"imbalance": "smote"}, "unknown imbalance option"),
+        ({"seed": -1}, "seed"),
+        ({"seed": 2**32}, "seed"),
+        ({"seed": 1.5}, "seed"),
         ({"oversample_ratio": 0.0}, "oversample_ratio"),
         ({"focal_gamma": -1.0}, "focal_gamma"),
+        ({"focal_gamma": math.inf}, "focal_gamma"),
         ({"weight_decay": -0.1}, "weight_decay"),
+        ({"weight_decay": math.inf}, "weight_decay"),
     ],
 )
 def test_settings_outside_the_approved_ranges_are_rejected(setting, message):

@@ -7,6 +7,7 @@ loss only; validation rows are scored as given, at their natural fraud rate.
 """
 
 import math
+import numbers
 from dataclasses import dataclass
 
 import numpy as np
@@ -26,6 +27,8 @@ MAX_EPOCHS = 50
 PATIENCE = 5
 MIN_LEARNING_RATE = 1e-4
 MAX_LEARNING_RATE = 3e-3
+# Every option accepts these seeds: NumPy refuses negative seeds, and PyTorch tops out at 2**64 - 1.
+MAX_SEED = 2**32 - 1
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,10 @@ class TrainingConfig:
             raise ValueError(
                 f"unknown imbalance option {self.imbalance!r}; expected one of {IMBALANCE_OPTIONS}"
             )
+        if not isinstance(self.seed, numbers.Integral) or not 0 <= self.seed <= MAX_SEED:
+            raise ValueError(f"seed must be an integer from 0 to {MAX_SEED}, got {self.seed!r}")
+        # PyTorch's generators refuse NumPy integers, so keep a plain int.
+        object.__setattr__(self, "seed", int(self.seed))
         if not MIN_LEARNING_RATE <= self.learning_rate <= MAX_LEARNING_RATE:
             raise ValueError(
                 f"learning_rate must be from {MIN_LEARNING_RATE} to {MAX_LEARNING_RATE}, "
@@ -55,10 +62,10 @@ class TrainingConfig:
             raise ValueError(f"max_epochs must be from 1 to {MAX_EPOCHS}, got {self.max_epochs}")
         if self.batch_size < 1:
             raise ValueError(f"batch_size must be 1 or more, got {self.batch_size}")
-        if not self.weight_decay >= 0:
-            raise ValueError(f"weight_decay must be 0 or more, got {self.weight_decay}")
-        if not self.focal_gamma >= 0:
-            raise ValueError(f"focal_gamma must be 0 or more, got {self.focal_gamma}")
+        if not (math.isfinite(self.weight_decay) and self.weight_decay >= 0):
+            raise ValueError(f"weight_decay must be finite and 0 or more, got {self.weight_decay}")
+        if not (math.isfinite(self.focal_gamma) and self.focal_gamma >= 0):
+            raise ValueError(f"focal_gamma must be finite and 0 or more, got {self.focal_gamma}")
         if not 0 < self.oversample_ratio <= 1:
             raise ValueError(
                 f"oversample_ratio must be above 0 and at most 1, got {self.oversample_ratio}"
@@ -84,7 +91,8 @@ class TrainingResult:
 
 
 def _as_features(features: ArrayLike, name: str) -> np.ndarray:
-    x = np.ascontiguousarray(features, dtype=np.float32)
+    # Writeable as well as C-contiguous float32: torch.from_numpy warns on a read-only array.
+    x = np.require(features, dtype=np.float32, requirements=["C", "W"])
     if x.ndim != 2:
         raise ValueError(f"{name} must be 2-D (rows, features), got shape {x.shape}")
     if not np.isfinite(x).all():
@@ -100,7 +108,7 @@ def _as_labels(labels: ArrayLike, n_rows: int, name: str) -> np.ndarray:
         raise ValueError(f"{name} must be 0 or 1")
     if np.unique(y).size != 2:
         raise ValueError(f"{name} need both fraud and legitimate rows")
-    return np.ascontiguousarray(y, dtype=np.float32)
+    return np.require(y, dtype=np.float32, requirements=["C", "W"])
 
 
 def predict_logits(model: nn.Module, features: ArrayLike, *, batch_size: int = 4096) -> np.ndarray:
@@ -120,7 +128,13 @@ def predict_logits(model: nn.Module, features: ArrayLike, *, batch_size: int = 4
 
 
 def predict_scores(model: nn.Module, features: ArrayLike, *, batch_size: int = 4096) -> np.ndarray:
-    """Return a fraud probability from 0 to 1 for each row; higher means more risk."""
+    """Return the sigmoid of each row's logit, from 0 to 1; higher means more risk.
+
+    The score is not a calibrated probability: weighted, focal and oversampled training all shift
+    it. It also saturates: in float64 every logit from about 37 up gives exactly 1.0, so rows that
+    the logits still rank become a tie. Rank rows, choose thresholds and compare models on
+    predict_logits; use these scores only where a 0 to 1 value is needed.
+    """
     logits = predict_logits(model, features, batch_size=batch_size)
     return torch.sigmoid(torch.from_numpy(logits)).numpy()
 
