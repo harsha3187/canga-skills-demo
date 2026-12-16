@@ -128,7 +128,7 @@ own index, set in `[tool.uv.sources]` in `pyproject.toml`, so CI doesn't downloa
 Keep that source when you change the torch pin. The three networks are in `src/fraud_detection/models.py`, the
 four imbalance options in `imbalance.py`, and the training loop with early stopping in `training.py`. The
 autoencoder trained only on legitimate rows, its anomaly score, and the encoder classifier fine-tuned from it are
-in `autoencoder.py`.
+in `autoencoder.py`. The three feature sets and their train-only standardization are in `features.py`.
 
 Four numpy-only modules judge the models:
 - `metrics.py` computes average precision, ROC-AUC, the precision-recall curve and Wilson intervals.
@@ -524,6 +524,64 @@ real control, for #25, is which folders each job mounts:
 - Files must appear as regular files. `load_manifest` and the partition readers refuse a symlink, a FIFO or a
   folder in place of `manifest.json` or a partition file. `--data` may be a link, because its copy must match
   the pinned digest whatever it points at.
+
+## Build the feature sets
+
+`fraud_detection.features` turns the 30 raw columns into one of three feature sets (decision #7). Every set
+starts with `V1` to `V28`. None holds `Class`, a row or transaction ID, or raw `Time`.
+
+| Feature set | Columns after `V1` to `V28` | Size |
+|---|---|---|
+| `raw_amount` | `Amount` | 29 |
+| `log_amount` | `log1p_Amount`, the natural log of 1 + `Amount`, so an amount of 0 gives 0 | 29 |
+| `log_amount_daily_cycle` | `log1p_Amount`, `Time_day_sin`, `Time_day_cos` | 31 |
+
+The daily cycle places `Time` on a 24-hour clock: `Time_day_sin` is sin(2π × `Time` / 86400) and
+`Time_day_cos` the cosine. For example, `Time` 0, 86400 and 172800 give the same pair, (0, 1), and `Time` 43200
+gives (0, −1). `Time` counts seconds from the dataset's first transaction, so the cycle starts there, not at
+midnight. It doesn't know the weekday or the time zone.
+
+Each output column is standardized with the mean and population standard deviation of the train partition only,
+fraud and legitimate rows together. Validation, test and endpoint payloads all use those train numbers, so
+nothing learns from rows the model is judged on. `fit_feature_transform` refuses validation, test and plain
+arrays, and a column that is constant on train.
+
+A training run uses it like this:
+
+```python
+from fraud_detection.features import fit_feature_transform, save_transform
+from fraud_detection.models import build_model
+from fraud_detection.training import TrainingConfig, train_model
+
+transform = fit_feature_transform("log_amount", training.train)
+save_transform(transform, model_folder)
+model = build_model("mlp", transform.n_features, dropout=0.1, seed=0)
+train_model(
+    model,
+    TrainingConfig(seed=0),
+    transform.apply(training.train.features),
+    training.train.labels,
+    transform.apply(training.validation.features),
+    training.validation.labels,
+)
+```
+
+`save_transform` writes `feature_transform.json`, which holds the feature set, its columns, the means and
+scales, and the split ID and row count of the train rows it was fitted on. Two fits on the same rows write the
+same bytes. `.gitignore` keeps the file out of Git, because its numbers come from the data.
+
+Its `transform_id` is a SHA-256 of all the other fields, written as compact JSON with sorted keys. It names the
+transform and catches accidental damage. It doesn't prove who made the file: anyone who edits the file can
+recompute it. So `load_transform(folder, expected_id=...)` needs the ID from somewhere you trust, for example the
+registered model version (#26). It refuses a file whose ID isn't that one, and a file that isn't small, plain
+JSON of finite numbers.
+
+A scorer gets the 30 raw columns, `Time` first, and applies the transform itself. The endpoint (#27) does the
+same with `transform.apply_payloads(payloads)`. One payload gets exactly the features its row got in a batch,
+bit for bit. A negative `Time` or `Amount`, a missing or extra field, and a result too large for float32 are
+refused. No error repeats a value the caller sent. A missing, extra or non-number field gives only the
+payload's position, for example `payload 3`. A negative or non-finite value gives only its raw column, for
+example `raw column Amount`. A result too large for float32 gives neither.
 
 ## Tune the loop
 

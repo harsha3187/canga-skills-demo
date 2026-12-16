@@ -87,6 +87,13 @@ MUST_BE_IGNORED = (
     "transform.pkl",
     "transform.pickle",
     "scaler.joblib",
+    "feature_transform.json",
+    "components/train/feature_transform.json",
+    ".feature_transform.json.k3x9q2.partial",
+    "components/train/.feature_transform.json.k3x9q2.partial",
+    ".creditcard.csv.k3x9q2.partial",
+    "components/split/.train.csv.partial",
+    ".manifest.json.partial",
 )
 
 MUST_BE_COMMITTABLE = (

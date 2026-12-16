@@ -14,6 +14,12 @@ import shutil
 import numpy as np
 import pytest
 
+from fraud_detection.features import (
+    FEATURE_SETS,
+    fit_feature_transform,
+    load_transform,
+    save_transform,
+)
 from fraud_detection.ingestion.source import ExpectedDataset
 from fraud_detection.selection import (
     PartitionRows,
@@ -530,3 +536,38 @@ def test_replay_labels_refuse_a_changed_sample(frozen, tamper):
 
     with pytest.raises(ValueError, match="the sample's rows are not this evaluation's test rows"):
         replay_labels(evaluation, dataclasses.replace(sample, **tamper(sample)))
+
+
+# Features.
+
+
+@pytest.mark.parametrize("feature_set", FEATURE_SETS)
+def test_one_replayed_payload_gets_the_features_its_test_row_got_in_the_batch(
+    frozen, tmp_path, feature_set
+):
+    training = frozen.training()
+    fitted = fit_feature_transform(feature_set, training.train)
+    model = tmp_path / "model"
+    model.mkdir()
+    save_transform(fitted, model)
+    transform = load_transform(model, expected_id=fitted.transform_id)
+    batches = []
+
+    def score(raw):
+        batches.append(transform.apply(raw))
+        return batches[-1][:, :28].sum(axis=1)
+
+    evaluation = evaluate_held_out_test(
+        frozen.manifest(),
+        frozen.folders["test"],
+        ranking=make_ranking(training.validation),
+        scorer=Scorer("mlp-seed-1", "logit", score),
+    )
+    sample = replay_sample(evaluation, size=20)
+    one_at_a_time = [transform.apply_payloads([payload])[0] for payload in sample.payloads()]
+
+    assert len(batches) == 1
+    assert batches[0].shape == (len(IDS["test"]), fitted.n_features)
+    position = {row_id: index for index, row_id in enumerate(evaluation.test.row_ids.tolist())}
+    in_batch = batches[0][[position[row_id] for row_id in sample.row_ids]]
+    assert np.array(one_at_a_time).tolist() == in_batch.tolist()
