@@ -475,6 +475,45 @@ def test_failed_move_leaves_no_mixed_set(repo, tmp_path, settings, monkeypatch):
     assert list(out_dir.iterdir()) == []
 
 
+def test_failed_clean_up_keeps_the_move_error(repo, tmp_path, settings, monkeypatch):
+    private, choice = _chosen(tmp_path, settings)
+    specs = render_specs(settings, private, choice)
+    out_dir = repo / ".azureml" / "rendered"
+    real_replace = os.replace
+    real_unlink = Path.unlink
+    moved = []
+
+    def replace_failing_on_the_second_file(source, destination):
+        moved.append(destination)
+        if len(moved) == 2:
+            raise OSError("device busy")
+        return real_replace(source, destination)
+
+    def unlink_failing_after_the_move(self, missing_ok=False):
+        if len(moved) >= 2:
+            raise PermissionError("read-only folder")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "replace", replace_failing_on_the_second_file)
+    monkeypatch.setattr(Path, "unlink", unlink_failing_after_the_move)
+    with pytest.raises(OSError, match="device busy"):
+        write_specs(specs, out_dir)
+
+
+def test_write_specs_does_not_write_through_a_hard_link(repo, tmp_path, settings):
+    private, choice = _chosen(tmp_path, settings)
+    specs = render_specs(settings, private, choice)
+    out_dir = repo / ".azureml" / "rendered"
+    out_dir.mkdir(parents=True)
+    elsewhere = _write(tmp_path / "elsewhere.txt", "keep\n")
+    os.link(elsewhere, out_dir / ".target.json.partial")
+
+    write_specs(specs, out_dir)
+
+    assert elsewhere.read_text(encoding="utf-8") == "keep\n"
+    assert (out_dir / "target.json").read_text(encoding="utf-8") == specs["target.json"]
+
+
 def test_write_specs_refuses_a_link_where_a_file_goes(repo, tmp_path, settings):
     private, choice = _chosen(tmp_path, settings)
     specs = render_specs(settings, private, choice)

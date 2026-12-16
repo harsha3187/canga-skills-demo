@@ -7,9 +7,11 @@ written only to Git-ignored paths and never committed.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
+from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -112,9 +114,11 @@ def write_specs(specs: dict[str, str], out_dir: Path) -> list[Path]:
     """Write the files, readable only by their owner, after checking that Git ignores each one.
 
     Every file is staged first and only then moved into place. A failed write leaves the previous
-    files as they were; a failed move removes the whole set. Either way no mix of old and new files
-    is left behind. A path that is a link or anything but a regular file is refused, because the
-    move would replace the link itself, which the Git check didn't look at.
+    files as they were; a failed move removes the whole set and re-raises the move's error. Each
+    file also carries the plan's fingerprint, so a set left mixed by a failed clean-up still shows.
+    A path that is a link or anything but a regular file is refused, because the move would replace
+    the link itself, which the Git check didn't look at. A leftover staged file is removed and
+    created again, so a hard link there can't carry the text into another file.
     """
     paths = [out_dir / name for name in sorted(specs)]
     staged = {path: path.with_name(f".{path.name}.partial") for path in paths}
@@ -127,23 +131,27 @@ def write_specs(specs: dict[str, str], out_dir: Path) -> list[Path]:
             raise ConfigError([f"rendered file: {path} is not a regular file; remove it first"])
         ensure_git_ignored(path, "rendered file")
     out_dir.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         for path, partial in staged.items():
+            partial.unlink(missing_ok=True)
             descriptor = os.open(partial, flags, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 handle.write(specs[path.name])
             partial.chmod(0o600)
     except BaseException:
-        for partial in staged.values():
-            partial.unlink(missing_ok=True)
+        _remove_quietly(staged.values())
         raise
     try:
         for path, partial in staged.items():
             os.replace(partial, path)
     except BaseException:
-        for path, partial in staged.items():
-            partial.unlink(missing_ok=True)
-            path.unlink(missing_ok=True)
+        _remove_quietly([*staged.values(), *paths])
         raise
     return paths
+
+
+def _remove_quietly(paths: Iterable[Path]) -> None:
+    for path in paths:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)

@@ -184,8 +184,8 @@ checks, the region is pending again until you run the checks again and record th
 az account show --subscription "$SUBSCRIPTION_ID" --query "{name:name, state:state}"
 az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/usages?api-version=2025-04-01"
 az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/vmSizes?api-version=2025-04-01"
-az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters}"
-az policy exemption list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn}"
+az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, overrides:overrides, selectors:resourceSelectors, notScopes:notScopes}"
+az policy exemption list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn, selectors:resourceSelectors}"
 az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
 ```
 
@@ -201,7 +201,8 @@ az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-versi
 
 To set `policy_permitted`, read each assignment's definition with the last command, setting `DEFINITION_ID` to
 its `definition`. An initiative lists its policies under `policies`; read each of those too. The effect is often a
-parameter, so read the assignment's `parameters` as well. Look for deny effects on:
+parameter, so read the assignment's `parameters` as well, and its `overrides`, which can turn any effect into
+deny. Look for deny effects on:
 
 - locations. For example, an "Allowed locations" assignment whose list doesn't include `eastus2` blocks East US 2.
 - tags, such as a required tag the plan doesn't set.
@@ -209,19 +210,23 @@ parameter, so read the assignment's `parameters` as well. Look for deny effects 
   Application Insights and Log Analytics workspace, and the compute cluster.
 - the container registry's admin user, which Azure ML may turn on.
 
-An assignment with `enforcement` set to `DoNotEnforce` doesn't block. An exemption clears a deny only when all of
-these hold:
+Count every assignment as applying, even one with `selectors` or `notScopes`: the new resource group doesn't
+exist yet, so nothing has been excluded for it. An assignment with `enforcement` set to `DoNotEnforce` doesn't
+block. An exemption clears a deny only when all of these hold:
 
 - its `assignment` is the denying assignment's `id`, exactly;
 - its `id` starts with `/subscriptions/<the subscription>/providers/` or names a management group above the
   subscription. `--disable-scope-strict-match` also lists exemptions on other resource groups, which don't cover
   the new one;
 - `policies` is empty or names the denying policy inside an initiative;
-- `expires` is empty or later than the day #18 creates the workspace.
+- `expires` is empty or later than the day #18 creates the workspace;
+- `selectors` is empty. Selectors limit an exemption to some locations or resource types, so treat one with
+  selectors as not clearing the deny.
 
-For example, an exemption for "Allowed locations" on another team's resource group doesn't let East US 2 through.
-`--disable-scope-strict-match` includes assignments and exemptions inherited from management groups. If you can't
-tell, leave the region's table out, so the region stays pending.
+For example, an exemption for "Allowed locations" on another team's resource group doesn't let East US 2 through,
+and neither does a subscription exemption whose selectors name only `westus3`. `--disable-scope-strict-match`
+includes assignments and exemptions inherited from management groups. If you can't tell, leave the region's table
+out, so the region stays pending.
 
 Azure ML quota is separate from VM quota, so check the Azure ML usages, not `az vm list-usage`. Quota is a limit,
 not a promise: a region can still run out of nodes, so #18 checks again just before it creates anything.
