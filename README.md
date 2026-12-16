@@ -210,9 +210,13 @@ deny. Look for deny effects on:
   Application Insights and Log Analytics workspace, and the compute cluster.
 - the container registry's admin user, which Azure ML may turn on.
 
-Count every assignment as applying, even one with `selectors` or `notScopes`: the new resource group doesn't
-exist yet, so nothing has been excluded for it. An assignment with `enforcement` set to `DoNotEnforce` doesn't
-block. An exemption clears a deny only when all of these hold:
+An assignment applies only when its `scope` is the subscription (`/subscriptions/<the subscription>`) or a
+management group above it; `--disable-scope-strict-match` also lists assignments on other resource groups, which
+don't touch the new one. One whose `selectors` plainly leave out the region, or every resource the plan creates,
+doesn't apply there either. For example, a deny whose location selector is `in` only `westus3` doesn't block East
+US 2. Don't count on `notScopes` to leave out the new resource group; treat the assignment as applying. An
+assignment with `enforcement` set to `DoNotEnforce` doesn't block. An exemption clears a deny only when all of
+these hold:
 
 - its `assignment` is the denying assignment's `id`, exactly;
 - its `id` starts with `/subscriptions/<the subscription>/providers/` or names a management group above the
