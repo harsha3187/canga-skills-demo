@@ -110,6 +110,8 @@ The first run creates two folders that Git ignores, and later runs reuse them. T
 
 - `.tools/` holds uv 0.13.16, installed from `tools/uv-requirements.txt`, which pins the hash of every uv file.
 - `.venv/` holds Python 3.12.16, which uv downloads, and the tools locked in `uv.lock`, such as ruff and pytest.
+  `make check` runs ruff and pytest only from here, so it fails with `No module named ruff` when they are
+  missing, for example when `UV_NO_DEV` is set, even if another copy is on your `PATH` or `PYTHONPATH`.
 
 | Task | Command |
 |---|---|
