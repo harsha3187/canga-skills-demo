@@ -306,6 +306,95 @@ lists what it leaves out, such as Key Vault operations and log ingestion. It use
 subscription may be billed differently. The output names the region and a fingerprint of the plan, so keep it
 private and don't paste it into GitHub.
 
+## Ingest the Kaggle dataset
+
+The data component, `components/data/component.yml` (#19), gets `creditcard.csv` from Kaggle dataset
+`mlg-ulb/creditcardfraud`, version 3. It checks the file and writes two outputs:
+
+- `data` holds the checked `creditcard.csv`, only when every check passed;
+- `report` holds `report.json`, always, so a failed run still says why.
+
+Nothing here submits a job. #25's workflow runs the component, and nothing runs in Azure before #18 is approved.
+CI tests use synthetic files only, and the real data never goes in Git.
+
+The checks:
+
+- The header is exactly the 31 columns `Time`, `V1` to `V28`, `Amount`, `Class`, in that order.
+- There are 284,807 rows, and 492 of them are fraud.
+- Every feature cell is a finite number, and every label is 0 or 1. For example, `nan`, `inf`, an empty cell or
+  a label of `2` fails.
+- Duplicate rows are counted, not dropped. Groups of identical rows with different labels are counted too.
+- The file's SHA-256 matches the digest pinned in `src/fraud_detection/ingestion/source.py`.
+
+Messages name the row and the column, never the cell's value, for example `row 5, column V3: not a number`. The
+report also holds the source, version, license and attribution, the file's SHA-256 and size, the row, fraud and
+duplicate counts, and every problem and warning.
+
+### Pin the digest first
+
+`KAGGLE_V3_SHA256` in `source.py` starts as `None`. While it is `None`, a Kaggle run can pass, with a warning that
+prints the digest it saw. The staged route and registration are refused. To pin it:
+
+1. On an approved machine, download version 3 yourself and run `sha256sum creditcard.csv`. A digest taken only
+   from a job's report or log is not enough, because job outputs sit in storage that any job can write.
+2. If a Kaggle-route job already ran, check that its report shows the same digest.
+3. Set `KAGGLE_V3_SHA256` to that digest in a reviewed pull request.
+
+### The two routes
+
+- `source=kaggle`, the default, downloads the file anonymously with KaggleHub. No Kaggle credential goes in the
+  job's inputs, command or environment variables.
+- `source=staged` is the fallback for when Kaggle starts asking for sign-in. Upload the uncompressed
+  `creditcard.csv` to the workspace's datastore and pass it as the `staged_csv` input. A zip or gzip file is
+  refused, so extract it first.
+
+The component runs `python -m fraud_detection.ingestion`. To see its options:
+
+```sh
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.ingestion --help
+```
+
+It exits with 0 when every check passed, 1 when a check failed (the report says which), and 2 for a bad command
+line or an unexpected error. A passing run prints lines like these:
+
+```text
+source: kaggle (mlg-ulb/creditcardfraud/versions/3)
+sha256: <64 hex characters> (<size> bytes)
+rows: 284807 of 284807 expected; fraud rows: 492 of 492 expected
+duplicate rows: <n>; conflicting label groups: <n> (kept, not dropped)
+result: passed
+```
+
+### Registration, for #25
+
+After the ingest job completes, the workflow driver calls `register_validated_csv` from
+`fraud_detection.ingestion.registration`, with the job's report and the URI of its `creditcard.csv`. It doesn't
+trust the report alone. It reads the stored CSV again, checks it fully, and requires the pinned digest. Then:
+
+- If `creditcardfraud` version 1 doesn't exist, it's created as a `uri_file` asset. The SHA-256 goes in its
+  properties and tags, and the source and license go in its tags.
+- If version 1 exists with the same SHA-256, and its stored bytes still hash to it, it's reused.
+- Anything else is refused: another checksum, no checksum, a folder, a path outside `workspaceblobstore`, or a
+  file that changed in storage. For example, uploading a different file never replaces version 1. A new version
+  needs the owner's approval and a reviewed code change.
+
+Only URIs of the form `azureml://datastores/workspaceblobstore/paths/<path>.csv` are accepted. The driver's
+token is sent only to the workspace's own storage account.
+
+### Reading the asset, for #20 and later
+
+A stored file can change after it's registered, so don't read the asset in place. Call
+`verified_copy(source, destination, sha256)` from `fraud_detection.ingestion.validation` with the SHA-256 from
+the asset's properties. It copies the file to local disk while hashing it and keeps the copy only if the hash
+matches. Then read only that copy.
+
+### Dataset license
+
+The dataset is by Worldline and the Machine Learning Group of Université Libre de Bruxelles (ULB). The database is
+under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/), and its contents
+under the [Database Contents License (DbCL) 1.0](https://opendatacommons.org/licenses/dbcl/1-0/). Cite the papers
+listed on the [Kaggle page](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud).
+
 ## Tune the loop
 
 The loop's settings are in `instructions/build.md`. Change them between runs and compare the results.
