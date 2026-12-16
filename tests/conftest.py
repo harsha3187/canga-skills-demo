@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
+from fraud_detection.synthetic import COLUMNS
 from fraud_detection.workspace.costs import PRICES_URL
 
 _CLAUSE_RE = re.compile(r"(\w+) eq '([^']*)'")
@@ -122,3 +123,18 @@ def catalog():
 @pytest.fixture
 def synthetic_subtotal():
     return SYNTHETIC_SUBTOTAL
+
+
+def kaggle_csv_bytes(rows, columns=COLUMNS, *, newline="\n"):
+    """Write synthetic rows the way Kaggle's creditcard.csv is: quoted header and quoted Class."""
+    lines = [",".join(f'"{name}"' for name in columns)]
+    for row in rows:
+        cells = [repr(float(row[name])) for name in columns[:-1]]
+        cells.append(f'"{int(row[columns[-1]])}"')
+        lines.append(",".join(cells))
+    return (newline.join(lines) + newline).encode("utf-8")
+
+
+@pytest.fixture
+def kaggle_csv():
+    return kaggle_csv_bytes
