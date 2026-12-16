@@ -37,11 +37,12 @@ of truth for each build. This file defines the execution process only.
 
 ## After a merge
 
-GitHub may ignore `Closes` on a non-default base. For each merged PR, verify its
-base, merged state, assigned issue and acceptance criteria, including human gates.
-If the assigned issue remains open after all checks pass, link the PR in a comment,
-close the issue with `gh` and confirm closure before releasing dependent work.
-Never close unrelated issues mentioned in a PR body.
+GitHub may ignore `Closes` on a non-default base. After a CI-backed merge, the
+script closes only assigned issues the reviewer explicitly accepted at the merged
+head, including individually verified folded issues. It confirms closure on GitHub.
+On a closure alert, verify the approved base, merged head, assignment, CI, each
+criterion and human approval before closing any remaining accepted issue with a
+PR link. Confirm closure before releasing dependants. PR text alone proves nothing.
 
 ## Settings
 

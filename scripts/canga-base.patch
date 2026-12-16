@@ -156,21 +156,73 @@
 +
  You are {label}, a Reviewer for epic #{epic} in {repo}, started by the orchestrator for this one job. Nobody reads this terminal, so never wait for a reply here and never use {ask_tool}.
 
-@@ -7756,5 +7791,5 @@
+@@ -7702,4 +7737,44 @@
+
+
++def assigned_issues(st, n):
++    return [n] + [int(k) for k, item in st["items"].items()
++                  if item.get("status") == "held" and (item.get("folded") or {}).get("into") == n]
++
++
++def acceptance_token(issue):
++    text = json.dumps([issue["title"], issue["body"]]).encode()
++    return f"{issue['number']}:{hashlib.sha256(text).hexdigest()[:16]}"
++
++
++def close_accepted(st, p, n, head, out, attention):
++    """Only called after a successful CI-backed scripted merge. Never infer scope from PR text."""
++    repo = CFG["repo"]
++    item = st["items"][str(n)]
++    result = latest_job_result(p) or {}
++    pr = gh_api(f"repos/{repo}/pulls/{p}")
++    if (DRY or not pr.get("merged") or pr["base"]["ref"] != main_branch()
++            or pr["head"]["sha"] != head or pr["head"]["repo"]["full_name"] != repo
++            or not item.get("branch") or pr["head"]["ref"] != item["branch"]
++            or item.get("pr") != p or item.get("status") != "active" or p in open_gates()
++            or result.get("head") != head or result.get("verdict") != "ready" or result.get("blocking") != 0):
++        raise RuntimeError("verify merge, assignment, exact-head review and human gates manually")
++    verify_epic_base()
++    accepted = result.get("accepted")
++    for number in assigned_issues(st, n):
++        issue = gh_api(f"repos/{repo}/issues/{number}")
++        if issue["state"] == "closed":
++            continue
++        if (issue["number"] != number or "pull_request" in issue or not isinstance(accepted, list)
++                or acceptance_token(issue) not in accepted):
++            attention.append(f"ATTENTION #{number}: missing or stale acceptance evidence for PR #{p}")
++            continue
++        run(["gh", "issue", "close", str(number), "--repo", repo, "--reason", "completed",
++             "--comment", f"Completed in #{p} on `{main_branch()}`. CI and acceptance review passed at {head}."],
++            env_extra=gh_env())
++        if gh_api(f"repos/{repo}/issues/{number}")["state"] != "closed":
++            raise RuntimeError(f"closure of #{number} not confirmed")
++        out.append(f"CLOSED #{number}: verified after merge of #{p}")
++
++
+ def start_review_job(st, slot, p, head, rec, rereview=None):
+     """Start a fresh Reviewer session in the slot's workspace for PR `p` at `head`: the head the decision to
+@@ -7756,5 +7831,12 @@
              result=result))
      else:
 -        brief.write_text(REVIEW_JOB_PROMPT.format(followup=followup, no_ci=no_ci, rules=rules,
++        if n:
++            tokens = [acceptance_token(gh_api(f"repos/{CFG['repo']}/issues/{i}")) for i in assigned_issues(st, n)]
++            rules += ('- Add an "accepted" array to the final result JSON. For each assigned issue, read the live '
++                      'issue and verify every acceptance criterion against this head, including evidence of any '
++                      'required human approvals. Cite the evidence per issue in the review. Include its exact '
++                      'number:revision string only if all criteria pass; omit uncertain or incomplete issues. '
++                      f'Assigned issue revisions: {json.dumps(tokens)}.\n')
 +        brief.write_text(REVIEW_JOB_PROMPT.format(base=main_branch(), followup=followup, no_ci=no_ci, rules=rules,
              pr=p, sha7=head[:7], head=head, label=ROLE_LABELS[slot], epic=CFG["epic"], repo=CFG["repo"],
              idle=(CFG.get("reviewers") or {}).get("idle_minutes", 10),
-@@ -8308,5 +8343,5 @@
+@@ -8308,5 +8390,5 @@
      mine = {f["filename"] for f in gh_api(f"repos/{R}/pulls/{p}/files?per_page=100", paginate=True) or []}
      hit = set()
 -    for c in gh_api(f"repos/{R}/commits?sha=main&since={urllib.parse.quote(since)}&per_page=100", paginate=True) or []:
 +    for c in gh_api(f"repos/{R}/commits?sha={main_branch()}&since={urllib.parse.quote(since)}&per_page=100", paginate=True) or []:
          hit |= mine & {f["filename"] for f in (gh_api(f"repos/{R}/commits/{c['sha']}") or {}).get("files", [])}
      return sorted(hit)
-@@ -8464,6 +8499,6 @@
+@@ -8464,6 +8546,6 @@
              try:
                  send_message(rt.get("ws_uuid"), rt.get("session"), (
 -                    f"Orchestrator: PR #{p} touches files that main changed after its CI ran. Rebase now: "
@@ -179,7 +231,7 @@
 +                    f"`git fetch origin && git rebase origin/{main_branch()}`, verify, then `git push --force-with-lease`."))
                  if not DRY:
                      asked[str(p)] = main_sha
-@@ -8521,4 +8556,10 @@
+@@ -8521,4 +8603,10 @@
              out.append(f"MERGE_READY #{p} (dry run): would squash-merge at {head[:9]}{how}")
              return False
 +        verify_epic_base()
@@ -190,28 +242,39 @@
 +            return False
          r = run(["gh", "pr", "merge", str(p), "--repo", CFG["repo"], "--squash", "--match-head-commit", head],
                  check=False, env_extra=gh_env())
-@@ -8973,5 +9014,5 @@
+@@ -8663,5 +8751,9 @@
+             out.append(f"MERGE_WAIT #{p}: couldn't read what the merge needs: {str(e)[:120]}")
+             continue
+-        squash(p, head, "")
++        if squash(p, head, ""):
++            try:
++                close_accepted(st, p, n, head, out, attention)
++            except (RuntimeError, KeyError, TypeError, ValueError) as e:
++                attention.append(f"ATTENTION #{n}: PR #{p} merged; check issue closure: {str(e)[:160]}")
+     for p, (pr, n) in cands.items():
+         v = vf.get(str(p))
+@@ -8973,5 +9065,5 @@
  def files_changed_on_main_since(p, base):
      """Files PR `p` changes that main changed after `base`, the main commit its local verification merged with."""
 -    cmp = gh_api(f"repos/{CFG['repo']}/compare/{base}...main") or {}
 +    cmp = gh_api(f"repos/{CFG['repo']}/compare/{base}...{urllib.parse.quote(main_branch(), safe='')}") or {}
      if not cmp.get("ahead_by"):
          return []
-@@ -8992,5 +9033,5 @@
+@@ -8992,5 +9084,5 @@
      result is kept by commit, so a tick reads only the commits still running."""
      seen = ms.setdefault("main_runs", {})
 -    commits = [c["sha"] for c in gh_api(f"repos/{CFG['repo']}/commits?sha=main&per_page=20") or []]
 +    commits = [c["sha"] for c in gh_api(f"repos/{CFG['repo']}/commits?sha={main_branch()}&per_page=20") or []]
      for key in list(seen):
          if key not in commits:
-@@ -9042,5 +9083,5 @@
+@@ -9042,5 +9134,5 @@
              + "; set them with `orch.py set`")
          return True
 -    sha = (gh_api(f"repos/{CFG['repo']}/commits/main") or {}).get("sha")
 +    sha = (gh_api(f"repos/{CFG['repo']}/commits/{urllib.parse.quote(main_branch(), safe='')}") or {}).get("sha")
      if not sha:
          raise RuntimeError("main's tip couldn't be read")
-@@ -9291,6 +9332,7 @@
+@@ -9291,6 +9383,7 @@
      try:
          post_status(head, "pending", "verifying this head merged with main, in a fresh worktree", conf)
 -        run(git + ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", "main:refs/remotes/origin/main", head])
@@ -221,14 +284,14 @@
 +        res["base"] = run(git + ["rev-parse", base_ref]).stdout.strip()
          with checkout_umask():
              run(git + ["worktree", "add", "-q", "--detach", str(wt), res["base"]])
-@@ -10380,5 +10422,5 @@
+@@ -10380,5 +10473,5 @@
      """Stable id of a PR's own change at `sha`: its diff from where it leaves main."""
      git = ["git", "-C", checkout or CFG["main_checkout"]]
 -    base = subprocess.run(git + ["merge-base", "origin/main", sha], capture_output=True, text=True)
 +    base = subprocess.run(git + ["merge-base", f"origin/{main_branch()}", sha], capture_output=True, text=True)
      if base.returncode:
          return None
-@@ -10406,5 +10448,5 @@
+@@ -10406,5 +10499,5 @@
          f = subprocess.run(
              ["git", "-C", checkout or CFG["main_checkout"], "fetch", "-q", "--no-write-fetch-head", "origin",
 -             "main:refs/remotes/origin/main", reviewed, head],
