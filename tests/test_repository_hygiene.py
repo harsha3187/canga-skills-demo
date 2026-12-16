@@ -16,7 +16,8 @@ from fraud_detection.workspace.config import DEFAULT_PRIVATE_PATH, RENDER_DIR
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # Each secret, credential, data and model rule in .gitignore ignores at least one path here that no
-# other rule ignores, so deleting any of those rules fails a test.
+# other rule ignores, so deleting any of those rules fails a test. The nested paths show that data,
+# models and credentials stay ignored inside source folders too.
 MUST_BE_IGNORED = (
     # Secrets and credentials
     ".env",
@@ -30,6 +31,7 @@ MUST_BE_IGNORED = (
     "azureml/private.local.toml",
     "azureml/rendered/workspace.yml",
     "config.json",
+    "notebooks/config.json",
     ".kaggle/access_token",
     ".kaggle/profile.yaml",
     "kaggle.json",
@@ -42,16 +44,21 @@ MUST_BE_IGNORED = (
     # them, so these rules are a backup.
     ".venv/bin/python",
     ".tools/bin/uv",
+    "build/lib/fraud_detection/__init__.py",
+    "dist/fraud_detection-0.1.0-py3-none-any.whl",
     # Data
     "data/creditcard.csv",
     "data/raw/transactions.json",
     "creditcard.csv",
     "creditcardfraud.zip",
+    "components/data/creditcard.csv",
+    "src/fraud_detection/data/creditcardfraud.zip",
     "transactions.parquet",
     "features.npy",
     "features.npz",
     # Experiment runs and trained models
     "mlruns/0/meta.yaml",
+    "components/train/mlruns/0/meta.yaml",
     "mlartifacts/1/model/MLmodel",
     "mlflow.db",
     "mlflow.db-journal",
@@ -64,8 +71,16 @@ MUST_BE_IGNORED = (
     "outputs/metrics.json",
     "artifacts/report.html",
     "checkpoints/epoch-1.bin",
+    "components/train/outputs/metrics.json",
+    "downloads/artifacts/user_logs/std_log.txt",
+    "downloads/named-outputs/model/MLmodel",
+    "downloads/hd-artifacts/trial-1/std_log.txt",
+    "components/train/checkpoints/epoch-1.tar",
     "model.pt",
+    "model.pt2",
     "model.pth",
+    "pytorch_model.bin",
+    "model.h5",
     "model.ckpt",
     "model.onnx",
     "model.safetensors",
@@ -86,6 +101,11 @@ MUST_BE_COMMITTABLE = (
     "azureml/workspace.toml",
     "azureml/private.example.toml",
     "src/fraud_detection/workspace/config.py",
+    # Source folders named like a folder that is ignored only at the top of the repo
+    "components/data/component.yml",
+    "src/fraud_detection/data/__init__.py",
+    "src/fraud_detection/build/__init__.py",
+    "src/fraud_detection/dist/__init__.py",
 )
 
 # A subscription or tenant ID is a GUID. Only the all-zero GUID and the synthetic one used in tests

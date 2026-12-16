@@ -12,6 +12,8 @@ Thumbs.db
 
 # Cloud and dataset credentials. Azure ML's config.json and the Azure CLI's local
 # defaults name private resources; kaggle.json and access_token are API tokens.
+# config.json is ignored at any depth, because the Azure ML SDK also finds it in
+# a parent folder, and its samples keep a copy next to the notebooks.
 .azure/
 .azureml/
 config.json
@@ -36,14 +38,18 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
-build/
-dist/
+# Packaging writes build/ and dist/ only at the top of the repo.
+/build/
+/dist/
 .coverage
 htmlcov/
 
 # Data. Only synthetic data made by code is used in tests and CI; the real
 # dataset (a zip holding creditcard.csv) is downloaded outside Git.
-data/
+# A rule that starts with / ignores only the folder at the top of the repo,
+# where the tools write it, so a source folder such as src/fraud_detection/data/
+# can be committed. The file type rules work at any depth.
+/data/
 *.csv
 *.parquet
 *.zip
@@ -51,7 +57,11 @@ data/
 *.npz
 
 # Experiment runs and trained models. MLflow's SQLite store writes -journal,
-# -wal and -shm files next to mlflow.db.
+# -wal and -shm files next to mlflow.db. The run folders are ignored at any
+# depth: Azure ML jobs write ./outputs wherever they run, and `az ml job download`
+# writes artifacts/ and named-outputs/ (hd-artifacts/ for sweeps) under any
+# download path. They hold logs that name private resources, and model weights in
+# any file format.
 mlruns/
 mlartifacts/
 *.db
@@ -62,9 +72,14 @@ mlartifacts/
 *.sqlite3-*
 outputs/
 artifacts/
+named-outputs/
+hd-artifacts/
 checkpoints/
 *.pt
+*.pt2
 *.pth
+*.bin
+*.h5
 *.ckpt
 *.onnx
 *.safetensors

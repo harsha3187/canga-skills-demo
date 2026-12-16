@@ -146,6 +146,23 @@ Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, whi
 Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
 `tests/test_repository_hygiene.py` fails if one of them would be committed.
 
+Data, model and credential files are ignored by type at any depth, for example `*.csv`, `*.zip`, `*.pt` and
+`config.json`. So are the folders that tools write wherever they run, such as `outputs/`, `artifacts/`,
+`checkpoints/` and `mlruns/`. The folders `data/`, `build/` and `dist/` are ignored only at the top of the repo.
+So `components/data/component.yml` can be committed, but `components/data/creditcard.csv` can't.
+
+To commit a file that a rule ignores, add `!` rules below that rule in `.gitignore`, and add the path to
+`MUST_BE_COMMITTABLE` in `tests/test_repository_hygiene.py`. When a folder rule ignores the file, a `!` rule for
+the file alone does nothing, because Git never looks inside an ignored folder. So the `!` rule must name the
+folder, then ignore the folder's contents again, then allow only the file you need. For example, to commit
+`components/train/outputs/schema.yaml` while the rest of that folder stays ignored:
+
+```gitignore
+!components/train/outputs/
+components/train/outputs/*
+!components/train/outputs/schema.yaml
+```
+
 ## Prepare the Azure ML workspace configuration
 
 Phase 1 runs in its own Azure ML workspace. This repo holds the plan for it. Nothing here signs in to Azure or
