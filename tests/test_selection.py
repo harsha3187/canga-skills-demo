@@ -1,0 +1,436 @@
+import dataclasses
+import itertools
+
+import numpy as np
+import pytest
+
+from fraud_detection import selection
+from fraud_detection.evaluation import evaluate
+from fraud_detection.selection import (
+    FinalistRanking,
+    PartitionRows,
+    Scorer,
+    Spread,
+    TestResult,
+    evaluate_winner_on_test,
+    rank_finalists,
+    rank_runs,
+    score_validation,
+    summarize_finalist,
+)
+
+ROWS = 10_000
+FRAUD = 100
+LABELS = np.array([1] * FRAUD + [0] * (ROWS - FRAUD))
+FEATURES = np.zeros((ROWS, 2))
+VALIDATION = PartitionRows(
+    partition="validation", split="split-1", row_ids=np.arange(ROWS), labels=LABELS
+)
+# Disjoint rows whose labels happen to equal the validation labels.
+TEST = PartitionRows(
+    partition="test", split="split-1", row_ids=np.arange(ROWS, 2 * ROWS), labels=LABELS
+)
+
+
+def scores_for(caught, false_alarms=0, rest=7.0):
+    """Validation scores whose chosen threshold (10.0) catches `caught` fraud with `false_alarms`.
+
+    Eleven legitimate rows at 8.0 would break the target, so the remaining fraud at `rest` is
+    never flagged; a lower `rest` gives a lower average precision with the same counts.
+    """
+    scores = np.zeros(ROWS)
+    scores[:caught] = 10.0
+    scores[caught:FRAUD] = rest
+    scores[FRAUD : FRAUD + false_alarms] = 10.5
+    scores[FRAUD + false_alarms : FRAUD + false_alarms + 11] = 8.0
+    return scores
+
+
+def ticking_clock(step):
+    ticks = itertools.count(0.0, step)
+    return lambda: next(ticks)
+
+
+class CountingScore:
+    def __init__(self, scores):
+        self.scores = scores
+        self.calls = 0
+
+    def __call__(self, features):
+        self.calls += 1
+        return self.scores
+
+
+def make_run(
+    approach="mlp",
+    seed=0,
+    caught=50,
+    false_alarms=0,
+    rest=7.0,
+    seconds=1.0,
+    rows=VALIDATION,
+    params=None,
+):
+    scorer = Scorer(
+        f"{approach}-seed-{seed}", "logit", CountingScore(scores_for(caught, false_alarms, rest))
+    )
+    return score_validation(
+        approach=approach,
+        seed=seed,
+        scorer=scorer,
+        features=FEATURES,
+        feature_row_ids=rows.row_ids,
+        rows=rows,
+        params={"hidden_units": 64} if params is None else params,
+        versions={"input": "manifest-1", "code": "abc123"},
+        clock=ticking_clock(seconds),
+    )
+
+
+def make_finalist(approach, caught_by_seed, seeds=(0, 1, 2)):
+    return summarize_finalist(
+        make_run(approach, seed, caught=caught)
+        for seed, caught in zip(seeds, caught_by_seed, strict=True)
+    )
+
+
+@pytest.fixture(scope="module")
+def ranking():
+    # The mlp has the best seed and the higher mean; the cnn has the better median.
+    return rank_finalists([make_finalist("mlp", (90, 60, 60)), make_finalist("cnn", (70, 70, 50))])
+
+
+def test_runs_rank_by_fraud_caught_then_false_alarms_ap_time_name_and_seed_in_any_input_order():
+    expected = [
+        make_run("mlp", 3, caught=60, false_alarms=5),  # most fraud caught, despite false alarms
+        make_run("cnn", 0),
+        make_run("cnn", 1),
+        make_run("mlp", 0),
+        make_run("mlp", 1, seconds=2.0),
+        make_run("mlp", 2, rest=-1.0),  # lower AP
+        make_run("mlp", 4, false_alarms=2),  # more false alarms, though a higher AP than the last
+    ]
+    assert expected[-1].evaluation.average_precision > expected[-2].evaluation.average_precision
+    assert expected[4].scoring_seconds == 2.0
+
+    for order in itertools.permutations(expected):
+        assert rank_runs(order) == tuple(expected)
+
+
+def test_ranking_refuses_a_rerun_beside_the_run_it_repeats():
+    with pytest.raises(ValueError, match="share an approach and seed"):
+        rank_runs([make_run("mlp", 0), make_run("mlp", 0, caught=40)])
+
+
+def test_ranking_refuses_runs_on_other_validation_rows_even_with_the_same_labels():
+    other_ids = np.arange(ROWS)
+    other_ids[-1] = 5 * ROWS
+    other = PartitionRows(partition="validation", split="split-1", row_ids=other_ids, labels=LABELS)
+    assert other.labels_sha256 == VALIDATION.labels_sha256
+
+    with pytest.raises(ValueError, match="same validation rows"):
+        rank_runs([make_run("mlp", 0), make_run("mlp", 1, rows=other)])
+
+
+def test_the_median_seed_is_the_middle_run_by_the_whole_ranking_order():
+    two_eighties = summarize_finalist(
+        [
+            make_run("mlp", 0, caught=90),
+            make_run("mlp", 1, caught=80, false_alarms=1),
+            make_run("mlp", 2, caught=80),
+        ]
+    )
+    two_nineties = summarize_finalist(
+        [
+            make_run("mlp", 0, caught=90),
+            make_run("mlp", 1, caught=90, false_alarms=1),
+            make_run("mlp", 2, caught=80),
+        ]
+    )
+
+    # The better of the two 80s, and the worse of the two 90s.
+    assert two_eighties.median_run.seed == 2
+    assert two_nineties.median_run.seed == 1
+    assert two_eighties.seeds == (0, 1, 2)
+    assert two_eighties.recall == Spread(minimum=0.8, median=0.8, maximum=0.9)
+    assert two_eighties.false_alarms_per_10k == Spread(minimum=0.0, median=0.0, maximum=1.0)
+    assert two_eighties.scoring_seconds == Spread(minimum=1.0, median=1.0, maximum=1.0)
+
+
+def test_finalists_rank_by_their_median_run_not_their_best_seed_or_mean(ranking):
+    assert [finalist.approach for finalist in ranking.finalists] == ["cnn", "mlp"]
+    assert ranking.winner.median_run.model_version == "cnn-seed-1"
+    reversed_input = rank_finalists(reversed(ranking.finalists))
+    assert reversed_input == ranking
+
+
+def test_a_run_must_be_built_from_the_validation_partition():
+    run = make_run()
+    scores = scores_for(50)
+    threshold = run.threshold_choice.threshold
+
+    with pytest.raises(ValueError, match="rows record must be of the validation partition"):
+        dataclasses.replace(run, validation_rows=TEST)
+    with pytest.raises(ValueError, match="evaluation must be of the validation partition"):
+        dataclasses.replace(run, evaluation=evaluate(LABELS, scores, threshold, partition="test"))
+    with pytest.raises(ValueError, match="must use the rows record's labels"):
+        dataclasses.replace(
+            run, evaluation=evaluate(LABELS[::-1], scores, threshold, partition="validation")
+        )
+    with pytest.raises(ValueError, match="at the chosen threshold"):
+        dataclasses.replace(run, evaluation=evaluate(LABELS, scores, 8.0, partition="validation"))
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ({"seed": -1}, "seed must be"),
+        ({"seed": 2**32}, "seed must be"),
+        ({"seed": True}, "seed must be"),
+        ({"approach": ".."}, "approach must be"),
+        ({"approach": "mlp/../x"}, "approach must be"),
+        ({"score_kind": ""}, "score_kind must be"),
+        ({"model_version": ""}, "model_version must be"),
+        ({"params": {"seed": 1}}, "reserved"),
+        ({"params": {"version_code": "x"}}, "reserved"),
+        ({"params": {"layers": [64, 32]}}, "string, number or bool"),
+        ({"versions": {"code": "abc123"}}, "input data version"),
+        ({"versions": {"input": "m", "model": "x"}}, "comes from the scorer"),
+        ({"scoring_seconds": -1.0}, "finite and not negative"),
+        ({"scoring_seconds": float("nan")}, "finite and not negative"),
+    ],
+)
+def test_a_run_refuses_fields_that_would_break_ranking_or_reporting(change, match):
+    with pytest.raises((ValueError, TypeError), match=match):
+        dataclasses.replace(make_run(), **change)
+
+
+def test_a_finalist_is_three_seeds_of_one_approach_with_the_same_params():
+    with pytest.raises(ValueError, match="share an approach and seed"):
+        summarize_finalist([make_run("mlp", 0), make_run("mlp", 0, caught=40), make_run("mlp", 2)])
+    with pytest.raises(ValueError, match="share their params"):
+        summarize_finalist(
+            [
+                make_run("mlp", 0),
+                make_run("mlp", 1),
+                make_run("mlp", 2, params={"hidden_units": 32}),
+            ]
+        )
+    with pytest.raises(ValueError, match="one approach"):
+        summarize_finalist([make_run("mlp", 0), make_run("mlp", 1), make_run("cnn", 2)])
+    with pytest.raises(ValueError, match="exactly three"):
+        summarize_finalist([make_run("mlp", 0), make_run("mlp", 1)])
+
+
+def test_a_ranking_needs_one_seed_set_distinct_approaches_and_ranking_order(ranking):
+    with pytest.raises(ValueError, match="same seeds"):
+        rank_finalists(
+            [make_finalist("mlp", (90, 60, 60)), make_finalist("cnn", (70, 70, 50), (0, 1, 3))]
+        )
+    with pytest.raises(ValueError, match="only once"):
+        rank_finalists([ranking.winner, ranking.winner])
+    with pytest.raises(ValueError, match="ranking order"):
+        FinalistRanking(tuple(reversed(ranking.finalists)))
+
+
+def test_the_winner_is_scored_once_on_test_at_its_frozen_threshold_and_a_miss_is_reported(ranking):
+    # On test the frozen threshold lets 12 false alarms through, two more than 10,000 rows allow.
+    test_scores = np.zeros(ROWS)
+    test_scores[:60] = 10.0
+    test_scores[FRAUD : FRAUD + 12] = 11.0
+    score = CountingScore(test_scores)
+
+    result = evaluate_winner_on_test(
+        ranking,
+        scorer=Scorer("cnn-seed-1", "logit", score),
+        features=FEATURES,
+        feature_row_ids=TEST.row_ids,
+        rows=TEST,
+    )
+
+    assert score.calls == 1
+    assert (result.approach, result.seed, result.threshold) == ("cnn", 1, 10.0)
+    assert result.frozen is ranking.winner.median_run
+    evaluation = result.evaluation
+    assert (evaluation.partition, evaluation.threshold) == ("test", 10.0)
+    assert (evaluation.true_positives, evaluation.false_negatives) == (60, 40)
+    assert (evaluation.false_positives, evaluation.excess_false_alarms) == (12, 2)
+    assert not evaluation.target_met
+
+
+def _shares_a_validation_row():
+    ids = np.arange(ROWS, 2 * ROWS)
+    ids[-1] = 0
+    return PartitionRows(partition="test", split="split-1", row_ids=ids, labels=LABELS)
+
+
+@pytest.mark.parametrize(
+    ("version", "kind", "rows", "feature_ids", "match"),
+    [
+        ("cnn-seed-0", "logit", TEST, None, "winner's median checkpoint"),
+        ("mlp-seed-1", "logit", TEST, None, "winner's median checkpoint"),
+        ("cnn-seed-1", "reconstruction_error", TEST, None, "winner's median checkpoint"),
+        ("cnn-seed-1", "logit", VALIDATION, None, "test partition only"),
+        (
+            "cnn-seed-1",
+            "logit",
+            PartitionRows(partition="test", split="split-2", row_ids=TEST.row_ids, labels=LABELS),
+            None,
+            "from split 'split-1'",
+        ),
+        ("cnn-seed-1", "logit", _shares_a_validation_row(), None, "share a row ID"),
+        ("cnn-seed-1", "logit", TEST, TEST.row_ids[::-1], "same order"),
+    ],
+)
+def test_a_refused_test_request_never_scores_the_test_rows(
+    ranking, version, kind, rows, feature_ids, match
+):
+    score = CountingScore(np.zeros(ROWS))
+
+    with pytest.raises(ValueError, match=match):
+        evaluate_winner_on_test(
+            ranking,
+            scorer=Scorer(version, kind, score),
+            features=FEATURES,
+            feature_row_ids=rows.row_ids if feature_ids is None else feature_ids,
+            rows=rows,
+        )
+    assert score.calls == 0
+
+
+def test_a_test_result_is_issued_only_by_evaluate_winner_on_test(ranking):
+    result = evaluate_winner_on_test(
+        ranking,
+        scorer=Scorer("cnn-seed-1", "logit", CountingScore(np.zeros(ROWS))),
+        features=FEATURES,
+        feature_row_ids=TEST.row_ids,
+        rows=TEST,
+    )
+    fields = {
+        "ranking": ranking,
+        "model_version": "cnn-seed-1",
+        "score_kind": "logit",
+        "test_rows": TEST,
+        "evaluation": result.evaluation,
+    }
+
+    with pytest.raises(ValueError, match="issued only by"):
+        TestResult(**fields)
+    with pytest.raises(ValueError, match="issued only by"):
+        dataclasses.replace(result, evaluation=result.evaluation)
+    # Even holding the token, a test-tuned threshold or another checkpoint is refused.
+    retuned = evaluate(LABELS, np.zeros(ROWS), 0.0, partition="test")
+    with pytest.raises(ValueError, match="frozen threshold"):
+        TestResult(**{**fields, "evaluation": retuned}, _issued_by=selection._ISSUE)
+    with pytest.raises(ValueError, match="winner's median checkpoint"):
+        TestResult(**{**fields, "model_version": "mlp-seed-1"}, _issued_by=selection._ISSUE)
+
+
+@pytest.mark.parametrize(
+    ("rows", "feature_ids", "match"),
+    [
+        (TEST, TEST.row_ids, "validation partition only"),
+        (VALIDATION, VALIDATION.row_ids[::-1], "same order"),
+        (VALIDATION, VALIDATION.row_ids.astype(np.float64), "same order"),
+    ],
+)
+def test_validation_scoring_refuses_test_rows_or_other_feature_rows_before_scoring(
+    rows, feature_ids, match
+):
+    score = CountingScore(np.zeros(ROWS))
+
+    with pytest.raises(ValueError, match=match):
+        score_validation(
+            approach="mlp",
+            seed=0,
+            scorer=Scorer("mlp-seed-0", "logit", score),
+            features=FEATURES,
+            feature_row_ids=feature_ids,
+            rows=rows,
+            params={},
+            versions={"input": "manifest-1"},
+        )
+    assert score.calls == 0
+
+
+def test_scoring_time_is_the_median_of_timed_calls_after_a_warm_up():
+    score = CountingScore(scores_for(50))
+    ticks = iter([0.0, 5.0, 10.0, 11.0, 20.0, 22.0])
+
+    run = score_validation(
+        approach="mlp",
+        seed=0,
+        scorer=Scorer("mlp-seed-0", "logit", score),
+        features=FEATURES,
+        feature_row_ids=VALIDATION.row_ids,
+        rows=VALIDATION,
+        params={},
+        versions={"input": "manifest-1"},
+        clock=lambda: next(ticks),
+    )
+
+    assert score.calls == 4
+    assert run.scoring_seconds == 2.0
+    assert (run.model_version, run.score_kind) == ("mlp-seed-0", "logit")
+    assert run.evaluation.true_positives == 50
+
+
+@pytest.mark.parametrize(
+    ("scores", "match"),
+    [(np.zeros(ROWS - 1), "one score per row"), (np.full(ROWS, np.nan), "not finite")],
+)
+def test_validation_scoring_needs_one_finite_score_per_row(scores, match):
+    with pytest.raises(ValueError, match=match):
+        score_validation(
+            approach="mlp",
+            seed=0,
+            scorer=Scorer("mlp-seed-0", "logit", CountingScore(scores)),
+            features=FEATURES,
+            feature_row_ids=VALIDATION.row_ids,
+            rows=VALIDATION,
+            params={},
+            versions={"input": "manifest-1"},
+        )
+
+
+def test_a_rows_record_keeps_read_only_copies_and_is_equal_only_for_the_same_rows():
+    ids = np.array([7, 3, 9])
+    labels = [0, 1, 0]
+    rows = PartitionRows(partition="validation", split="split-1", row_ids=ids, labels=labels)
+    ids[0] = 99
+
+    assert rows.row_ids.tolist() == [7, 3, 9]
+    assert rows.labels.tolist() == [0, 1, 0]
+    with pytest.raises(ValueError, match="read-only"):
+        rows.labels[0] = 1
+    same = PartitionRows(partition="validation", split="split-1", row_ids=[7, 3, 9], labels=labels)
+    assert same == rows
+    assert hash(same) == hash(rows)
+    reordered = PartitionRows(
+        partition="validation", split="split-1", row_ids=[3, 7, 9], labels=labels
+    )
+    assert reordered != rows
+    assert reordered.labels_sha256 == rows.labels_sha256
+
+
+@pytest.mark.parametrize(
+    ("change", "error", "match"),
+    [
+        ({"row_ids": [1, 1, 2]}, ValueError, "unique"),
+        ({"row_ids": [1.0, 2.0, 3.0]}, TypeError, "integers"),
+        ({"row_ids": []}, ValueError, "non-empty"),
+        ({"labels": [0, 2, 1]}, ValueError, "0 or 1"),
+        ({"labels": [0, 1]}, ValueError, "one label per row ID"),
+        ({"partition": "train"}, ValueError, "partition must be"),
+        ({"split": ""}, ValueError, "split must be"),
+    ],
+)
+def test_a_rows_record_refuses_rows_it_cannot_identify(change, error, match):
+    fields = {
+        "partition": "validation",
+        "split": "split-1",
+        "row_ids": [1, 2, 3],
+        "labels": [0, 1, 0],
+    }
+    with pytest.raises(error, match=match):
+        PartitionRows(**{**fields, **change})
