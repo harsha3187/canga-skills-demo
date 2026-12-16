@@ -5,7 +5,7 @@ description = "Credit card fraud detection experiments on synthetic and public d
 readme = "README.md"
 license = "MIT"
 requires-python = "==3.12.*"
-dependencies = []
+dependencies = ["numpy==2.5.5", "torch==2.15.0"]
 
 [dependency-groups]
 dev = ["pytest==9.2.0", "ruff==0.17.7"]
@@ -14,6 +14,15 @@ dev = ["pytest==9.2.0", "ruff==0.17.7"]
 required-version = "==0.13.16"
 python-preference = "only-managed"
 no-build = true
+
+# CPU-only PyTorch wheels for Linux and Windows; macOS wheels on PyPI are already CPU-only.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.ruff]
 line-length = 100
