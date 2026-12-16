@@ -43,16 +43,22 @@ check: lint test
 install: $(UV_READY)
 	$(UV) sync --locked
 
+# Run the tools as modules of the project's Python. `uv run ruff` would fall back to any ruff on PATH
+# when the dev group isn't installed (for example with UV_NO_DEV=1); this fails with
+# "No module named ruff" instead. -I ignores PYTHONPATH and keeps the repo root and user site-packages
+# off sys.path. UV_NO_PROJECT and UV_ISOLATED would make `uv run` use another Python, so only the
+# copies in the environment that `install` synced can run.
+unexport UV_NO_PROJECT UV_ISOLATED
 lint: install
-	$(UV) run --no-sync ruff check .
-	$(UV) run --no-sync ruff format --check .
+	$(UV) run --no-sync python -I -m ruff check .
+	$(UV) run --no-sync python -I -m ruff format --check .
 
 format: install
-	$(UV) run --no-sync ruff check --fix .
-	$(UV) run --no-sync ruff format .
+	$(UV) run --no-sync python -I -m ruff check --fix .
+	$(UV) run --no-sync python -I -m ruff format .
 
 test: install
-	$(UV) run --no-sync pytest
+	$(UV) run --no-sync python -I -m pytest
 
 # Bootstrap again only when the uv pin changes. The stamp is written last, so a failed install is retried.
 $(UV_READY): tools/uv-requirements.txt

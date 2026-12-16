@@ -110,6 +110,8 @@ The first run creates two folders that Git ignores, and later runs reuse them. T
 
 - `.tools/` holds uv 0.13.16, installed from `tools/uv-requirements.txt`, which pins the hash of every uv file.
 - `.venv/` holds Python 3.12.16, which uv downloads, and the tools locked in `uv.lock`, such as ruff and pytest.
+  `make check` runs ruff and pytest only from here, so it fails with `No module named ruff` when they are
+  missing, for example when `UV_NO_DEV` is set, even if another copy is on your `PATH` or `PYTHONPATH`.
 
 | Task | Command |
 |---|---|
@@ -145,6 +147,23 @@ tests pass in a fake. The package doesn't depend on MLflow.
 Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, which have the same columns as the
 Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
 `tests/test_repository_hygiene.py` fails if one of them would be committed.
+
+Data, model and credential files are ignored by type at any depth, for example `*.csv`, `*.zip`, `*.pt` and
+`config.json`. So are the folders that tools write wherever they run, such as `outputs/`, `artifacts/`,
+`checkpoints/` and `mlruns/`. The folders `data/`, `build/` and `dist/` are ignored only at the top of the repo.
+So `components/data/component.yml` can be committed, but `components/data/creditcard.csv` can't.
+
+To commit a file that a rule ignores, add `!` rules below that rule in `.gitignore`, and add the path to
+`MUST_BE_COMMITTABLE` in `tests/test_repository_hygiene.py`. When a folder rule ignores the file, a `!` rule for
+the file alone does nothing, because Git never looks inside an ignored folder. So the `!` rule must name the
+folder, then ignore the folder's contents again, then allow only the file you need. For example, to commit
+`components/train/outputs/schema.yaml` while the rest of that folder stays ignored:
+
+```gitignore
+!components/train/outputs/
+components/train/outputs/*
+!components/train/outputs/schema.yaml
+```
 
 ## Prepare the Azure ML workspace configuration
 
