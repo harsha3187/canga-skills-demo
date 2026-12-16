@@ -48,6 +48,7 @@ REGISTRY_SKUS = ("Basic", "Standard", "Premium")
 
 REGION_RE = re.compile(r"[a-z][a-z0-9]{2,30}")
 GUID_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
+TARGET_RE = re.compile(r"[0-9a-f]{12}")
 RESOURCE_GROUP_RE = re.compile(r"[A-Za-z0-9_.()\-]{0,89}[A-Za-z0-9_()\-]")
 WORKSPACE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{2,32}")
 COMPUTE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{0,14}[A-Za-z0-9]")
@@ -149,6 +150,7 @@ class Settings:
 class RegionCheck:
     """Results of the read-only Azure ML checks for one region, recorded by hand in #18."""
 
+    target: str
     checked_on: dt.date
     policy_permitted: bool
     size_supported: bool
@@ -534,9 +536,7 @@ def load_private(path: Path, settings: Settings) -> PrivateConfig:
         root.fail("fallback_regions", "repeats a region from the committed preference")
         fallbacks = None
     candidates = settings.region_preference + (fallbacks or ())
-    checks = _read_checks(
-        root.table("checks", optional=True), candidates, subscription_id, problems
-    )
+    checks = _read_checks(root.table("checks", optional=True), candidates, problems)
     root.finish()
 
     if problems:
@@ -545,12 +545,9 @@ def load_private(path: Path, settings: Settings) -> PrivateConfig:
 
 
 def _read_checks(
-    table: _Table | None,
-    candidates: tuple[str, ...],
-    subscription_id: str | None,
-    problems: list[str],
+    table: _Table | None, candidates: tuple[str, ...], problems: list[str]
 ) -> dict[str, RegionCheck]:
-    """Read one table per region. Each must name the subscription it was checked in."""
+    """Read one table per region; choose_region decides whether each still fits the plan."""
     checks: dict[str, RegionCheck] = {}
     if table is None:
         return checks
@@ -565,18 +562,7 @@ def _read_checks(
         entry = table.table(region)
         if entry is None:
             continue
-        checked_in = entry.text("subscription_id", "a subscription GUID", GUID_RE)
-        if (
-            checked_in is not None
-            and subscription_id is not None
-            and checked_in.lower() != subscription_id.lower()
-        ):
-            entry.fail(
-                "subscription_id",
-                "is not the subscription_id at the top of the file; run the checks again in"
-                " that subscription",
-            )
-            checked_in = None
+        target = entry.text("target", "the 12-character target that validate prints", TARGET_RE)
         checked_on = _read_date(entry, "checked_on")
         policy = entry.flag("policy_permitted")
         supported = entry.flag("size_supported")
@@ -584,8 +570,8 @@ def _read_checks(
         regional = entry.integer("regional_cores_free", 0, 1_000_000)
         hosting = entry.integer("hosting_family_cores_free", 0, 1_000_000)
         entry.finish()
-        values = (checked_on, policy, supported, family, regional, hosting)
-        if checked_in is not None and all(value is not None for value in values):
+        values = (target, checked_on, policy, supported, family, regional, hosting)
+        if all(value is not None for value in values):
             checks[region] = RegionCheck(*values)
     table.finish()
     return checks
@@ -688,15 +674,39 @@ def today() -> dt.date:
     return dt.date.today()
 
 
+def short_hash(payload: object) -> str:
+    """The first 12 hex digits of a SHA-256 of `payload` as canonical JSON."""
+    text = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def check_target(settings: Settings, private: PrivateConfig, region: str) -> str:
+    """What a region's read-only checks are for: the subscription, names, region and settings.
+
+    Policy and quota can depend on any of them, so a check recorded for another target counts as
+    not checked. Fallback regions and the recorded checks themselves are left out.
+    """
+    return short_hash(
+        {
+            "checks_for": region,
+            "settings": asdict(settings),
+            "subscription_id": private.subscription_id.lower(),
+            "resource_group": private.resource_group,
+            "workspace_name": private.workspace_name,
+        }
+    )
+
+
 def choose_region(
     settings: Settings, private: PrivateConfig, on: dt.date | None = None
 ) -> RegionChoice:
     """Pick the first candidate with permitted capacity, in order, East US 2 first.
 
-    A candidate with no recorded check, or a check more than MAX_CHECK_AGE_DAYS old on `on`
-    (default today), stops the walk as "pending", so a later region is chosen only when every
-    earlier one was checked recently and rejected. Training capacity decides; hosting gaps become
-    open items. When nothing qualifies the answer is "stop", never another size.
+    A candidate with no recorded check, a check for another target (see check_target), or a check
+    more than MAX_CHECK_AGE_DAYS old on `on` (default today) stops the walk as "pending", so a
+    later region is chosen only when every earlier one was checked recently and rejected. Training
+    capacity decides; hosting gaps become open items. When nothing qualifies the answer is "stop",
+    never another size.
     """
     on = on or today()
     compute = settings.compute
@@ -706,9 +716,18 @@ def choose_region(
     notes: list[str] = []
     for region in candidate_regions(settings, private):
         check = private.checks.get(region)
+        target = check_target(settings, private, region)
         if check is None:
             notes.append(
                 f"{region}: not checked yet; record the read-only checks in [checks.{region}]"
+                f' with target = "{target}"'
+            )
+            return RegionChoice(None, "pending", tuple(notes), ())
+        if check.target != target:
+            notes.append(
+                f"{region}: the checks were recorded for another target; the subscription,"
+                " resource group, workspace name or committed settings changed since. Run them"
+                f' again and record target = "{target}"'
             )
             return RegionChoice(None, "pending", tuple(notes), ())
         age = (on - check.checked_on).days
@@ -751,10 +770,3 @@ def choose_region(
             )
         return RegionChoice(region, "chosen", tuple(notes), tuple(open_items))
     return RegionChoice(None, "stop", tuple(notes), ())
-
-
-def fingerprint(settings: Settings, private: PrivateConfig, region: str) -> str:
-    """A short hash of everything that shapes the plan, to match rendered files to an estimate."""
-    payload = {"settings": asdict(settings), "private": asdict(private), "region": region}
-    text = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]

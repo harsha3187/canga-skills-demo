@@ -21,14 +21,15 @@ from fraud_detection.workspace.config import (
     PrivateConfig,
     RegionChoice,
     Settings,
+    candidate_regions,
+    check_target,
     choose_region,
-    fingerprint,
     hosting_cores_needed,
     load_private,
     load_settings,
     training_cores_needed,
 )
-from fraud_detection.workspace.render import render_specs, write_specs
+from fraud_detection.workspace.render import fingerprint, render_specs, write_specs
 
 STOP_MESSAGE = (
     "stop: no candidate region has the permitted capacity for the approved cluster."
@@ -102,6 +103,8 @@ def _validate(args: argparse.Namespace) -> int:
         f" {hosting_cores_needed(settings)} cores of {hosting.quota_family}"
         " with the upgrade reserve"
     )
+    for region in candidate_regions(settings, private):
+        print(f"checks target for {region}: {check_target(settings, private, region)}")
     for note in choice.notes:
         print(f"  {note}")
     if choice.status == "pending":

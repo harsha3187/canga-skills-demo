@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from fraud_detection.workspace import config
+from fraud_detection.workspace import config, costs, render
 from fraud_detection.workspace.__main__ import main
 from fraud_detection.workspace.config import (
     ConfigError,
@@ -32,14 +32,13 @@ SETTINGS = REPO_ROOT / "azureml" / "workspace.toml"
 TEMPLATE = REPO_ROOT / "azureml" / "private.example.toml"
 
 SUB = "11111111-2222-3333-4444-555555555555"
-OTHER_SUB = "00000000-0000-0000-0000-000000000000"
+OTHER_SUB = SUB.replace("1", "2")
 RG = "rg-synthetic-fraud-demo"
 WS = "mlw-synthetic-fraud-demo"
 PRIVATE_VALUES = (SUB, RG, WS)
 HEAD = f'subscription_id = "{SUB}"\nresource_group = "{RG}"\nworkspace_name = "{WS}"\n'
 
 PASSING = {
-    "subscription_id": f'"{SUB}"',
     "checked_on": config.today().isoformat(),
     "policy_permitted": True,
     "size_supported": True,
@@ -49,9 +48,14 @@ PASSING = {
 }
 
 
+def _target(region):
+    private = config.PrivateConfig(SUB, RG, WS, (), {})
+    return config.check_target(load_settings(SETTINGS), private, region)
+
+
 def _check(region, **changes):
     lines = [f"[checks.{region}]"]
-    for key, value in {**PASSING, **changes}.items():
+    for key, value in {"target": f'"{_target(region)}"', **PASSING, **changes}.items():
         text = str(value).lower() if isinstance(value, bool) else str(value)
         lines.append(f"{key} = {text}")
     return "\n".join(lines) + "\n"
@@ -140,7 +144,7 @@ def test_template_must_be_filled_in(tmp_path, settings):
         (HEAD, 'fallback_regions = ["eastus2"]\n', "repeats a region"),
         (HEAD, 'fallback_regions = ["East US"]\n', "Azure region names"),
         (HEAD, _check("westus3"), r"not a candidate \(name not shown\)"),
-        (HEAD, _check("eastus2", subscription_id=f'"{OTHER_SUB}"'), "run the checks again"),
+        (HEAD, _check("eastus2", target='"not-a-target"'), "target must be the 12-character"),
         (HEAD, _check("eastus2", checked_on="2026-01-31T10:00:00"), "must be a date"),
         (HEAD, _check("eastus2", family_cores_free=-1), "family_cores_free must be from 0"),
         (HEAD, _check("eastus2", policy_permitted='"yes"'), "must be true or false"),
@@ -157,7 +161,7 @@ def test_private_problems_name_the_field_never_the_value(tmp_path, settings, hea
         load_private(path, settings)
 
     _assert_private_values_hidden(str(info.value))
-    for value in ("not-a-guid", "westus3", OTHER_SUB, WS.replace("-", "_")):
+    for value in ("not-a-guid", "westus3", WS.replace("-", "_")):
         assert value not in str(info.value)
     assert info.value.__cause__ is None
 
@@ -259,6 +263,27 @@ def test_old_or_future_checks_count_as_not_checked(tmp_path, settings, checks, o
 
     assert choice.status == status
     assert note in " ".join(choice.notes)
+
+
+def test_checks_for_another_target_count_as_not_checked(tmp_path, settings):
+    recorded = _check("eastus2")
+    smaller = load_settings(
+        _settings_with(tmp_path, "max_concurrent_jobs = 4", "max_concurrent_jobs = 3")
+    )
+    cases = [
+        (settings, _private(tmp_path / "rg", recorded, head=HEAD.replace(RG, f"{RG}-2"))),
+        (settings, _private(tmp_path / "sub", recorded, head=HEAD.replace(SUB, OTHER_SUB))),
+        (smaller, _private(tmp_path / "same", recorded)),
+    ]
+
+    for plan, path in cases:
+        private = load_private(path, plan)
+        choice = choose_region(plan, private)
+
+        assert choice.status == "pending"
+        assert "recorded for another target" in choice.notes[0]
+        assert f'target = "{config.check_target(plan, private, "eastus2")}"' in choice.notes[0]
+        _assert_private_values_hidden(choice.notes[0])
 
 
 def _git(cwd, *args):
@@ -365,16 +390,22 @@ def test_render_is_deterministic_and_matches_the_approved_cluster(tmp_path, sett
     assert target["fingerprint"] in header
 
 
-def test_fingerprint_changes_with_the_plan(tmp_path, settings):
+def test_fingerprint_changes_with_the_plan(tmp_path, settings, monkeypatch):
     private, _ = _chosen(tmp_path, settings)
     smaller = load_settings(
         _settings_with(tmp_path, "max_concurrent_jobs = 4", "max_concurrent_jobs = 3")
     )
-    stamp = config.fingerprint(settings, private, "eastus2")
+    stamp = render.fingerprint(settings, private, "eastus2")
 
-    assert stamp == config.fingerprint(load_settings(SETTINGS), private, "eastus2")
-    assert stamp != config.fingerprint(smaller, private, "eastus2")
-    assert stamp != config.fingerprint(settings, private, "westus3")
+    assert stamp == render.fingerprint(load_settings(SETTINGS), private, "eastus2")
+    assert stamp != render.fingerprint(smaller, private, "eastus2")
+    assert stamp != render.fingerprint(settings, private, "westus3")
+    with monkeypatch.context() as patch:
+        patch.setattr(render, "plan_lines", lambda plan, region: costs.plan_lines(plan, region)[1:])
+        assert stamp != render.fingerprint(settings, private, "eastus2")
+    with monkeypatch.context() as patch:
+        patch.setattr(render, "COMPUTE_SCHEMA", "https://example.invalid/compute.schema.json")
+        assert stamp != render.fingerprint(settings, private, "eastus2")
 
 
 def test_render_refuses_without_a_chosen_region(tmp_path, settings):
@@ -420,6 +451,44 @@ def test_failed_rewrite_keeps_the_previous_files(repo, tmp_path, settings, monke
         write_specs(newer, out_dir)
 
     assert {path.name: path.read_text(encoding="utf-8") for path in out_dir.iterdir()} == specs
+
+
+def test_failed_move_leaves_no_mixed_set(repo, tmp_path, settings, monkeypatch):
+    private, choice = _chosen(tmp_path, settings)
+    specs = render_specs(settings, private, choice)
+    out_dir = repo / ".azureml" / "rendered"
+    write_specs(specs, out_dir)
+    newer = {name: text.replace("eastus2", "westus3") for name, text in specs.items()}
+    real_replace = os.replace
+    moved = []
+
+    def replace_failing_on_the_second_file(source, destination):
+        moved.append(destination)
+        if len(moved) == 2:
+            raise OSError("device busy")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace_failing_on_the_second_file)
+    with pytest.raises(OSError, match="device busy"):
+        write_specs(newer, out_dir)
+
+    assert list(out_dir.iterdir()) == []
+
+
+def test_write_specs_refuses_a_link_where_a_file_goes(repo, tmp_path, settings):
+    private, choice = _chosen(tmp_path, settings)
+    specs = render_specs(settings, private, choice)
+    out_dir = repo / ".azureml" / "rendered"
+    out_dir.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere.json"
+    (out_dir / "target.json").symlink_to(elsewhere)
+
+    with pytest.raises(ConfigError, match="not a regular file"):
+        write_specs(specs, out_dir)
+
+    assert (out_dir / "target.json").is_symlink()
+    assert sorted(path.name for path in out_dir.iterdir()) == ["target.json"]
+    assert not elsewhere.exists()
 
 
 def _run(capsys, *argv, fetch=None):

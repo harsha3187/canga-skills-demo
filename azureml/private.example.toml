@@ -15,10 +15,12 @@ workspace_name = "<new workspace name>"
 # fallback_regions = ["<region>"]
 
 # Results of the read-only checks in #18, one table per region; see the README. A region with no
-# table, or with checks more than 7 days old, counts as "not checked yet", and no later region is
-# chosen until it is checked. subscription_id must be the same GUID as at the top of this file.
+# table, with checks more than 7 days old, or with checks for another target counts as "not
+# checked yet", and no later region is chosen until it is checked. Copy target from the line that
+# validate prints for the region. It changes when the subscription, resource group, workspace
+# name or committed settings change, and then the checks must be run again.
 # [checks.eastus2]
-# subscription_id = "<the same subscription GUID>"
+# target = "<the target validate prints for this region>"
 # checked_on = 2026-01-31
 # policy_permitted = true
 # size_supported = true

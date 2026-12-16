@@ -175,22 +175,23 @@ DSv3 cores, it is skipped and the next region is tried.
 ### The read-only checks, for #18
 
 Run these for each candidate region and record the results in `[checks.<region>]`. Free cores are the limit
-minus the current value in the usages output. Each table also records `subscription_id`, the subscription the
-checks ran in. It must match the one at the top of the file, so checks from another subscription can't be reused
-by mistake.
+minus the current value in the usages output. Each table also records `target`, which `validate` prints for each
+candidate region, such as `checks target for eastus2: 3f2a…`. It changes when the subscription, resource group,
+workspace name or committed settings change. For example, if you rename the resource group after recording the
+checks, the region is pending again until you run the checks again and record the new target.
 
 ```sh
 az account show --subscription "$SUBSCRIPTION_ID" --query "{name:name, state:state}"
 az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/usages?api-version=2025-04-01"
 az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/vmSizes?api-version=2025-04-01"
-az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, notScopes:notScopes}"
-az policy exemption list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{name:displayName, assignment:policyAssignmentId, category:exemptionCategory, expires:expiresOn}"
+az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters}"
+az policy exemption list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn}"
 az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
 ```
 
 | Field | Where it comes from |
 |---|---|
-| `subscription_id` | The subscription the commands above ran in |
+| `target` | The line `validate` prints for the region |
 | `checked_on` | The date you ran them, such as `2026-03-01` |
 | `family_cores_free` | "Standard DSv3 Family Cluster Dedicated vCPUs" in the usages output |
 | `regional_cores_free` | "Total Cluster Dedicated Regional vCPUs" in the usages output |
@@ -208,7 +209,17 @@ parameter, so read the assignment's `parameters` as well. Look for deny effects 
   Application Insights and Log Analytics workspace, and the compute cluster.
 - the container registry's admin user, which Azure ML may turn on.
 
-An assignment with `enforcement` set to `DoNotEnforce`, or one covered by an exemption, doesn't block.
+An assignment with `enforcement` set to `DoNotEnforce` doesn't block. An exemption clears a deny only when all of
+these hold:
+
+- its `assignment` is the denying assignment's `id`, exactly;
+- its `id` starts with `/subscriptions/<the subscription>/providers/` or names a management group above the
+  subscription. `--disable-scope-strict-match` also lists exemptions on other resource groups, which don't cover
+  the new one;
+- `policies` is empty or names the denying policy inside an initiative;
+- `expires` is empty or later than the day #18 creates the workspace.
+
+For example, an exemption for "Allowed locations" on another team's resource group doesn't let East US 2 through.
 `--disable-scope-strict-match` includes assignments and exemptions inherited from management groups. If you can't
 tell, leave the region's table out, so the region stays pending.
 
@@ -226,8 +237,10 @@ az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSC
 ```
 
 Before that, #18 checks that `workspace.yml`, `compute.yml` and `target.json` show the same fingerprint as the
-approved estimate. A different fingerprint means the files and the estimate came from different plans, so render
-and estimate again.
+approved estimate. The fingerprint covers the settings, the private values and the region, and also the files
+`render` writes and the meters `estimate` prices. So a different fingerprint means the files and the estimate came
+from different plans or different code, for example a new meter added after the estimate. Render and estimate
+again.
 
 `workspace.yml` sets `allow_roleassignment_on_rg: true`. It's Azure ML's default, written out so it's approved on
 purpose (D-17): the workspace's managed identity gets the Azure AI Administrator role on its own resource group.
