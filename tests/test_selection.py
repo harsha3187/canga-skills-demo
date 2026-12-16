@@ -194,6 +194,8 @@ def test_a_run_must_be_built_from_the_validation_partition():
         ({"params": {"seed": 1}}, "reserved"),
         ({"params": {"version_code": "x"}}, "reserved"),
         ({"params": {"layers": [64, 32]}}, "string, number or bool"),
+        ({"params": {"config": "x" * 6_001}}, "at most 6000 characters"),
+        ({"versions": {"input": "m" * 6_001}}, "at most 6000 characters"),
         ({"versions": {"code": "abc123"}}, "input data version"),
         ({"versions": {"input": "m", "model": "x"}}, "comes from the scorer"),
         ({"scoring_seconds": -1.0}, "finite and not negative"),
@@ -318,7 +320,7 @@ def test_a_test_result_is_issued_only_by_evaluate_winner_on_test(ranking):
         TestResult(**fields)
     with pytest.raises(ValueError, match="issued only by"):
         dataclasses.replace(result, evaluation=result.evaluation)
-    # Even holding the token, a test-tuned threshold or another checkpoint is refused.
+    # Even holding the token, a test-tuned threshold or a claim of another checkpoint is refused.
     retuned = evaluate(LABELS, np.zeros(ROWS), 0.0, partition="test")
     with pytest.raises(ValueError, match="frozen threshold"):
         TestResult(**{**fields, "evaluation": retuned}, _issued_by=selection._ISSUE)
@@ -375,6 +377,32 @@ def test_scoring_time_is_the_median_of_timed_calls_after_a_warm_up():
     assert run.evaluation.true_positives == 50
 
 
+def test_validation_scoring_keeps_the_warm_up_scores_and_passes_the_scorer_an_array():
+    # This scorer reuses one buffer and ranks the rows backwards on every timed call.
+    buffer = np.zeros(ROWS)
+    calls = []
+
+    def score(features):
+        assert isinstance(features, np.ndarray)
+        buffer[:] = scores_for(50) if not calls else -scores_for(50)
+        calls.append(features.shape)
+        return buffer
+
+    run = score_validation(
+        approach="mlp",
+        seed=0,
+        scorer=Scorer("mlp-seed-0", "logit", score),
+        features=FEATURES.tolist(),
+        feature_row_ids=VALIDATION.row_ids,
+        rows=VALIDATION,
+        params={},
+        versions={"input": "manifest-1"},
+    )
+
+    assert calls == [(ROWS, 2)] * 4
+    assert (run.threshold_choice.threshold, run.evaluation.true_positives) == (10.0, 50)
+
+
 @pytest.mark.parametrize(
     ("scores", "match"),
     [(np.zeros(ROWS - 1), "one score per row"), (np.full(ROWS, np.nan), "not finite")],
@@ -420,6 +448,8 @@ def test_a_rows_record_keeps_read_only_copies_and_is_equal_only_for_the_same_row
         ({"row_ids": [1.0, 2.0, 3.0]}, TypeError, "integers"),
         ({"row_ids": []}, ValueError, "non-empty"),
         ({"labels": [0, 2, 1]}, ValueError, "0 or 1"),
+        ({"labels": [0, 0, 0]}, ValueError, "one fraud row and one legitimate row"),
+        ({"labels": [1, 1, 1]}, ValueError, "one fraud row and one legitimate row"),
         ({"labels": [0, 1]}, ValueError, "one label per row ID"),
         ({"partition": "train"}, ValueError, "partition must be"),
         ({"split": ""}, ValueError, "split must be"),

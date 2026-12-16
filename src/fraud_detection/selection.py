@@ -38,6 +38,8 @@ RESERVED_PARAMS = frozenset(
 ParamValue = str | int | float | bool
 
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
+# MLflow 3 silently truncates a param value longer than this, so longer values are refused.
+MAX_PARAM_LENGTH = 6_000
 _INT64_MAX = np.iinfo(np.int64).max
 # Only evaluate_winner_on_test holds this, so only it issues a TestResult.
 _ISSUE = object()
@@ -53,6 +55,8 @@ def _check_name(what: str, value: object) -> None:
 def _check_text(what: str, value: object) -> None:
     if not isinstance(value, str) or not value:
         raise ValueError(f"{what} must be a non-empty string, got {value!r}")
+    if len(value) > MAX_PARAM_LENGTH:
+        raise ValueError(f"{what} must be at most {MAX_PARAM_LENGTH} characters")
 
 
 def _read_only(values: np.ndarray) -> np.ndarray:
@@ -96,6 +100,8 @@ class PartitionRows:
             raise ValueError(f"need one label per row ID, got {y.shape} labels for {ids.size} IDs")
         if not np.isin(y, (0, 1)).all():
             raise ValueError("labels must be 0 or 1")
+        if y.all() or not y.any():
+            raise ValueError("a partition needs at least one fraud row and one legitimate row")
         y = y.astype(np.uint8)
         digest = hashlib.sha256(ids.astype("<i8").tobytes())
         digest.update(y.tobytes())
@@ -152,6 +158,8 @@ def _checked_params(params: Mapping[str, ParamValue]) -> Mapping[str, ParamValue
             raise ValueError(f"param name {key!r} is reserved for the report")
         if not isinstance(value, str | int | float):
             raise TypeError(f"param {key!r} must be a string, number or bool, got {value!r}")
+        if len(str(value)) > MAX_PARAM_LENGTH:
+            raise ValueError(f"param {key!r} must be at most {MAX_PARAM_LENGTH} characters")
     return MappingProxyType(params)
 
 
@@ -211,16 +219,22 @@ class RunResult:
 
 def _check_feature_rows(
     features: ArrayLike, feature_row_ids: ArrayLike, rows: PartitionRows
-) -> None:
+) -> np.ndarray:
+    """Check the features are the record's rows in order, and return them as an array."""
     ids = np.asarray(feature_row_ids)
     if ids.dtype.kind not in "iu" or not np.array_equal(ids, rows.row_ids):
         raise ValueError("the feature rows must be the rows record's rows, in the same order")
-    if len(features) != rows.rows:
-        raise ValueError(f"need one feature row per row ID, got {len(features)} for {rows.rows}")
+    features = np.asarray(features)
+    if features.ndim == 0 or len(features) != rows.rows:
+        raise ValueError(
+            f"need one feature row per row ID, got shape {features.shape} for {rows.rows} rows"
+        )
+    return features
 
 
-def _scores(scorer: Scorer, features: ArrayLike, rows: int) -> np.ndarray:
-    scores = np.asarray(scorer.score(features), dtype=np.float64)
+def _scores(scorer: Scorer, features: np.ndarray, rows: int) -> np.ndarray:
+    # A copy, so a scorer that reuses its output buffer cannot change these scores later.
+    scores = np.array(scorer.score(features), dtype=np.float64)
     if scores.shape != (rows,):
         raise ValueError(f"the scorer must return one score per row, got shape {scores.shape}")
     if not np.isfinite(scores).all():
@@ -250,7 +264,7 @@ def score_validation(
         raise ValueError("score_validation scores the validation partition only")
     if not isinstance(scorer, Scorer):
         raise TypeError("scorer must be a Scorer")
-    _check_feature_rows(features, feature_row_ids, rows)
+    features = _check_feature_rows(features, feature_row_ids, rows)
     if (
         isinstance(timing_repeats, bool)
         or not isinstance(timing_repeats, int)
@@ -439,7 +453,9 @@ def _check_test_request(
 class TestResult:
     """The winner's median checkpoint scored once on the locked test rows at its frozen threshold.
 
-    Only `evaluate_winner_on_test` issues one.
+    Only `evaluate_winner_on_test` issues one. Its own checks refuse a changed threshold,
+    partition, labels or checkpoint name, but cannot tell which scorer produced the evaluation;
+    that is why nothing else may issue one.
     """
 
     __test__ = False  # Not a pytest test class.
@@ -499,7 +515,7 @@ def evaluate_winner_on_test(
     if not isinstance(scorer, Scorer):
         raise TypeError("scorer must be a Scorer")
     frozen = _check_test_request(ranking, scorer.model_version, scorer.score_kind, rows)
-    _check_feature_rows(features, feature_row_ids, rows)
+    features = _check_feature_rows(features, feature_row_ids, rows)
     scores = _scores(scorer, features, rows.rows)
     threshold = frozen.threshold_choice.threshold
     return TestResult(

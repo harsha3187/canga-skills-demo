@@ -3,7 +3,9 @@
 Each function logs into the run the caller has open: one run per seed, a parent run per finalist
 approach, and one run for the winner's test result. An Azure ML job passes the `mlflow` module
 itself as the tracker. Every function writes its artifacts first, then params and metrics, and
-sets the `report_complete` tag last, so a run without that tag holds a partial report.
+sets the `report_complete` tag last, so a run without that tag holds a partial report. That holds
+only while the tracker logs synchronously, as MLflow does by default: with
+`MLFLOW_ENABLE_ASYNC_LOGGING` on, a failed write can land after the tag.
 """
 
 import json
