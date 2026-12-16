@@ -23,6 +23,10 @@ For Phase 1 fraud detection, also read `instructions/context.md`.
 - CI runs `make check` on PRs labelled `check`, and on every push to `main`; cng-orchestrate waits
   for the `CI gate` check.
 - CI runs on a stock `ubuntu-latest` GitHub runner with no other setup, so `make check` installs its
-  own dependencies.
-- The first baseline issue adds a `check` target to the `Makefile`, with real linting and tests. Keep it
-  green, and never weaken a check to pass. Keep the `setup`, `repo`, `skills` and `labels` targets.
+  own pinned uv, Python and tools, then runs ruff and pytest.
+- Keep `make check` green by fixing the code, never by weakening a check. Keep the `setup`, `repo`,
+  `skills` and `labels` targets.
+- To add a dependency or change a pin, follow **Develop** in `README.md`. CI's locked install fails
+  when `uv.lock` is out of step with `pyproject.toml`.
+- Tests use synthetic data from `fraud_detection.synthetic`. The real dataset, trained models and
+  credentials stay out of Git; `tests/test_repository_hygiene.py` enforces it.

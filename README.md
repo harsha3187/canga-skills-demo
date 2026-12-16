@@ -96,6 +96,34 @@ person can do, and read its progress reports. You can steer it at any time by ty
 
 When the epic is closed, pull the approved target branch and follow the run instructions.
 
+## Develop
+
+`make check` runs the same lint and tests as CI. It needs only `python3` with the `venv` module, `make`, `git`,
+and network access to PyPI and GitHub. You don't install uv, Python 3.12 or any tools yourself:
+
+```sh
+make check
+```
+
+The first run creates two folders that Git ignores, and later runs reuse them. To start again, delete both.
+
+- `.tools/` holds uv 0.13.16, installed from `tools/uv-requirements.txt`, which pins the hash of every uv file.
+- `.venv/` holds Python 3.12.16, which uv downloads, and the tools locked in `uv.lock`, such as ruff and pytest.
+
+| Task | Command |
+|---|---|
+| Fix lint and formatting | `make format`. Ruff also formats Python code blocks in Markdown files. |
+| Add a package | `.tools/bin/uv add numpy`, or `.tools/bin/uv add --dev mypy` for a tool |
+| Change a pin | Edit the version in `pyproject.toml`, then run `.tools/bin/uv lock` |
+| Update uv | Change the version in `tools/uv-requirements.in` and `required-version` in `pyproject.toml`. Run `.tools/bin/uv pip compile --no-config tools/uv-requirements.in --generate-hashes --universal -o tools/uv-requirements.txt`, then `make check`. |
+
+Commit `uv.lock` together with `pyproject.toml`. `make check` installs with `--locked`, so it fails when the two
+differ. Packages install only from prebuilt wheels, never from source.
+
+Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, which have the same columns as the
+Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
+`tests/test_repository_hygiene.py` fails if one of them would be committed.
+
 ## Tune the loop
 
 The loop's settings are in `instructions/build.md`. Change them between runs and compare the results.
