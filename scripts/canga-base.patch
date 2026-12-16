@@ -1,0 +1,297 @@
+--- a/.agents/skills/cng-orchestrate/scripts/orch.py
++++ b/.agents/skills/cng-orchestrate/scripts/orch.py
+@@ -701,4 +701,6 @@
+     if bitbucket_on():
+         configure_bitbucket()
++    else:
++        main_branch()
+     if jira_on():
+         configure_jira()
+@@ -770,6 +772,21 @@
+
+ def main_branch():
+-    """The branch PRs merge into: `bitbucket.main_branch` on Bitbucket, `main` on GitHub."""
+-    return bb_conf()["main_branch"] if bitbucket_on() else "main"
++    if bitbucket_on():
++        return bb_conf()["main_branch"]
++    base = CFG.get("github_base_branch")
++    if (not isinstance(base, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", base)
++            or base == "HEAD" or ".." in base or base.endswith(".")
++            or any(not part or part.startswith(".") or part.endswith(".lock") for part in base.split("/"))):
++        sys.exit("Set github_base_branch to the approved GitHub epic's branch; no default is allowed")
++    return base
++
++
++def verify_epic_base():
++    """Reject a missing, ambiguous or changed branch before dispatch or merge."""
++    epic = gh_api(f"repos/{CFG['repo']}/issues/{CFG['epic']}")
++    bases = re.findall(r"Use `([^`\n]+)` for all PR bases\.", epic.get("body") or "")
++    if (epic.get("state") != "open" or epic.get("user", {}).get("login") != CFG.get("gh_user")
++            or bases != [main_branch()]):
++        raise RuntimeError("Stop: GitHub epic, author or approved PR base does not match this run")
+
+
+@@ -1111,4 +1128,6 @@
+
+ def _rest_pr(d):
++    if d.get("base", {}).get("ref") != main_branch():
++        raise RuntimeError(f"PR #{d['number']} does not target {main_branch()}; refusing to process it")
+     state = "MERGED" if d.get("merged_at") else d["state"].upper()
+     return {
+@@ -1207,5 +1226,5 @@
+         return bb_pr_for_branch(branch)
+     owner = CFG["repo"].split("/")[0]
+-    prs = gh_api(f"repos/{CFG['repo']}/pulls?head={owner}:{branch}&state=all&per_page=5")
++    prs = gh_api(f"repos/{CFG['repo']}/pulls?head={owner}:{branch}&base={main_branch()}&state=all&per_page=5")
+     return _rest_pr(prs[0]) if prs else None
+
+@@ -1219,4 +1238,6 @@
+         "--repo",
+         CFG["repo"],
++        "--base",
++        main_branch(),
+         "--state",
+         "open",
+@@ -4381,5 +4402,5 @@
+ # ---------- the keys that decide who and what the run trusts ----------
+
+-TRUST_KEYS = ("bitbucket.trusted_accounts", "merge.title_prefix", "merge.skip_prs", "merge.enabled",
++TRUST_KEYS = ("github_base_branch", "bitbucket.trusted_accounts", "merge.title_prefix", "merge.skip_prs", "merge.enabled",
+               "merge.flaky_signatures", "allow_unattended_workers", "worker_rules", "reviewers.rules", "notify.command",
+               "notify.replies_command", "notify.reply_from", "budget", "credits.budget", "credits.usd_per_credit",
+@@ -5028,4 +5049,8 @@
+
+
++def branch_template(template):
++    return template.replace("`main`", "`{main}`").replace("origin/main`", "origin/{main}`")
++
++
+ def render_prompt(it, loop=False, pr=None):
+     """The worker's brief, or with `loop` its review-loop brief: the same rules, the loop instead of the steps."""
+@@ -5044,5 +5069,5 @@
+                     "orchestrator takes your PR.")
+         step_pr = (
+-            f"4. **Open the PR.** Run `gh pr create --base main` from `{it['branch']}`. Fill the repository's "
++            f"4. **Open the PR.** Run `gh pr create --base {main_branch()}` from `{it['branch']}`. Fill the repository's "
+             f"pull request template and keep its headings. Put `Closes {ref(n)}` on its own line in the body: the "
+             "Reviewer and Merger sessions find PRs through that link. Open it ready for review, not as a draft, "
+@@ -5120,5 +5145,5 @@
+         when = {True: "Once its review passes", "all-threads": "Once its review passes and every review thread is "
+                 "resolved"}.get(verify_after_review(), "Once you're done")
+-        rule = NO_CI_RULE.format(cmds=verify_commands_text(), when=when,
++        rule = branch_template(NO_CI_RULE).format(main=main_branch(), cmds=verify_commands_text(), when=when,
+                                  paths=", ".join(f"`{x}`" for x in merge_conf()["ci_paths"]))
+         if not merge_conf()["ci_paths"]:
+@@ -5186,4 +5211,6 @@
+             bootstrap=" ".join(x for x in (CFG.get("bootstrap", ""), "Then read and claim the ticket as the Jira line "
+                                                                     "above says.") if x))
++    values["main"] = main_branch()
++    rules_template = branch_template(RULES)
+     values["followups_rule"] = followups_rule(n, parent=it.get("parent"))
+     if bitbucket_on():
+@@ -5196,11 +5223,11 @@
+             wake=WAKE_EVENTS_BB if pr_wake_on() else schedule)
+     if it["kind"] == "test":
+-        return TEST_PROMPT.format(**values, task=item_task(n).strip()) + RULES.format(**values)
++        return TEST_PROMPT.format(**values, task=item_task(n).strip()) + rules_template.format(**values)
+     if bitbucket_on():
+         step_loop = STEP_LOOP_EVENTS_BB if events_on() else STEP_LOOP_SCHEDULE_BB
+         values["step_loop"] = step_loop.format(**values).rstrip("\n")
+         return (LOOP_PROMPT_BB.format(**values) if loop else PROMPT.format(**values)) + RULES.format(**values)
+-    values["step_loop"] = (STEP_LOOP_EVENTS if events_on() else STEP_LOOP_SCHEDULE).format(**values).rstrip("\n")
+-    return (LOOP_PROMPT if loop else PROMPT).format(**values) + RULES.format(**values)
++    values["step_loop"] = branch_template(STEP_LOOP_EVENTS if events_on() else STEP_LOOP_SCHEDULE).format(**values).rstrip("\n")
++    return branch_template(LOOP_PROMPT if loop else PROMPT).format(**values) + rules_template.format(**values)
+
+
+@@ -5243,4 +5270,8 @@
+     wt = pathlib.Path(it["worktree"])
+     branch = it["branch"]
++    if not bitbucket_on():
++        verify_epic_base()
++        if branch == main_branch():
++            raise RuntimeError("Worker branch cannot be the approved PR base")
+     main = pathlib.Path(CFG["main_checkout"])
+     if wt.exists():
+@@ -5250,5 +5281,5 @@
+     else:
+         g = ["git", "-C", str(main)]
+-        run(g + ["fetch", "-q", "origin", main_branch()])
++        run(g + ["fetch", "-q", "origin", f"refs/heads/{main_branch()}:refs/remotes/origin/{main_branch()}"])
+         local = (
+             run(
+@@ -5354,4 +5385,6 @@
+         return []
+     pairs = (("ORCH_HOOK", HOOK_SCRIPT), ("ORCH_RUN_DIR", DIR), ("ORCH_TARGET", target), ("ORCH_BRIEF", brief or ""))
++    if not bitbucket_on():
++        pairs += (("ORCH_GITHUB_BASE", main_branch()),)
+     return [f"{k}={shlex.quote(str(v))}" for k, v in pairs]
+
+@@ -6596,5 +6629,5 @@
+     if bitbucket_on():
+         return bb_rebase_nudges(st, items, out)
+-    head = gh_api(f"repos/{CFG['repo']}/commits/main")["sha"]
++    head = gh_api(f"repos/{CFG['repo']}/commits/{urllib.parse.quote(main_branch(), safe='')}")["sha"]
+     st["main_sha"] = head
+     asked = st.setdefault("rebase_asked", {})
+@@ -6617,11 +6650,11 @@
+         if not (conflict or behind_and_next):
+             continue
+-        why = "conflicts with main" if conflict else "is behind main and next to merge"
++        why = f"conflicts with {main_branch()}" if conflict else f"is behind {main_branch()} and next to merge"
+         rt = st["items"][str(n)]
+         try:
+             send_message(
+                 rt.get("ws_uuid"), rt.get("session"),
+-                f"Orchestrator: your PR #{pr} {why}. Rebase now: `git fetch origin && git rebase origin/main`, "
+-                "resolve and verify any conflict, then `git push --force-with-lease`. Never merge main into the branch.",
++                f"Orchestrator: your PR #{pr} {why}. Rebase now: `git fetch origin && git rebase origin/{main_branch()}`, "
++                f"resolve and verify any conflict, then `git push --force-with-lease`. Never merge {main_branch()} into the branch.",
+             )
+         except RuntimeError as e:
+@@ -7612,4 +7645,6 @@
+ REVIEW_JOB_PROMPT = """# Review job: PR #{pr} at {sha7}
+
++Review only against `{base}`. Stop if the GitHub PR base differs.
++
+ You are {label}, a Reviewer for epic #{epic} in {repo}, started by the orchestrator for this one job. Nobody reads this terminal, so never wait for a reply here and never use {ask_tool}.
+
+@@ -7756,5 +7791,5 @@
+             result=result))
+     else:
+-        brief.write_text(REVIEW_JOB_PROMPT.format(followup=followup, no_ci=no_ci, rules=rules,
++        brief.write_text(REVIEW_JOB_PROMPT.format(base=main_branch(), followup=followup, no_ci=no_ci, rules=rules,
+             pr=p, sha7=head[:7], head=head, label=ROLE_LABELS[slot], epic=CFG["epic"], repo=CFG["repo"],
+             idle=(CFG.get("reviewers") or {}).get("idle_minutes", 10),
+@@ -8308,5 +8343,5 @@
+     mine = {f["filename"] for f in gh_api(f"repos/{R}/pulls/{p}/files?per_page=100", paginate=True) or []}
+     hit = set()
+-    for c in gh_api(f"repos/{R}/commits?sha=main&since={urllib.parse.quote(since)}&per_page=100", paginate=True) or []:
++    for c in gh_api(f"repos/{R}/commits?sha={main_branch()}&since={urllib.parse.quote(since)}&per_page=100", paginate=True) or []:
+         hit |= mine & {f["filename"] for f in (gh_api(f"repos/{R}/commits/{c['sha']}") or {}).get("files", [])}
+     return sorted(hit)
+@@ -8464,6 +8499,6 @@
+             try:
+                 send_message(rt.get("ws_uuid"), rt.get("session"), (
+-                    f"Orchestrator: PR #{p} touches files that main changed after its CI ran. Rebase now: "
+-                    "`git fetch origin && git rebase origin/main`, verify, then `git push --force-with-lease`."))
++                    f"Orchestrator: PR #{p} touches files that {main_branch()} changed after its CI ran. Rebase now: "
++                    f"`git fetch origin && git rebase origin/{main_branch()}`, verify, then `git push --force-with-lease`."))
+                 if not DRY:
+                     asked[str(p)] = main_sha
+@@ -8521,4 +8556,10 @@
+             out.append(f"MERGE_READY #{p} (dry run): would squash-merge at {head[:9]}{how}")
+             return False
++        verify_epic_base()
++        forget_pr(p)
++        current = pr_view(p)
++        if current["state"] != "OPEN" or current["headSha"] != head:
++            wait(p, head, "PR changed before merge; recheck next tick")
++            return False
+         r = run(["gh", "pr", "merge", str(p), "--repo", CFG["repo"], "--squash", "--match-head-commit", head],
+                 check=False, env_extra=gh_env())
+@@ -8973,5 +9014,5 @@
+ def files_changed_on_main_since(p, base):
+     """Files PR `p` changes that main changed after `base`, the main commit its local verification merged with."""
+-    cmp = gh_api(f"repos/{CFG['repo']}/compare/{base}...main") or {}
++    cmp = gh_api(f"repos/{CFG['repo']}/compare/{base}...{urllib.parse.quote(main_branch(), safe='')}") or {}
+     if not cmp.get("ahead_by"):
+         return []
+@@ -8992,5 +9033,5 @@
+     result is kept by commit, so a tick reads only the commits still running."""
+     seen = ms.setdefault("main_runs", {})
+-    commits = [c["sha"] for c in gh_api(f"repos/{CFG['repo']}/commits?sha=main&per_page=20") or []]
++    commits = [c["sha"] for c in gh_api(f"repos/{CFG['repo']}/commits?sha={main_branch()}&per_page=20") or []]
+     for key in list(seen):
+         if key not in commits:
+@@ -9042,5 +9083,5 @@
+             + "; set them with `orch.py set`")
+         return True
+-    sha = (gh_api(f"repos/{CFG['repo']}/commits/main") or {}).get("sha")
++    sha = (gh_api(f"repos/{CFG['repo']}/commits/{urllib.parse.quote(main_branch(), safe='')}") or {}).get("sha")
+     if not sha:
+         raise RuntimeError("main's tip couldn't be read")
+@@ -9291,6 +9332,7 @@
+     try:
+         post_status(head, "pending", "verifying this head merged with main, in a fresh worktree", conf)
+-        run(git + ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", "main:refs/remotes/origin/main", head])
+-        res["base"] = run(git + ["rev-parse", "refs/remotes/origin/main"]).stdout.strip()
++        base_ref = f"refs/remotes/origin/{main_branch()}"
++        run(git + ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", f"refs/heads/{main_branch()}:{base_ref}", head])
++        res["base"] = run(git + ["rev-parse", base_ref]).stdout.strip()
+         with checkout_umask():
+             run(git + ["worktree", "add", "-q", "--detach", str(wt), res["base"]])
+@@ -10380,5 +10422,5 @@
+     """Stable id of a PR's own change at `sha`: its diff from where it leaves main."""
+     git = ["git", "-C", checkout or CFG["main_checkout"]]
+-    base = subprocess.run(git + ["merge-base", "origin/main", sha], capture_output=True, text=True)
++    base = subprocess.run(git + ["merge-base", f"origin/{main_branch()}", sha], capture_output=True, text=True)
+     if base.returncode:
+         return None
+@@ -10406,5 +10448,5 @@
+         f = subprocess.run(
+             ["git", "-C", checkout or CFG["main_checkout"], "fetch", "-q", "--no-write-fetch-head", "origin",
+-             "main:refs/remotes/origin/main", reviewed, head],
++             f"refs/heads/{main_branch()}:refs/remotes/origin/{main_branch()}", reviewed, head],
+             capture_output=True, text=True,
+         )
+--- a/.agents/skills/cng-orchestrate/scripts/orch_hook.py
++++ b/.agents/skills/cng-orchestrate/scripts/orch_hook.py
+@@ -42,8 +42,10 @@
+ # A worker's own target: an issue number or a Jira key.
+ ITEM_TARGET = re.compile(r"^(?:\d+|[A-Z][A-Z0-9_]*-[1-9][0-9]*)$")
+-REBASE_HELP = "Rebase instead: `git fetch origin && git rebase origin/main`, then `git push --force-with-lease`."
+-MERGE_MAIN = "Never merge main into a branch. " + REBASE_HELP
++GITHUB_BASE = os.environ.get("ORCH_GITHUB_BASE")
++BASE = GITHUB_BASE or "main"
++REBASE_HELP = f"Rebase instead: `git fetch origin && git rebase origin/{BASE}`, then `git push --force-with-lease`."
++MERGE_MAIN = f"Never merge {BASE} into a branch. " + REBASE_HELP
+ NO_MERGE = "Only the Merger or the orchestrator merges a PR in this run. Leave it open and say in your status that it's ready."
+-NO_UPDATE = "No process updates a PR branch from main; the branch's author rebases it. " + REBASE_HELP
++NO_UPDATE = "No process updates a PR branch from its base; the branch's author rebases it. " + REBASE_HELP
+ NO_COPILOT = "Request no Copilot (AI) review: the run's Reviewer sessions review every PR."
+ NO_REVIEW_EDIT = ("Only a review job edits, deletes or dismisses a review or a review comment, or resolves a review "
+@@ -90,5 +92,6 @@
+ # git's options that come before the subcommand and take a value.
+ GIT_VALUE_OPTIONS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"}
+-MAIN_REF = re.compile(r"^(?:[\w.-]+/)?main$|^FETCH_HEAD$|^refs/(?:heads|remotes/[\w.-]+)/main$")
++BASE_PATTERN = rf"(?:main|{re.escape(BASE)})"
++MAIN_REF = re.compile(rf"^(?:[\w.-]+/)?{BASE_PATTERN}$|^FETCH_HEAD$|^refs/(?:heads|remotes/[\w.-]+)/{BASE_PATTERN}$")
+ GH_VALUE_OPTIONS = {"-R", "--repo", "--hostname"}
+ MERGE_API = re.compile(r"pulls/\d+/merge\b|\b(?:mergePullRequest|enablePullRequestAutoMerge)\b")
+@@ -104,5 +107,5 @@
+     (re.compile(r"\bgh\b[\s\S]*?\bpr\s+merge\b|\bgh\b[\s\S]*?(?:pulls/\d+/merge\b|mergePullRequest|enablePullRequestAutoMerge)"), NO_MERGE),
+     (re.compile(r"\bgh\b[\s\S]*?(?:\bpr\s+update-branch\b|pulls/\d+/update-branch\b|updatePullRequestBranch)"), NO_UPDATE),
+-    (re.compile(r"\bgit\b[\s\S]*?\bmerge\s+(?:\S+\s+)*(?:[\w.-]+/)?main\b"), MERGE_MAIN),
++    (re.compile(rf"\bgit\b[\s\S]*?\bmerge\s+(?:\S+\s+)*(?:[\w.-]+/)?{BASE_PATTERN}\b"), MERGE_MAIN),
+     (re.compile(r"\benv(?:\s+-\S*|\s+[A-Za-z_]\w*=\S*)*\s+(?:-\w*i\w*|-|--ignore-environment)(?=\s|$)"), NO_ENV_CLEAR),
+     (re.compile(r"\bgh\b[\s\S]*?" + REVIEW_EDIT_MUTATION.pattern), NO_REVIEW_EDIT),
+@@ -221,4 +224,6 @@
+     sub, rest = args[i], args[i + 1:]
+     refs = [a for a in rest if not a.startswith("-")]
++    if GITHUB_BASE and GITHUB_BASE != "main" and sub == "rebase" and "origin/main" in refs:
++        return REBASE_HELP
+     # `--ff-only` can't make a merge commit; `--abort` and `--continue` name no ref.
+     if "--ff-only" in rest:
+@@ -228,8 +233,8 @@
+     if sub == "pull":
+         if any(a in ("--no-rebase", "--rebase=false") for a in rest):
+-            return "Never merge main into a branch through `git pull`. " + REBASE_HELP
++            return MERGE_MAIN
+         rebasing = any(a == "-r" or a.startswith("--rebase") for a in rest)
+         if not rebasing and any(MAIN_REF.search(r) for r in refs):
+-            return "`git pull` of main merges it into the branch. " + REBASE_HELP
++            return MERGE_MAIN
+     return None
+
+@@ -271,4 +276,10 @@
+     rest = args[i:]
+     text = " ".join(rest)
++    if GITHUB_BASE and rest[:2] in (["pr", "create"], ["pr", "edit"]):
++        bases = [rest[j+1] if j+1 < len(rest) else "" for j, a in enumerate(rest) if a in ("--base", "-B")]
++        bases += [a.split("=", 1)[1] for a in rest if a.startswith(("--base=", "-B="))]
++        bases += [a[2:] for a in rest if a.startswith("-B") and not a.startswith("-B=") and len(a) > 2]
++        if (rest[1] == "create" or bases) and bases != [GITHUB_BASE]:
++            return f"Use --base {GITHUB_BASE} for this run."
+     if not review_slot and (rest[:2] == ["pr", "comment"] and any(a.startswith(("--edit-last", "--delete-last"))
+                                                                    for a in rest)):

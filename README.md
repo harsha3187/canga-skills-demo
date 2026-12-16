@@ -5,7 +5,7 @@ This repository is a companion for learning loop engineering with
 work around coding agents so that they can take a feature from an idea to merged pull requests, while you step
 in only where a decision needs you.
 
-You fork the repository and build a small app in your fork: a reading list that runs offline in the browser.
+This fork plans a credit card fraud detector using deep learning in Azure ML.
 [wayfinder](https://github.com/mattpocock/skills) plans the app with you, and cng-orchestrate runs the agents
 that build it.
 
@@ -65,23 +65,27 @@ person can do, and read its progress reports. You can steer it at any time by ty
    ```
 
    `make setup` points `gh` at your fork, turns on issues, restores the skills listed in `skills-lock.json`, and
-   creates the labels that wayfinder uses.
+   creates the labels that wayfinder uses. `make skills` reapplies the repository's
+   planning and branch policies. For already restored skills, run
+   `make wayfinder-policy canga-policy`. If the patch no longer matches upstream,
+   stop and review it before orchestrating.
 
 1. On GitHub, open your fork's **Actions** tab and turn on workflows. Forks start with workflows turned off.
 
 1. Open a tab in a terminal multiplexer (cmux, tmux, herdr, or Rex), go to your clone, and start GitHub Copilot
    CLI or Claude Code. You use this one session for the rest of the steps.
 
-1. Design the loop:
+1. Describe a new feature with `/wayfinder <your idea>` or resume Phase 1:
 
    ```text
-   /wayfinder chart a map for the idea in instructions/context.md, then work every ticket in this session until the build epic is written
+   /wayfinder https://github.com/harsha3187/canga-skills-demo/issues/1
    ```
 
-   The session asks you one question at a time. Answer as the developer who owns the app. The session ends when
-   it writes the build epic and links it from the map.
+   [Continuous planning](instructions/planning.md) runs until a decision, blocker or
+   approval needs you. See **Planning status** on the map for progress and the resume
+   command. Review the linked implementation epic before approving it.
 
-1. Run the loop:
+1. After approval, run the loop from the target branch named in the GitHub epic:
 
    ```text
    /cng-orchestrate follow instructions/build.md
@@ -90,7 +94,7 @@ person can do, and read its progress reports. You can steer it at any time by ty
    The orchestrator checks your machine, asks its start-up question, and starts each worker in a new tab. Pull
    requests appear in your fork as the workers finish.
 
-When the epic is closed, pull `main` and run the app the way your plan decided.
+When the epic is closed, pull the approved target branch and follow the run instructions.
 
 ## Tune the loop
 

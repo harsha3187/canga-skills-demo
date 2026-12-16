@@ -1,6 +1,10 @@
-# Reading list
+# Agent-driven development
 
 This repo is built by agents. Its plan and its work live in this fork's GitHub issues.
+
+For every Wayfinder idea, feature or resume request, read `instructions/planning.md`
+before charting or claiming work. Continue through tickets in the same session.
+For Phase 1 fraud detection, also read `instructions/context.md`.
 
 ## Agent skills
 
