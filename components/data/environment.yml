@@ -1,0 +1,22 @@
+# Job environment for components/data/component.yml. The pins are the full set that
+# `uv pip compile --no-config --python-version 3.12 --python-platform linux` resolves for kagglehub==1.0.3.
+# Change them only together, through a reviewed change.
+name: fraud-ingest-kaggle
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - certifi==2026.11.20
+      - charset-normalizer==3.5.3
+      - idna==3.22
+      - kagglehub==1.0.3
+      - kagglesdk==0.1.40
+      - packaging==26.4
+      - protobuf==7.37.0
+      - pyyaml==6.0.5
+      - requests==2.34.2
+      - tqdm==4.70.2
+      - urllib3==2.8.1
