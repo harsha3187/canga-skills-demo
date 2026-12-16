@@ -10,6 +10,19 @@ Thumbs.db
 .env.*
 !.env.example
 
+# Cloud and dataset credentials. Azure ML's config.json and the Azure CLI's local
+# defaults name private resources; kaggle.json and access_token are API tokens.
+.azure/
+.azureml/
+config.json
+.kaggle/
+kaggle.json
+access_token
+*.pem
+*.key
+*.pfx
+*.p12
+
 # Python tooling made by `make check`
 __pycache__/
 *.py[cod]
@@ -22,6 +35,37 @@ build/
 dist/
 .coverage
 htmlcov/
+
+# Data. Only synthetic data made by code is used in tests and CI; the real
+# dataset (a zip holding creditcard.csv) is downloaded outside Git.
+data/
+*.csv
+*.parquet
+*.zip
+*.npy
+*.npz
+
+# Experiment runs and trained models. MLflow's SQLite store writes -journal,
+# -wal and -shm files next to mlflow.db.
+mlruns/
+mlartifacts/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+outputs/
+artifacts/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.pkl
+*.pickle
+*.joblib
 
 # Skills restored from skills-lock.json (see AGENTS.md). Only these names are
 # ignored, so the project can still commit its own skills under .agents/skills/.
