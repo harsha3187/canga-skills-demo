@@ -138,3 +138,49 @@ def kaggle_csv_bytes(rows, columns=COLUMNS, *, newline="\n"):
 @pytest.fixture
 def kaggle_csv():
     return kaggle_csv_bytes
+
+
+def _read_component_yaml(path):
+    """Read an Azure ML component definition.
+
+    CI has no PyYAML, so component files keep to a small YAML subset: nested mappings, plain
+    scalars, inline lists and `>-` folded blocks.
+    """
+    root = {}
+    stack = [(-1, root)]
+    lines = path.read_text(encoding="utf-8").splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        key, colon, value = line.strip().partition(":")
+        assert colon, f"line {index} is outside the YAML subset"
+        value = value.strip()
+        while stack[-1][0] >= indent:
+            stack.pop()
+        parent = stack[-1][1]
+        assert key not in parent, f"line {index} repeats a key"
+        if value == ">-":
+            block = []
+            while index < len(lines) and (
+                not lines[index].strip() or len(lines[index]) - len(lines[index].lstrip()) > indent
+            ):
+                block.append(lines[index].strip())
+                index += 1
+            parent[key] = " ".join(part for part in block if part)
+        elif value == "":
+            parent[key] = child = {}
+            stack.append((indent, child))
+        elif value.startswith("[") and value.endswith("]"):
+            parent[key] = [item.strip() for item in value[1:-1].split(",")]
+        else:
+            parent[key] = value.strip('"')
+    return root
+
+
+@pytest.fixture(scope="session")
+def read_component_yaml():
+    return _read_component_yaml

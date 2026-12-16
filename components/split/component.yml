@@ -1,0 +1,46 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: fraud_split_chronological
+display_name: Freeze the chronological train, validation and test split
+version: "1"
+is_deterministic: false
+description: >-
+  Copies the registered creditcard.csv to local disk, checks the copy against the pinned version 3 SHA-256
+  and the ingest checks, and cuts it by Time into train, validation and test, about 60/20/20 by rows, with
+  every Time value in one partition. It writes a manifest of counts, prevalence, duplicates, conflicting
+  labels and hashes on every run, and the three partitions only when the split is frozen. A share more than
+  1 point off target, train without fraud, or validation or test with fewer than 50 fraud rows pauses the
+  split for review. Caching is off, so every run re-checks the input against the pinned digest.
+inputs:
+  data:
+    type: uri_file
+    mode: ro_mount
+    description: The registered creditcard.csv, version 1 of the data asset creditcardfraud (Kaggle version 3).
+outputs:
+  train:
+    type: uri_folder
+    mode: upload
+    description: Holds train.csv, only when the split is frozen. Mount it for training jobs.
+  validation:
+    type: uri_folder
+    mode: upload
+    description: Holds validation.csv, only when the split is frozen. Mount it for training jobs.
+  test:
+    type: uri_folder
+    mode: upload
+    description: Holds test.csv, only when the split is frozen. Mount it only for the final evaluation.
+  manifest:
+    type: uri_folder
+    mode: upload
+    description: Holds manifest.json, written whether the split is frozen, needs review or failed.
+code: ../../src
+environment:
+  image: mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:20261209.v2
+  conda_file: environment.yml
+command: >-
+  python -m fraud_detection.splitting
+  --data ${{inputs.data}}
+  --train-out ${{outputs.train}}
+  --validation-out ${{outputs.validation}}
+  --test-out ${{outputs.test}}
+  --manifest-out ${{outputs.manifest}}

@@ -1,0 +1,8 @@
+# Job environment for components/split/component.yml. The split command uses only the Python standard
+# library, so the environment is Python alone. Change it only through a reviewed change.
+name: fraud-split-chronological
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12

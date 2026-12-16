@@ -393,6 +393,8 @@ workspace, and returns any other URI unchanged, so registration refuses it.
 A stored file can change after it's registered, so don't read the asset in place. Call
 `verified_copy(source, destination)` from `fraud_detection.ingestion.validation`. It copies the file to local
 disk while hashing it, and keeps the copy only if the hash matches `KAGGLE_V3_SHA256`. Then read only that copy.
+The split component reads it this way, and later steps read the frozen split instead of the asset. See
+[Freeze the chronological split](#freeze-the-chronological-split).
 
 It checks against the digest pinned in code, never the SHA-256 in the asset's properties. Whoever creates a
 version sets those properties. For example, someone who uploads their own file and creates `creditcardfraud`
@@ -405,6 +407,123 @@ The dataset is by Worldline and the Machine Learning Group of Université Libre 
 under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/), and its contents
 under the [Database Contents License (DbCL) 1.0](https://opendatacommons.org/licenses/dbcl/1-0/). Cite the papers
 listed on the [Kaggle page](https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud).
+
+## Freeze the chronological split
+
+The split component, `components/split/component.yml` (#20), cuts the registered `creditcard.csv` by `Time` into
+train, validation and test, about 60/20/20 by rows. It writes four outputs:
+
+- `train`, `validation` and `test` hold `train.csv`, `validation.csv` and `test.csv`, only when the split is
+  frozen;
+- `manifest` holds `manifest.json` after every run that exits with 0 or 1, so a paused or failed run still says
+  why.
+
+Nothing here submits a job. #25's workflow runs the component. CI tests use synthetic files only.
+
+How it cuts:
+
+- It copies the input to local disk with `verified_copy`, checks the copy against `KAGGLE_V3_SHA256`, and runs
+  the ingest checks on it again. Only that copy is split.
+- All rows with the same `Time` go to one partition. For example, if three transactions share `Time` 406, all
+  three are in train, or all three in validation.
+- Both cuts are chosen together, so the worst share is as near its target as the `Time` groups allow. A tie goes
+  to the earlier cuts. For example, `Time` groups of 594, 14, 198 and 194 rows split 60.8/19.8/19.4, not
+  59.4/21.2/19.4.
+- Each partition file starts with a `row_id` column, the row's 0-based position in the source file, followed by
+  the 31 source columns with their text unchanged.
+- Duplicate rows are kept and counted. Identical inputs with different labels are kept too, counted for each
+  partition, and listed as warnings. The manifest names their row IDs for train and validation, never for test.
+
+The split pauses for review when any of these is true. Its status is then `needs_review`, it exits with 1, and no
+partition is published:
+
+- a partition is more than 1 point from its target share, for example train at 61.1%;
+- train has no fraud rows;
+- validation or test has fewer than 50 fraud rows;
+- a partition has no legitimate rows.
+
+It fails, with status `failed` and exit code 1, when:
+
+- the input doesn't match the pinned digest, or fails an ingest check;
+- there are fewer than three distinct `Time` values;
+- a split ID is pinned and this split has another one.
+
+Output folders that are the same, nested, or that hold `--data` or the link it names exit with 2 before anything
+is touched. Any other unexpected error also exits with 2. It removes every output it can, the old manifest
+first, so an old manifest never outlives the run.
+
+`manifest.json` holds:
+
+- `status`, with the `review`, `warnings` and `problems` lists;
+- `source`: the asset name and version, and the source file's SHA-256, size and counts;
+- `cuts`: the first `Time` of validation and the first `Time` of test;
+- `partitions`: for each partition, its rows, fraud and legitimate rows, prevalence, share, first and last
+  `Time`, duplicate and conflicting-label counts, `records_sha256` over its row IDs and labels, and its file's
+  SHA-256 and size;
+- `cross_partition`: `Time` values, duplicates and conflicting inputs found in two partitions. All are 0;
+- `split_id`: the SHA-256 of the rest of the manifest.
+
+Two runs on the same file write the same bytes, so they give the same `split_id`. To see the command's options:
+
+```sh
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.splitting --help
+```
+
+A frozen run prints lines like these:
+
+```text
+source: sha256 <64 hex characters> (<size> bytes)
+rows: 284807; fraud rows: 492; duplicate rows: <n>; conflicting label groups: <n> (kept, not dropped)
+cuts: validation from Time <t>, test from Time <t>
+train: <n> rows (<p>%), <n> fraud (<p>%), Time <t> to <t>
+validation: <n> rows (<p>%), <n> fraud (<p>%), Time <t> to <t>
+test: <n> rows (<p>%), <n> fraud (<p>%), Time <t> to <t>
+split: <64 hex characters>
+manifest: manifest.json in --manifest-out
+result: frozen
+```
+
+### Pin the split ID second
+
+`FROZEN_SPLIT_ID` in `src/fraud_detection/splitting/split.py` starts as `None`. While it's `None`, `load_manifest`
+refuses every split, so no model trains on a split nobody has checked. Pin it after `KAGGLE_V3_SHA256`:
+
+1. On an approved machine, run the split on the verified file, and check that the result is `frozen`.
+2. Check the counts, cuts and prevalence in `manifest.json`.
+3. Set `FROZEN_SPLIT_ID` to the printed `split:` value in a reviewed pull request.
+
+After that, a split run with any other ID fails and publishes no partition.
+
+### Reading the split, for training and evaluation
+
+Read the split through `fraud_detection.splitting.partitions`, never by opening its files directly:
+
+- `load_manifest(folder)` trusts `manifest.json` only if its recomputed ID is `FROZEN_SPLIT_ID`. Every partition
+  file is then checked against the SHA-256 and size in that manifest before any row is returned.
+- `read_training_partitions(manifest, train_folder=..., validation_folder=...)` returns train and validation as
+  read-only arrays: row IDs, the 30 features in `FEATURE_COLUMNS` order, and labels. It refuses a folder that
+  holds `test.csv`, and folders that are the same or nested. `validation.rows_record()` is the `PartitionRows`
+  record that `selection.score_validation` takes.
+- `evaluate_held_out_test(manifest, test_folder, ranking=..., scorer=...)` is the only function that reads
+  `test.csv`. It first checks that the ranking's validation record, its row IDs and labels, is this split's, and
+  that the scorer has the model version and score kind of the winner's median checkpoint. Only then does it open
+  `test.csv`, and it scores it once through `selection.evaluate_winner_on_test`. It can't check which features
+  the ranking was scored on, or which checkpoint the scorer really loaded. For example, a scorer named
+  `mlp-seed-1` that loads another file still passes, so the job must build it from the winner's checkpoint.
+- `replay_sample(evaluation, size=...)` in `fraud_detection.splitting.replay` picks test rows to replay against
+  the deployed endpoint: half fraud where there are enough, and the same rows for every model of the split. A
+  sample holds no labels, so its `payloads()` never send `Class`. `replay_labels(evaluation, sample)` gives the
+  labels, for checking the replies offline.
+
+These functions stop mistakes, not people: any job that can read the test folder can read `test.csv`. So the
+real control, for #25, is which folders each job mounts:
+
+- Training and selection jobs mount `train`, `validation` and `manifest` only, never `test`, and never the
+  `creditcardfraud` asset.
+- Only the final evaluation job mounts `test`.
+- Files must appear as regular files. `load_manifest` and the partition readers refuse a symlink, a FIFO or a
+  folder in place of `manifest.json` or a partition file. `--data` may be a link, because its copy must match
+  the pinned digest whatever it points at.
 
 ## Tune the loop
 

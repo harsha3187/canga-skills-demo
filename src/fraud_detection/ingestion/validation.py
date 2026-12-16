@@ -10,6 +10,7 @@ import io
 import math
 import os
 import re
+import stat
 import struct
 import tempfile
 from collections import Counter
@@ -271,16 +272,37 @@ def file_sha256(path: Path) -> str:
         return stream_sha256(stream)
 
 
+def _open_bounded(source: Path, max_bytes: int) -> BinaryIO:
+    # O_NONBLOCK keeps a FIFO swapped in for the file from blocking the open; the checks run on
+    # the descriptor that is then read, so the path cannot change in between.
+    descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            raise ChecksumMismatch(
+                f"{source.name}: not a regular file of at most {max_bytes} bytes"
+            )
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def verified_copy(
-    source: Path, destination: Path, *, pinned_sha256: str | None = KAGGLE_V3_SHA256
+    source: Path,
+    destination: Path,
+    *,
+    pinned_sha256: str | None = KAGGLE_V3_SHA256,
+    max_bytes: int | None = None,
 ) -> Path:
     """Copy source to destination while hashing it, and keep the copy only if its SHA-256 matches.
 
     Consumers of the registered asset (#20 on) call this with a destination on local disk, then
     read only the returned copy. The checked bytes and the bytes read are then the same, even if
     the stored blob changes later. The digest is the one pinned in code, never the asset's own
-    properties: whoever creates a version sets those. On a mismatch, or while no digest is pinned,
-    nothing is left at destination and ChecksumMismatch is raised.
+    properties: whoever creates a version sets those. With max_bytes, a source that is not a
+    regular file, or that holds more bytes, is refused without filling the disk. On a refusal, or
+    while no digest is pinned, nothing is left at destination and ChecksumMismatch is raised.
     """
     if pinned_sha256 is None:
         raise ChecksumMismatch(
@@ -292,9 +314,16 @@ def verified_copy(
     )
     partial = Path(name)
     digest = hashlib.sha256()
+    copied = 0
     try:
-        with os.fdopen(handle, "wb") as writer, source.open("rb") as reader:
+        with (
+            os.fdopen(handle, "wb") as writer,
+            source.open("rb") if max_bytes is None else _open_bounded(source, max_bytes) as reader,
+        ):
             while chunk := reader.read(_CHUNK_BYTES):
+                copied += len(chunk)
+                if max_bytes is not None and copied > max_bytes:
+                    raise ChecksumMismatch(f"{source.name}: more than {max_bytes} bytes")
                 digest.update(chunk)
                 writer.write(chunk)
         actual = digest.hexdigest()

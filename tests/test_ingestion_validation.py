@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import os
 
 import pytest
 
@@ -260,6 +261,32 @@ def test_verified_copy_refuses_while_no_digest_is_pinned(tmp_path):
 
     with pytest.raises(ChecksumMismatch, match="no version 3 digest is pinned"):
         verified_copy(source, destination, pinned_sha256=None)
+
+    assert list(destination.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("swap", ["one byte too many", "a FIFO", "a folder"])
+def test_verified_copy_with_a_size_cap_refuses_more_bytes_or_a_source_that_is_not_a_file(
+    tmp_path, swap
+):
+    data = b"synthetic bytes"
+    pinned = hashlib.sha256(data).hexdigest()
+    source = tmp_path / "mounted.csv"
+    source.write_bytes(data)
+    destination = tmp_path / "local" / "creditcard.csv"
+    destination.parent.mkdir()
+    assert verified_copy(source, destination, pinned_sha256=pinned, max_bytes=len(data))
+    destination.unlink()
+    if swap == "a FIFO":
+        source.unlink()
+        os.mkfifo(source)
+    elif swap == "a folder":
+        source.unlink()
+        source.mkdir()
+    cap = len(data) - 1 if swap == "one byte too many" else len(data)
+
+    with pytest.raises(ChecksumMismatch, match=f"not a regular file of at most {cap} bytes"):
+        verified_copy(source, destination, pinned_sha256=pinned, max_bytes=cap)
 
     assert list(destination.parent.iterdir()) == []
 
