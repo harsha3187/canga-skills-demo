@@ -49,7 +49,11 @@ class TrainingConfig:
             raise ValueError(
                 f"unknown imbalance option {self.imbalance!r}; expected one of {IMBALANCE_OPTIONS}"
             )
-        if not isinstance(self.seed, numbers.Integral) or not 0 <= self.seed <= MAX_SEED:
+        if (
+            isinstance(self.seed, bool)
+            or not isinstance(self.seed, numbers.Integral)
+            or not 0 <= self.seed <= MAX_SEED
+        ):
             raise ValueError(f"seed must be an integer from 0 to {MAX_SEED}, got {self.seed!r}")
         # PyTorch's generators refuse NumPy integers, so keep a plain int.
         object.__setattr__(self, "seed", int(self.seed))
@@ -92,7 +96,8 @@ class TrainingResult:
 
 def _as_features(features: ArrayLike, name: str) -> np.ndarray:
     # Writeable as well as C-contiguous float32: torch.from_numpy warns on a read-only array.
-    x = np.require(features, dtype=np.float32, requirements=["C", "W"])
+    # A plain ndarray ("E"), so a masked array cannot hide a NaN from the finite check below.
+    x = np.require(features, dtype=np.float32, requirements=["C", "W", "E"])
     if x.ndim != 2:
         raise ValueError(f"{name} must be 2-D (rows, features), got shape {x.shape}")
     if not np.isfinite(x).all():

@@ -12,8 +12,15 @@ def test_matches_a_hand_computed_value():
     assert average_precision([0, 0, 1, 1], [0.1, 0.4, 0.35, 0.8]) == pytest.approx(5 / 6)
 
 
-def test_perfect_ranking_gives_one():
-    assert average_precision(np.array([1, 1, 0, 0, 0]), np.array([9.0, 8.0, 3.0, 2.0, 1.0])) == 1.0
+@pytest.mark.parametrize("fraud_rows", [2, 6, 52, 300])
+def test_perfect_ranking_gives_exactly_one_with_or_without_tied_fraud_rows(fraud_rows):
+    # Every fraud row first is AP 1.0. Early stopping counts only a strictly higher AP, so a
+    # rounded 1.0000000000000002 would look better than a perfect model whose fraud rows tie.
+    labels = np.array([1] * fraud_rows + [0] * 5)
+    distinct = np.arange(labels.size, 0, -1.0)
+    tied = np.concatenate([np.full(fraud_rows, 100.0), distinct[fraud_rows:]])
+
+    assert average_precision(labels, distinct) == average_precision(labels, tied) == 1.0
 
 
 @pytest.mark.parametrize("labels", [[1, 0], [0, 1]])

@@ -390,12 +390,15 @@ def _invalid_inputs():
     validation_x, validation_y = _split(20, 2, seed=2)
     nan_x = train_x.copy()
     nan_x[0, 0] = math.nan
+    # The mask hides the NaN from NumPy, but torch.from_numpy would still read it.
+    masked_nan_x = np.ma.masked_array(nan_x, mask=np.isnan(nan_x))
     bad_y = train_y.copy()
     bad_y[0] = 2
     return [
         ((train_x, train_y, validation_x, np.zeros_like(validation_y)), "both fraud"),
         ((train_x, train_y, validation_x[:, :28], validation_y), "same columns"),
-        ((nan_x, train_y, validation_x, validation_y), "finite"),
+        ((nan_x, train_y, validation_x, validation_y), "train_features must be finite"),
+        ((masked_nan_x, train_y, validation_x, validation_y), "train_features must be finite"),
         ((train_x, bad_y, validation_x, validation_y), "0 or 1"),
         ((train_x, train_y[:-1], validation_x, validation_y), "one label per row"),
     ]
@@ -430,6 +433,7 @@ def test_data_with_a_different_width_from_the_model_is_rejected():
         ({"seed": -1}, "seed"),
         ({"seed": 2**32}, "seed"),
         ({"seed": 1.5}, "seed"),
+        ({"seed": True}, "seed"),
         ({"oversample_ratio": 0.0}, "oversample_ratio"),
         ({"focal_gamma": -1.0}, "focal_gamma"),
         ({"focal_gamma": math.inf}, "focal_gamma"),
