@@ -357,6 +357,25 @@ def _wait(jobs: Jobs, name: str, owner: Owner) -> str:
         owner.sleep(POLL_SECONDS)
 
 
+def _check_checkout(name: str, target: Target, owner: Owner) -> None:
+    """Refuse to submit job name unless the checkout is still the clean commit in its tags.
+
+    The SDK uploads `src/` and reads `components/` from the checkout when a job is submitted, which
+    can be hours after the command checked them, for example the test after training. If another
+    branch were checked out by then, the job would run that branch's code under this commit's tags.
+    """
+    expected = target.lineage.code_commit
+    try:
+        unchanged = owner.commit() == expected
+    except DriverRefused:
+        unchanged = False
+    if not unchanged:
+        raise DriverRefused(
+            f"{name} was not submitted: src/ and components/ are no longer commit {expected};"
+            " check it out with no changes, then run again"
+        )
+
+
 def _complete(
     jobs: Jobs, kind: str, target: Target, owner: Owner, keys: Iterable[str], failed: str
 ) -> str:
@@ -364,6 +383,7 @@ def _complete(
     name = job_names(target.lineage)[kind]
     job = jobs.get(name)
     if job is None:
+        _check_checkout(name, target, owner)
         jobs.submit(owner.out / f"{kind}.yml", name)
         print(f"{name}: submitted")
     else:

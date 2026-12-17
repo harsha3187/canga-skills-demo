@@ -1,8 +1,9 @@
 """The jobs' MLflow runs in a real local MLflow store (#46).
 
-`make check` has no MLflow, so this file skips there. Run it with the job environment's pin:
+`make check` has no MLflow, so this file skips there. Run it with the job environment's pins:
 
-    uv run --with mlflow-skinny==3.18.0 python -m pytest tests/test_pipelines_mlflow.py
+    uv run --with mlflow-skinny==3.18.0 --with azureml-mlflow==1.62.0.post7 \
+        python -m pytest tests/test_pipelines_mlflow.py
 """
 
 import functools

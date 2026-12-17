@@ -161,6 +161,49 @@ def test_prepare_again_reuses_finished_jobs_from_any_commit(owner, registered, c
     assert capsys.readouterr().out.count("already submitted, so it is not submitted again") == 2
 
 
+class Checkout:
+    """A checkout that moves to another commit, or gets changes, while a job runs."""
+
+    def __init__(self, change):
+        self.change, self.head, self.dirty = change, LINEAGE.code_commit, False
+
+    def commit(self):
+        if self.dirty:
+            raise DriverRefused("src/ or components/ has changes; commit them, then run again")
+        return self.head
+
+    def sleep(self, seconds):
+        if self.change == "moved":
+            self.head = "e" * 40
+        else:
+            self.dirty = True
+
+
+NOT_SUBMITTED = f"was not submitted: .* no longer commit {LINEAGE.code_commit}; check it out"
+
+
+@pytest.mark.parametrize("change", ["moved", "dirty"])
+def test_a_checkout_that_changes_during_ingest_submits_no_split(owner, registered, change):
+    checkout = Checkout(change)
+    moving = Owner(connect=None, commit=checkout.commit, sleep=checkout.sleep, out=owner.owner.out)
+    jobs = FakeJobs()
+    jobs.outputs[(NAMES["ingest"], "report")] = {"report.json": "{}"}
+    with pytest.raises(DriverRefused, match=f"{NAMES['split']} {NOT_SUBMITTED}"):
+        driver.prepare(jobs, owner.target, moving)
+    assert jobs.submitted == [NAMES["ingest"]]
+
+
+@pytest.mark.parametrize("change", ["moved", "dirty"])
+def test_a_checkout_that_changes_during_training_submits_no_test(owner, change):
+    checkout = Checkout(change)
+    moving = Owner(connect=None, commit=checkout.commit, sleep=checkout.sleep, out=owner.owner.out)
+    jobs = FakeJobs(split=[COMPLETED])
+    driver.train(jobs, owner.target, moving)
+    with pytest.raises(DriverRefused, match=f"{NAMES['evaluation']} {NOT_SUBMITTED}"):
+        driver.evaluate(jobs, owner.target, moving)
+    assert jobs.submitted == [NAMES["training"]]
+
+
 def test_a_failed_preparation_job_is_not_submitted_again(owner, registered):
     jobs = FakeJobs(ingest=["Failed"])
     with pytest.raises(DriverRefused, match="ended Failed: its report says why"):
@@ -247,7 +290,7 @@ def test_a_job_that_disappears_or_shows_an_odd_status_is_handled_safely(owner, c
         sleep(seconds)
         del jobs.statuses[NAMES["training"]]
 
-    moving = Owner(connect=None, commit=None, sleep=vanish, out=owner.owner.out)
+    moving = Owner(connect=None, commit=owner.owner.commit, sleep=vanish, out=owner.owner.out)
     with pytest.raises(DriverRefused, match="is no longer in the workspace; ask the owner"):
         driver.train(jobs, owner.target, moving)
     jobs = FakeJobs(split=[COMPLETED], training=["Failed: see https://example.invalid"])

@@ -649,6 +649,10 @@ does the first real run. CI runs the same jobs on this machine, on synthetic dat
   and [Pin the split ID second](#pin-the-split-id-second). Until then, every command refuses.
 - `src/` and `components/` are committed. The jobs upload those folders from your checkout and record the commit,
   so the driver refuses to start while they have changes. Other files, such as this README, don't matter.
+- The checkout stays at that commit until the command ends. Each job uploads the checkout when it is submitted,
+  and `run train` submits the test only after training, hours later. So the driver checks again before each
+  submission. If you checked out another branch meanwhile, it submits nothing and asks you to check the commit
+  out again. Use a second worktree to look at other branches while a command runs.
 
 ### The commands
 
@@ -716,12 +720,12 @@ finished one is reused.
 | repeat | 6: each best trial again with seeds 1, 2 and 3 | `select_freeze` freezes the winner and its threshold. |
 
 Each stage waits for the selection step before it. Every encoder classifier starts from the compare stage's
-autoencoder. Each run logs its settings and scores to MLflow under its run ID, for example `screen-07`. The model
-files stay in the job's output folder.
+autoencoder. Each run logs its settings and scores to MLflow under its run ID, for example
+`screen-raw_amount-weighted`. The model files stay in the job's output folder.
 
 Every job, step and MLflow run is tagged with what it was built from: `code_commit`, `environment_sha256`,
-`data_sha256` and `split_id`. So an MLflow run such as `screen-07` names its commit and split, even when you find
-it on its own. A run's own code can't change those tags; a run that tries fails.
+`data_sha256` and `split_id`. So an MLflow run such as `screen-raw_amount-weighted` names its commit and split,
+even when you find it on its own. A run's own code can't change those tags; a run that tries fails.
 
 ### The limits
 
