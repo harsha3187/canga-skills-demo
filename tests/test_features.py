@@ -345,7 +345,11 @@ def test_a_saved_transform_gives_the_same_features_after_loading(tmp_path, featu
     assert loaded == transform
     assert json.loads(path.read_text(encoding="utf-8"))["features"] == list(transform.features)
     rows = partition(make_transactions(50, fraud_count=5, seed=9)).features
-    assert loaded.apply(rows).tolist() == transform.apply(rows).tolist()
+    rows[:3, 0] = (0.0, 86400.0, 172800.0)
+    # Bit patterns, so a value that differs only in the sign of zero still fails.
+    np.testing.assert_array_equal(
+        loaded.apply(rows).view(np.uint64), transform.apply(rows).view(np.uint64)
+    )
 
 
 def test_fitting_the_same_train_rows_again_saves_the_same_bytes(tmp_path):

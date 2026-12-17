@@ -159,9 +159,9 @@ FRAUD = 400
 
 
 class Frozen:
-    def __init__(self, tmp_path, kaggle_csv):
+    def __init__(self, tmp_path, kaggle_csv, *, first_time=0):
         self.rows = make_transactions(ROWS, fraud_count=FRAUD, seed=5)
-        for time, row in enumerate(self.rows):
+        for time, row in enumerate(self.rows, start=first_time):
             row["Time"] = float(time)
         data = kaggle_csv(self.rows)
         source = tmp_path / "creditcard.csv"
@@ -216,9 +216,12 @@ class Frozen:
 
 
 @pytest.fixture
-def frozen(tmp_path, kaggle_csv):
-    """A synthetic split of 2000 rows, 400 fraud, frozen in tmp_path: test is rows 1600 to 1999."""
-    return Frozen(tmp_path, kaggle_csv)
+def frozen(request, tmp_path, kaggle_csv):
+    """A synthetic split of 2000 rows, 400 fraud, frozen in tmp_path: test is rows 1600 to 1999.
+
+    Row i has Time i, plus the first Time a test can pass through indirect parametrization.
+    """
+    return Frozen(tmp_path, kaggle_csv, first_time=getattr(request, "param", 0))
 
 
 def _read_component_yaml(path):
