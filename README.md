@@ -607,14 +607,25 @@ refuses every split, so no model trains on a split nobody has checked. Pin it af
 2. Check the counts, cuts and prevalence in `manifest.json`.
 3. Set `FROZEN_SPLIT_ID` to the printed `split:` value in a reviewed pull request.
 
-After that, a split run with any other ID fails and publishes no partition.
+After that, a split run with any other ID fails and publishes no partition. The ID hashes every key of
+`manifest.json` but `split_id`, including the `method` text and the wording of warnings, so it depends on this
+code as well as on the file. A change to what the manifest holds, such as a new count, gives a new ID, which
+must be pinned the same way.
 
 ### Reading the split, for training and evaluation
 
 Read the split through `fraud_detection.splitting.partitions`, never by opening its files directly:
 
-- `load_manifest(folder)` trusts `manifest.json` only if its recomputed ID is `FROZEN_SPLIT_ID`. Every partition
-  file is then checked against the SHA-256 and size in that manifest before any row is returned.
+- `load_manifest(folder)` trusts `manifest.json` only if its recomputed ID is `FROZEN_SPLIT_ID`. It then checks
+  the split's guardrails again, so a manifest with the right ID is still refused if its `method` is not the one
+  this code writes, it lists review reasons or problems, a `cross_partition` count is missing or not 0, a
+  partition's counts don't add up, a share is more than 1 point from its target, train has no fraud,
+  validation or test has fewer than 50 fraud rows, or a partition has no legitimate rows. For example, a split
+  frozen by code that needed only 1 fraud row is refused under its own ID for its `method`. Set the method back
+  to 50 and load it under the new ID that gives, and it is refused for its 2 fraud rows in validation. Warnings
+  are allowed. This catches a split made under other rules or by other code, not a forged one, so callers still
+  pass the pinned ID. Every partition file is then checked against the SHA-256 and size in that manifest before
+  any row is returned.
 - `read_training_partitions(manifest, train_folder=..., validation_folder=...)` returns train and validation as
   read-only arrays: row IDs, the 30 features in `FEATURE_COLUMNS` order, and labels. It refuses a folder that
   holds `test.csv`, and folders that are the same or nested. `validation.rows_record()` is the `PartitionRows`
@@ -630,8 +641,8 @@ Read the split through `fraud_detection.splitting.partitions`, never by opening 
   sample holds no labels, so its `payloads()` never send `Class`. `replay_labels(evaluation, sample)` gives the
   labels, for checking the replies offline.
 
-These functions stop mistakes, not people: any job that can read the test folder can read `test.csv`. So the
-real control, for #25, is which folders each job mounts:
+These functions stop mistakes, not people: any job that can read the test folder can read `test.csv`. So, for
+#25, which folders each job mounts is what keeps honest jobs away from `test`:
 
 - Training and selection jobs mount `train`, `validation` and `manifest` only, never `test`, and never the
   `creditcardfraud` asset.
@@ -639,6 +650,13 @@ real control, for #25, is which folders each job mounts:
 - Files must appear as regular files. `load_manifest` and the partition readers refuse a symlink, a FIFO or a
   folder in place of `manifest.json` or a partition file. `--data` may be a link, because its copy must match
   the pinned digest whatever it points at.
+
+Mounts too stop mistakes, not reads or writes. The cluster's managed identity has
+`Storage Blob Data Contributor` on the whole workspace storage account (`azureml/workspace.toml`), and job
+outputs land in that account. So a training job that runs as that identity can read the `test` output or the raw
+`creditcardfraud` asset without mounting either, and can overwrite or delete other jobs' outputs, such as the
+`test-claims` ledger. Training jobs need an identity or datastore that can read neither the `test` output nor
+the raw `creditcardfraud` asset, and can't write outside their own outputs. That choice is #25's.
 
 ## Build the feature sets
 
