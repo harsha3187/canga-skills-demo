@@ -148,10 +148,18 @@ Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, whi
 Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
 `tests/test_repository_hygiene.py` fails if one of them would be committed.
 
-Data, model and credential files are ignored by type at any depth, for example `*.csv`, `*.zip`, `*.pt` and
-`config.json`. So are the folders that tools write wherever they run, such as `outputs/`, `artifacts/`,
-`checkpoints/` and `mlruns/`. The folders `data/`, `build/` and `dist/` are ignored only at the top of the repo.
-So `components/data/component.yml` can be committed, but `components/data/creditcard.csv` can't.
+Data, model and credential files are ignored by type at any depth, for example `*.csv`, `*.tsv`, `*.jsonl`,
+`*.feather`, `*.zip`, `*.gz`, `*.pt` and `config.json`. So are the folders that tools write wherever they run,
+such as `outputs/`, `artifacts/`, `checkpoints/`, `mlruns/` and `mlartifacts/`, and a `raw/` folder inside any
+`data/` folder. The folders `data/`, `build/` and `dist/` are ignored only at the top of the repo. So
+`components/data/component.yml` can be committed, but `components/data/creditcard.csv.gz` and
+`components/data/raw/transactions.json` can't.
+
+Ruff lints and format-checks every Python file that Git doesn't ignore, except in folders that tools make, such
+as `venv/` and `node_modules/`. Ruff's default `exclude` list also skips every folder named `dist/`, so
+`[tool.ruff]` in `pyproject.toml` repeats that list without `dist`. Ruff still skips the top-level `dist/`,
+because it skips what `.gitignore` ignores. `tests/test_repository_hygiene.py` checks that ruff reads each Python
+path in `MUST_BE_COMMITTABLE`.
 
 To commit a file that a rule ignores, add `!` rules below that rule in `.gitignore`, and add the path to
 `MUST_BE_COMMITTABLE` in `tests/test_repository_hygiene.py`. When a folder rule ignores the file, a `!` rule for

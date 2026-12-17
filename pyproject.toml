@@ -27,6 +27,36 @@ explicit = true
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
+# Ruff's default exclude list, without "dist". The default skips every folder named dist/, at any
+# depth, but .gitignore ignores only the one at the top of the repo, so a source folder such as
+# src/fraud_detection/dist/ can be committed. Ruff still skips the top-level dist/, because it skips
+# every file .gitignore ignores. tests/test_repository_hygiene.py checks that ruff reads source there.
+exclude = [
+    ".bzr",
+    ".direnv",
+    ".eggs",
+    ".git",
+    ".git-rewrite",
+    ".hg",
+    ".ipynb_checkpoints",
+    ".mypy_cache",
+    ".nox",
+    ".pants.d",
+    ".pyenv",
+    ".pytest_cache",
+    ".pytype",
+    ".ruff_cache",
+    ".svn",
+    ".tox",
+    ".venv",
+    ".vscode",
+    "__pypackages__",
+    "_build",
+    "buck-out",
+    "node_modules",
+    "site-packages",
+    "venv",
+]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "PT", "RUF"]

@@ -49,11 +49,29 @@ __pycache__/
 htmlcov/
 
 # Data
+**/data/raw/
 *.csv
+*.tsv
+*.jsonl
+*.ndjson
 *.parquet
-*.zip
+*.feather
+*.arrow
+*.orc
+*.avro
+*.xls
+*.xlsx
+*.hdf5
 *.npy
 *.npz
+*.zip
+*.gz
+*.bz2
+*.xz
+*.zst
+*.7z
+*.tar
+*.tgz
 
 # Experiment runs and trained models
 mlruns/
