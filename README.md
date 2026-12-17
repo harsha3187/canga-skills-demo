@@ -215,8 +215,10 @@ DSv3 cores, it is skipped and the next region is tried.
   the future is also pending.
 - When every region is skipped, the answer is **stop**. Nothing else is tried instead, such as a GPU or a smaller
   size.
-- Gaps for the endpoint (8 DSv2 cores with Azure ML's upgrade reserve, and 40 regional cores while the cluster is
-  full) don't block the choice. They are printed as open items for #28.
+- Gaps for the endpoint (8 DSv2 cores with Azure ML's upgrade reserve, and 40 regional cores for the cluster and
+  the endpoint together) don't block the choice. They are printed as open items for #28. The cluster's 32 cores
+  count against quota even when it has scaled to zero nodes, so scaling down frees nothing. To close a regional
+  gap, request quota, or delete the cluster after training if that is approved, then check the usages again.
 
 ### The read-only checks, for #18
 

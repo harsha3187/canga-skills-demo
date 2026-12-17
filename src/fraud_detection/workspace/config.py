@@ -944,9 +944,11 @@ def choose_region(
             )
         if check.regional_cores_free < need + hosting_need:
             open_items.append(
-                f"hosting: {need + hosting_need} regional vCPUs are needed to host while the"
-                f" cluster runs {compute.max_instances} nodes, {check.regional_cores_free} are"
-                " free; scale the cluster to zero first or request quota (#28 rechecks)"
+                f"hosting: {need + hosting_need} regional vCPUs are needed for the cluster and the"
+                f" endpoint together, {check.regional_cores_free} are free. The cluster's {need}"
+                " cores count against quota even at zero nodes, so scaling it down frees nothing;"
+                " request quota, or delete the cluster after training if that is approved, then"
+                " check the usages again (#28)"
             )
         return RegionChoice(region, "chosen", tuple(notes), tuple(open_items))
     return RegionChoice(None, "stop", tuple(notes), ())

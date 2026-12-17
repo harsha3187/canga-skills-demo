@@ -241,7 +241,12 @@ def test_rejected_region_is_explained_and_hosting_gaps_are_open_items(tmp_path, 
     assert choice.notes == ("eastus2: skipped, standardDSv3Family has 24 free cores, 32 needed",)
     assert len(choice.open_items) == 2
     assert "standardDSv2Family has 4 free cores in westus3, 8 needed" in choice.open_items[0]
-    assert "40 regional vCPUs are needed" in choice.open_items[1]
+    assert choice.open_items[1] == (
+        "hosting: 40 regional vCPUs are needed for the cluster and the endpoint together, 39 are"
+        " free. The cluster's 32 cores count against quota even at zero nodes, so scaling it down"
+        " frees nothing; request quota, or delete the cluster after training if that is approved,"
+        " then check the usages again (#28)"
+    )
 
 
 CHECKED = dt.date(2026, 1, 31)
