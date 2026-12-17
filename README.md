@@ -222,18 +222,27 @@ DSv3 cores, it is skipped and the next region is tried.
 
 ### The read-only checks, for #18
 
-Run these for each candidate region and record the results in `[checks.<region>]`. Free cores are the limit
-minus the current value in the usages output. Each table also records `target`, which `validate` prints for each
-candidate region, such as `checks target for eastus2: 3f2a…`. It changes when the subscription, resource group,
-workspace name or committed settings change. For example, if you rename the resource group after recording the
-checks, the region is pending again until you run the checks again and record the new target.
+Run these for each candidate region, from the repo root, and record the results in `[checks.<region>]`. Set
+`REGION` to the region whose table you are filling in, such as `eastus2`, or `westus3` for a fallback; both URLs
+use it. `SUBSCRIPTION_ID` comes from `.azureml/private.toml`, so the checks run in the subscription that
+`validate` hashed. If it comes out empty, for example because the file is missing, `${SUBSCRIPTION_ID:?}` stops
+each command instead of letting the Azure CLI use its default subscription.
+
+Free cores are the limit minus the current value in the usages output. Each table also records `target`, which
+`validate` prints for each candidate region, such as `checks target for eastus2: 3f2a…`. It changes when the
+subscription, resource group, workspace name or committed settings change. For example, if you rename the
+resource group after recording the checks, the region is pending again until you run the checks again and record
+the new target.
 
 ```sh
-az account show --subscription "$SUBSCRIPTION_ID" --query "{name:name, state:state}"
-az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/usages?api-version=2025-04-01"
-az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/vmSizes?api-version=2025-04-01"
-az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, overrides:overrides, selectors:resourceSelectors, notScopes:notScopes}"
-az policy exemption list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn, selectors:resourceSelectors}"
+private_value() { .tools/bin/uv run --no-sync python -I -c 'import sys, tomllib; print(tomllib.load(open(".azureml/private.toml", "rb"))[sys.argv[1]])' "$1"; }
+SUBSCRIPTION_ID="$(private_value subscription_id)"
+REGION=eastus2
+az account show --subscription "${SUBSCRIPTION_ID:?}" --query "{name:name, state:state}"
+az rest --method get --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID:?}/providers/Microsoft.MachineLearningServices/locations/${REGION:?}/usages?api-version=2025-04-01"
+az rest --method get --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID:?}/providers/Microsoft.MachineLearningServices/locations/${REGION:?}/vmSizes?api-version=2025-04-01"
+az policy assignment list --subscription "${SUBSCRIPTION_ID:?}" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, overrides:overrides, selectors:resourceSelectors, notScopes:notScopes}"
+az policy exemption list --subscription "${SUBSCRIPTION_ID:?}" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn, selectors:resourceSelectors}"
 az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
 ```
 
