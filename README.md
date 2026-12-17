@@ -303,10 +303,13 @@ not a promise: a region can still run out of nodes, so #18 checks again just bef
 After approval, #18 creates the resource group, then applies the rendered files, all with the values from
 `target.json`, so everything goes to the subscription that was checked. The resource group must be new: the block
 stops, creating nothing, unless `az group exists` works and prints `false`. Right after creating the group, it
-stops again unless the group holds no resources (D-82), in case someone else made a group with the same name
-between the check and the create. That lowers the risk but can't remove it: anyone who can write to the
-subscription could still add to the group later. Each step runs only if the one before it worked. The group gets no
-tags. The names go in as `--name=...` so a group name that starts with `-` isn't read as an option.
+stops again unless the group holds no resources (D-82). Each step runs only if the one before it worked. The group
+gets no tags. The names go in as `--name=...` so a group name that starts with `-` isn't read as an option.
+
+The two checks lower the risk of using someone else's group but can't remove it. `az group create` also succeeds
+on a group that already exists, so the block can't tell its own new group from an empty one someone else made a
+moment earlier. So only one person runs the block for a given name, once, and nobody else provisions that name
+meanwhile (D-83). Anyone who can write to the subscription could also add to the group later.
 
 ```sh
 target_value() { .tools/bin/uv run --no-sync python -I -c 'import json, sys; print(json.load(open(".azureml/rendered/target.json", "rb"))[sys.argv[1]])' "$1"; }
