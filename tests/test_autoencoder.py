@@ -408,16 +408,19 @@ def test_pretraining_stops_when_a_step_makes_the_weights_non_finite(monkeypatch)
 
 
 def test_pretraining_stops_when_adamw_squared_gradients_overflow():
-    # The loss, gradients and weights all stay finite, but gradients above about 1.8e19 overflow
-    # when AdamW squares them, and those weights would silently stop learning.
+    # The loss, gradients and weights all stay finite, but gradients this large overflow AdamW's
+    # running average of squared gradients, and their updates to the weights would silently stop.
     train_x, train_y = _split(60, 6, seed=1)
     validation_x, validation_y = _split(40, 4, seed=2)
     data = (train_x * 1e12, train_y, validation_x * 1e12, validation_y)
+    model = build_autoencoder(N_FEATURES, dropout=0.0, seed=0)
+    calls = _record_calls(model)
 
     with pytest.raises(ValueError, match="optimizer state is not finite at epoch 1"):
-        pretrain_autoencoder(
-            build_autoencoder(N_FEATURES, dropout=0.0, seed=0), PretrainingConfig(), *data
-        )
+        pretrain_autoencoder(model, PretrainingConfig(batch_size=16), *data)
+
+    # It stops right after the step that overflowed, not at the end of the epoch.
+    assert [is_training for is_training, _ in calls] == [True]
 
 
 def test_pretraining_rejects_a_reconstruction_of_the_wrong_shape():

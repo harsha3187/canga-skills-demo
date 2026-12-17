@@ -118,9 +118,10 @@ def predict_anomaly_scores(
 
     An overflow inside the network doesn't always get that far. ReLU turns -inf into 0, so a row can
     overflow in a hidden layer and still get a finite reconstruction; it then scores its real error,
-    which can be low. So this score alone doesn't guarantee that an extreme row is flagged.
-    Bounding the features before scoring does, as the scoring contract does with
-    `scoring.MAX_STANDARDIZED` (#41).
+    which can be low. So this score alone doesn't make sure an extreme row goes to review. Bounding
+    the features before scoring does: the scoring contract refuses a row with a feature beyond
+    `scoring.MAX_STANDARDIZED` before the model sees it, and the caller sends any payment it
+    couldn't score to review (#41).
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be 1 or more, got {batch_size}")
@@ -276,9 +277,10 @@ def pretrain_autoencoder(
                 optimizer.step()
                 if not _all_finite(model.parameters()):
                     raise ValueError(f"weights are not finite at epoch {epoch}")
-                # AdamW squares each gradient, so one above about 1.8e19 overflows float32 to inf.
-                # That weight then gets no update for the rest of the run while every other check
-                # still passes, so check the optimizer's state too.
+                # AdamW keeps a running average of each squared gradient, and a large enough
+                # gradient overflows it to inf in float32. The gradient part of that weight's update
+                # is then 0 for the rest of the run while every other check still passes, so check
+                # the optimizer's state too.
                 if not _all_finite(_optimizer_tensors(optimizer)):
                     raise ValueError(f"optimizer state is not finite at epoch {epoch}")
                 loss_total += loss.item() * rows.shape[0]
