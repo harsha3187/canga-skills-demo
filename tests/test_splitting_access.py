@@ -8,6 +8,7 @@ import dataclasses
 import itertools
 import json
 import os
+import re
 import shutil
 
 import numpy as np
@@ -131,6 +132,106 @@ def test_a_manifest_that_is_not_a_whole_frozen_split_is_refused_even_under_its_o
 
     with pytest.raises(SplitRefused, match=message):
         frozen.manifest(split_id)
+
+
+def with_counts(**changes):
+    """Change partition counts, keeping legitimate_rows equal to rows minus fraud_rows."""
+
+    def edit(manifest):
+        for role, values in changes.items():
+            partition = manifest["partitions"][role]
+            partition.update(values)
+            partition["legitimate_rows"] = partition["rows"] - partition["fraud_rows"]
+
+    return edit
+
+
+REVIEW = "it lists review reasons or problems"
+METHOD = "its method is not the one this code writes"
+CROSS = "cross_partition must hold its three counts, all 0"
+GUARDRAILS = "breaks the split's guardrails: "
+
+
+# Train is 1200 rows with 243 fraud, validation 400 with 82, and test 400 with 75.
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        pytest.param(lambda m: m.update(review=["x"]), REVIEW, id="a review reason"),
+        pytest.param(lambda m: m.update(review=None), REVIEW, id="review null"),
+        pytest.param(lambda m: m.update(problems=["x"]), REVIEW, id="a problem"),
+        pytest.param(lambda m: m.update(problem_count=1), REVIEW, id="problem_count 1"),
+        pytest.param(lambda m: m.update(problem_count=False), REVIEW, id="problem_count false"),
+        pytest.param(
+            lambda m: m["method"].update(min_evaluation_fraud_rows=1), METHOD, id="method 1 fraud"
+        ),
+        pytest.param(
+            lambda m: m["method"].update(min_evaluation_fraud_rows=50.0), METHOD, id="method 50.0"
+        ),
+        pytest.param(
+            lambda m: m["cross_partition"].update(shared_times=1), CROSS, id="a shared time"
+        ),
+        pytest.param(
+            lambda m: m["cross_partition"].update(shared_times=False), CROSS, id="cross false"
+        ),
+        pytest.param(lambda m: m.update(cross_partition={}), CROSS, id="no cross counts"),
+        pytest.param(
+            lambda m: m["source"].update(rows=2000.0),
+            "the partitions do not add up to the source rows",
+            id="source rows 2000.0",
+        ),
+        pytest.param(
+            lambda m: m["partitions"]["validation"].update(legitimate_rows=0),
+            "partition validation: legitimate_rows is not rows minus fraud_rows",
+            id="legitimate_rows 0",
+        ),
+        pytest.param(
+            lambda m: m["partitions"]["validation"].update(legitimate_rows=318.0),
+            "partition validation: legitimate_rows is not rows minus fraud_rows",
+            id="legitimate_rows 318.0",
+        ),
+        pytest.param(
+            with_counts(validation={"fraud_rows": 2}),
+            GUARDRAILS + "validation: 2 fraud rows, fewer than the 50 needed",
+            id="2 fraud in validation",
+        ),
+        pytest.param(
+            with_counts(test={"fraud_rows": 49}),
+            GUARDRAILS + "test: 49 fraud rows, fewer than the 50 needed",
+            id="49 fraud in test",
+        ),
+        pytest.param(
+            with_counts(train={"fraud_rows": 0}),
+            GUARDRAILS + "train: no fraud rows",
+            id="no fraud in train",
+        ),
+        pytest.param(
+            with_counts(validation={"fraud_rows": 400}),
+            GUARDRAILS + "validation: no legitimate rows",
+            id="only fraud in validation",
+        ),
+        pytest.param(
+            with_counts(train={"rows": 1300}, validation={"rows": 300}),
+            GUARDRAILS + "train: 65.00% of rows, more than 1 point from the 60% target;"
+            " validation: 15.00% of rows, more than 1 point from the 20% target",
+            id="shares 65 and 15",
+        ),
+    ],
+)
+def test_a_manifest_that_breaks_the_split_guardrails_is_refused_under_its_own_id(
+    frozen, edit, message
+):
+    split_id = frozen.rewrite_manifest(edit)
+
+    assert split_id != frozen.split_id
+    with pytest.raises(SplitRefused, match=re.escape(f"{MANIFEST_NAME}: {message}")):
+        frozen.manifest(split_id)
+
+
+def test_a_frozen_manifest_with_warnings_still_loads(frozen):
+    warning = "train: 1 groups of identical inputs have conflicting labels (2 rows); kept, flagged"
+    split_id = frozen.rewrite_manifest(lambda m: m["warnings"].append(warning))
+
+    assert frozen.manifest(split_id).split_id == split_id
 
 
 @pytest.mark.parametrize(
