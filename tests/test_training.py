@@ -500,6 +500,10 @@ def _invalid_inputs():
     masked_nan_x = np.ma.masked_array(nan_x, mask=np.isnan(nan_x))
     bad_y = train_y.copy()
     bad_y[0] = 2
+    # np.asarray drops a mask, so a hidden label would train or score as a plain 0 or 1.
+    first_row = np.arange(train_y.size) == 0
+    masked_y = np.ma.masked_array(train_y, mask=first_row)
+    masked_validation_y = np.ma.masked_array(validation_y, mask=first_row[: validation_y.size])
     return [
         ((train_x, train_y, validation_x, np.zeros_like(validation_y)), "both fraud"),
         ((train_x, train_y, validation_x[:, :28], validation_y), "same columns"),
@@ -507,6 +511,11 @@ def _invalid_inputs():
         ((masked_nan_x, train_y, validation_x, validation_y), "train_features must be finite"),
         ((train_x, bad_y, validation_x, validation_y), "0 or 1"),
         ((train_x, train_y[:-1], validation_x, validation_y), "one label per row"),
+        ((train_x, masked_y, validation_x, validation_y), "train_labels must not be a masked"),
+        (
+            (train_x, train_y, validation_x, masked_validation_y),
+            "validation_labels must not be a masked",
+        ),
     ]
 
 

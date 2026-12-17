@@ -177,6 +177,9 @@ def _as_features(features: ArrayLike, name: str) -> np.ndarray:
 
 
 def _as_labels(labels: ArrayLike, n_rows: int, name: str) -> np.ndarray:
+    # np.asarray drops a mask, so a hidden label would train or score as a plain 0 or 1.
+    if np.ma.isMaskedArray(labels):
+        raise ValueError(f"{name} must not be a masked array")
     y = np.asarray(labels)
     if y.ndim != 1 or y.size != n_rows:
         raise ValueError(f"{name} must be 1-D with one label per row ({n_rows}), got {y.shape}")
