@@ -109,6 +109,7 @@ def test_pages_are_followed_within_the_api(settings, catalog, make_prices):
         "https://user@prices.azure.com/api/retail/prices?x=1",
         "https://[prices.azure.com]/api/retail/prices?x=1",
         "https://prices.azure.com/api/retail/prices?x=1#top",
+        "https://prices.azure.com/api/retail/prices?x=1#",
         "https://prices.azure.com/api/retail/prices?x=1\r\nHost: example.com",
         "",
         False,

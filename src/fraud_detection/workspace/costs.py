@@ -121,10 +121,12 @@ def _within_api(url: object) -> bool:
     """Whether url is PRICES_URL itself, with any query: same scheme, host, port and path.
 
     The parts are compared after parsing, because the API's next-page links add ":443". A user
-    name, a fragment, spaces or control characters are refused too, since urllib could read such a
+    name, a "#", spaces or control characters are refused too, since urllib could read such a
     link differently from this check.
     """
-    if not isinstance(url, str) or not url.isascii() or not url.isprintable() or " " in url:
+    if not isinstance(url, str) or not url.isascii() or not url.isprintable():
+        return False
+    if " " in url or "#" in url:
         return False
     try:
         api, link = urlsplit(PRICES_URL), urlsplit(url)
@@ -141,7 +143,6 @@ def _within_api(url: object) -> bool:
         and link.password is None
         and link_port == api_port
         and link.path == api.path
-        and not link.fragment
     )
 
 
