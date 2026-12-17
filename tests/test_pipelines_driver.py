@@ -493,6 +493,7 @@ def test_clean_commit_refuses_files_in_src_that_git_ignores(tmp_path):
     assert clean_commit(repo)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux allows file names not in UTF-8")
 def test_clean_commit_reads_file_names_that_are_not_utf8(tmp_path):
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
@@ -502,10 +503,7 @@ def test_clean_commit_reads_file_names_that_are_not_utf8(tmp_path):
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "first")
     (repo / "src" / "__pycache__").mkdir()
-    try:
-        (repo / "src" / "__pycache__" / os.fsdecode(b"\xff.pyc")).write_bytes(b"\0")
-    except OSError:
-        pytest.skip("this file system needs UTF-8 file names")
+    (repo / "src" / "__pycache__" / os.fsdecode(b"\xff.pyc")).write_bytes(b"\0")
     assert clean_commit(repo)
     (repo / "src" / os.fsdecode(b"\xff.csv")).write_text("Time\n", encoding="utf-8")
     with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):

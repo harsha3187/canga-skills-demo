@@ -5,11 +5,12 @@
 # The workflow driver also refuses to submit while src/ holds any file Git ignores, outside
 # __pycache__, so these rules matter most for an upload made some other way.
 #
-# Every .gitignore rule that applies at any depth is copied here. Rules use only letters, digits
-# and _ . - * / plus [ ] sets of letters and digits, which the SDK and Git match alike, so no rule
-# starts with "!". The SDK matches case-sensitively, so *.csv doesn't cover DATA.CSV; Git may not, on
-# a checkout that ignores case, but the driver refuses such a file before it uploads.
-# tests/test_repository_hygiene.py checks this file.
+# Every .gitignore rule that applies at any depth is copied here. Rules use only letters, digits,
+# _ . - and /, a * on its own or a ** that is a whole part of the path, and [ ] sets of letters and
+# digits, which the SDK and Git match alike, so no rule starts with "!". The SDK matches
+# case-sensitively, so *.csv doesn't cover DATA.CSV; Git may not, on a checkout that ignores case,
+# but the driver refuses such a file before it uploads. tests/test_repository_hygiene.py checks this
+# file.
 
 # OS and editors. An editor's swap file holds a copy of the file being edited, such as
 # .kaggle.json.swp.

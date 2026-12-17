@@ -159,10 +159,12 @@ MUST_NOT_BE_UPLOADED = (
 )
 NESTED_IN = ("", "fraud_detection/")
 
-# Rules in an upload ignore file may use only these characters, and a [...] set only letters and
-# digits. The SDK and Git match such rules alike; they differ on others. For example, the SDK trims
-# a leading space and Git doesn't, and the SDK stops the upload on [z-a] while Git matches nothing.
-PLAIN_RULE_RE = re.compile(r"(?:[A-Za-z0-9_.*/-]|\[[A-Za-z0-9]+\])+")
+# Rules in an upload ignore file may use only letters, digits, _ . - and /, a * on its own or a **
+# that is a whole part of the path, and [...] sets of letters and digits. The SDK and Git match such
+# rules alike; they differ on others. For example, the SDK trims a leading space and Git doesn't,
+# the SDK stops the upload on [z-a] while Git matches nothing, and only Git lets src/***/a.py match.
+_RULE_PART = r"(?:\*\*|(?:[A-Za-z0-9_.-]|\*(?!\*)|\[[A-Za-z0-9]+\])+)"
+PLAIN_RULE_RE = re.compile(rf"/?{_RULE_PART}(?:/{_RULE_PART})*/?")
 
 
 def _git(*args: str, ok_codes: tuple[int, ...] = (0,)) -> str:
@@ -311,12 +313,12 @@ def test_every_uploaded_code_folder_has_an_ignore_file_of_plain_rules(code_folde
 
 
 def test_upload_ignore_files_copy_every_gitignore_rule_that_applies_at_any_depth(code_folders):
-    # A rule applies at any depth when, after a leading "**/", it has no "/" but a trailing one;
+    # A rule applies at any depth when it starts with "**/", or has no "/" but a trailing one;
     # "!" rules add nothing.
     anywhere = {
         rule
         for rule in _rules(REPO_ROOT / ".gitignore")
-        if not rule.startswith("!") and "/" not in rule.removeprefix("**/").rstrip("/")
+        if not rule.startswith("!") and (rule.startswith("**/") or "/" not in rule.rstrip("/"))
     }
     problems = {}
     for folder in code_folders:
