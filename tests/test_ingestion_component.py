@@ -406,6 +406,48 @@ def test_an_unexpected_error_prints_only_its_type(outs, capsys, monkeypatch):
     assert MARKER not in out
 
 
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_a_staged_file_that_cannot_be_copied_is_reported_and_exits_1(
+    error, data, outs, workdir, tmp_path, capsys, monkeypatch
+):
+    staged = tmp_path / f"{MARKER}.csv"
+    staged.write_bytes(data)
+    left_when_reporting = []
+    publish_json = ingest_module._publish_json
+
+    def broken_copy(source, destination):
+        Path(destination).write_bytes(b"half a file")
+        raise error(f"cannot copy {source}: {MARKER}")
+
+    def watched_publish_json(report, destination):
+        left_when_reporting.extend(path for path in workdir.rglob("*") if path.is_file())
+        publish_json(report, destination)
+
+    monkeypatch.setattr(ingest_module.shutil, "copyfile", broken_copy)
+    monkeypatch.setattr(ingest_module, "_publish_json", watched_publish_json)
+    monkeypatch.setattr(ingest_module.tempfile, "tempdir", str(workdir))
+
+    code = run_cli(
+        cli_args(outs, "--source", "staged", "--staged-csv", str(staged)),
+        pinned=hashlib.sha256(data).hexdigest(),
+    )
+
+    out, err = capsys.readouterr()
+    report_text = (outs["report_out"] / REPORT_NAME).read_text()
+    report = json.loads(report_text)
+    problem = f"staged: could not copy the staged file ({error.__name__})"
+    assert code == 1
+    assert not report["passed"]
+    assert report["problems"] == [problem]
+    assert report["file"]["sha256"] is None
+    assert f"error: {problem}" in err.splitlines()
+    assert out.splitlines()[-1] == "result: failed"
+    assert MARKER not in out + err + report_text
+    assert list(outs["data_out"].iterdir()) == []
+    assert left_when_reporting == []
+    assert list(workdir.iterdir()) == []
+
+
 def test_an_unwritable_report_folder_exits_2_and_leaves_no_csv(data, outs, workdir, capsys):
     assert run("kaggle", outs, workdir, fetch=FakeFetch(data)).passed
     (outs["data_out"] / ".creditcard.csv.partial").write_bytes(b"stale")

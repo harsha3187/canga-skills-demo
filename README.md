@@ -418,7 +418,11 @@ The data component, `components/data/component.yml` (#19), gets `creditcard.csv`
 `mlg-ulb/creditcardfraud`, version 3. It checks the file and writes two outputs:
 
 - `data` holds the checked `creditcard.csv`, only when every check passed;
-- `report` holds `report.json`, always, so a failed run still says why.
+- `report` holds `report.json`, always, so a failed run still says why. A failed download, or a staged file
+  that can't be copied, is a problem in the report like any failed check. The one exception is an unexpected
+  error in the job's own work, such as an output or work folder it can't write, a full disk while it writes
+  the outputs, or a bug. Then it removes both outputs on purpose, so a half-written CSV is never published,
+  and exits 2.
 
 Nothing here submits a job. #25's workflow runs the component, and nothing runs in Azure before #18 is approved.
 CI tests use synthetic files only, and the real data never goes in Git.
