@@ -25,6 +25,7 @@ import torch
 from numpy.typing import ArrayLike
 from torch import nn
 
+from fraud_detection.evaluation import LARGEST_SCORE
 from fraud_detection.imbalance import (
     IMBALANCE_OPTIONS,
     ImbalanceOption,
@@ -207,8 +208,8 @@ def _finite_parameters(model: nn.Module) -> bool:
     return all(torch.isfinite(parameter).all() for parameter in model.parameters())
 
 
-def predict_logits(model: nn.Module, features: ArrayLike, *, batch_size: int = 4096) -> np.ndarray:
-    """Return the model's logit for each row as float64, in eval mode and without gradients."""
+def _logits(model: nn.Module, features: ArrayLike, batch_size: int = 4096) -> np.ndarray:
+    """The model's raw float64 logits, NaN and infinity included, in eval mode without gradients."""
     if batch_size < 1:
         raise ValueError(f"batch_size must be 1 or more, got {batch_size}")
     x = _as_features(features, "features")
@@ -223,13 +224,27 @@ def predict_logits(model: nn.Module, features: ArrayLike, *, batch_size: int = 4
     return torch.cat(logits).to(torch.float64).numpy()
 
 
+def predict_logits(model: nn.Module, features: ArrayLike, *, batch_size: int = 4096) -> np.ndarray:
+    """Return the model's logit for each row as float64, in eval mode and without gradients.
+
+    No logit is ever NaN or infinite. A float32 network gives those only when it overflows, on a
+    row far outside anything it was trained on, so such a row gets LARGEST_SCORE instead: above
+    every real logit, and so flagged for review at any threshold. An extreme row can still give a
+    finite logit, even a strongly negative one, so this does not make such rows safe; the scoring
+    contract does that by refusing features beyond scoring.MAX_STANDARDIZED.
+    """
+    logits = _logits(model, features, batch_size)
+    return np.nan_to_num(logits, nan=LARGEST_SCORE, posinf=LARGEST_SCORE, neginf=LARGEST_SCORE)
+
+
 def predict_scores(model: nn.Module, features: ArrayLike, *, batch_size: int = 4096) -> np.ndarray:
     """Return the sigmoid of each row's logit, from 0 to 1; higher means more risk.
 
     The score is not a calibrated probability: weighted, focal and oversampled training all shift
     it. It also saturates: in float64 every logit from about 37 up gives exactly 1.0, so rows that
-    the logits still rank become a tie. Rank rows, choose thresholds and compare models on
-    predict_logits; use these scores only where a 0 to 1 value is needed.
+    the logits still rank become a tie. A row whose logit predict_logits caps scores 1.0, never NaN.
+    Rank rows, choose thresholds and compare models on predict_logits; use these scores only where a
+    0 to 1 value is needed.
     """
     logits = predict_logits(model, features, batch_size=batch_size)
     return torch.sigmoid(torch.from_numpy(logits)).numpy()
@@ -322,7 +337,8 @@ def train_model(
             if not _finite_parameters(model):
                 diverged = "weights"
                 break
-            logits = predict_logits(model, validation_x)
+            # Raw logits: predict_logits would hide a NaN or infinite one, and so the divergence.
+            logits = _logits(model, validation_x)
             if not _finite_parameters(model):
                 diverged = "weights"
                 break

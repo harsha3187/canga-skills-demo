@@ -6,6 +6,7 @@ import itertools
 import json
 import math
 import os
+import sys
 
 import numpy as np
 import pytest
@@ -165,19 +166,86 @@ def standardized_out(column, deviations):
     return TRANSFORM.mean[index] + deviations * TRANSFORM.scale[index]
 
 
-def test_a_feature_more_than_1000_train_deviations_out_is_refused_naming_it():
-    model = make_model()
+class Recorded:
+    """A score function that records the rows it is given."""
 
-    assert answer(model, body(V5=standardized_out("V5", 999.0)))[0] == 200
-    status, text = handle_request(model, body(V5=standardized_out("V5", -1001.0)))
+    def __init__(self, score=v_sum):
+        self.score = score
+        self.calls = []
+
+    def __call__(self, features):
+        self.calls.append(np.array(features))
+        return self.score(features)
+
+
+def unit_v5():
+    """TRANSFORM with V5's train mean 0 and scale 1, so a raw V5 is its standardized value."""
+    index = TRANSFORM.features.index("V5")
+    mean, scale = list(TRANSFORM.mean), list(TRANSFORM.scale)
+    mean[index], scale[index] = 0.0, 1.0
+    return dataclasses.replace(TRANSFORM, mean=tuple(mean), scale=tuple(scale))
+
+
+JUST_OVER_1000 = math.nextafter(1000.0, math.inf)
+
+
+@pytest.mark.parametrize("value", [1000.0, -1000.0])
+def test_a_feature_exactly_1000_train_deviations_out_is_scored(value):
+    score = Recorded()
+
+    assert answer(make_model(score, transform=unit_v5()), body(V5=value))[0] == 200
+    assert len(score.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("transform", "value"),
+    [
+        (unit_v5(), JUST_OVER_1000),
+        (unit_v5(), -JUST_OVER_1000),
+        (TRANSFORM, standardized_out("V5", 1001.0)),
+        (TRANSFORM, standardized_out("V5", -1001.0)),
+    ],
+)
+def test_a_feature_more_than_1000_train_deviations_out_is_refused_naming_it(transform, value):
+    score = Recorded()
+
+    status, text = handle_request(make_model(score, transform=transform), body(V5=value))
+
     assert (status, json.loads(text)) == (
         400,
         {"error": "V5 is more than 1000 train standard deviations from the train mean"},
     )
-    assert answer(model, body(V5=1e300)) == (
+    assert score.calls == []
+
+
+def test_a_feature_too_large_for_float32_once_standardized_is_refused():
+    assert answer(make_model(), body(V5=1e300)) == (
         400,
         {"error": "a standardized feature is too large for float32"},
     )
+
+
+@pytest.mark.parametrize(
+    "signs",
+    [[1] * 28, [-1] * 28, [1, -1] * 14, [1] * 14 + [-1] * 14],
+    ids=["all plus", "all minus", "alternating", "half and half"],
+)
+def test_the_payments_from_issue_41_are_refused_before_the_network_sees_them(signs):
+    from fraud_detection.models import build_model
+    from fraud_detection.training import predict_logits
+
+    network = build_model("mlp", TRANSFORM.n_features, dropout=0.0, seed=7)
+    score = Recorded(lambda features: predict_logits(network, features))
+    model = make_model(score)
+    extreme = {f"V{i}": sign * 3.4e38 for i, sign in enumerate(signs, start=1)}
+
+    assert answer(model, body(**extreme)) == (
+        400,
+        {"error": "V1 is more than 1000 train standard deviations from the train mean"},
+    )
+    assert score.calls == []
+    assert answer(model, body())[0] == 200
+    assert len(score.calls) == 1
 
 
 def test_a_batch_with_a_row_beyond_the_bound_is_refused_naming_the_feature_and_rows():
@@ -225,6 +293,26 @@ def test_a_score_that_is_not_a_finite_number_is_flagged_as_the_largest_score(val
 
     assert status == 200
     assert (data["score"], data["review_flag"]) == (LARGEST_SCORE, True)
+
+
+# A sigmoid of both sides ties each False case with a flag; halving both ties the last one.
+@pytest.mark.parametrize(
+    ("score", "threshold", "flagged"),
+    [
+        (LARGEST_SCORE, -LARGEST_SCORE, True),
+        (LARGEST_SCORE, 0.0, True),
+        (LARGEST_SCORE, LARGEST_SCORE, True),
+        (float(np.nextafter(LARGEST_SCORE, 0)), LARGEST_SCORE, False),
+        (sys.float_info.min, math.nextafter(sys.float_info.min, math.inf), False),
+    ],
+)
+def test_the_flag_compares_the_raw_score_with_the_threshold(score, threshold, flagged):
+    model = make_model(lambda features: np.full(len(features), score), threshold)
+
+    status, data = answer(model, body())
+
+    assert status == 200
+    assert (data["score"], data["review_flag"]) == (score, flagged)
 
 
 def fail(features):

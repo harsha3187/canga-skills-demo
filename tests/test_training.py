@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from fraud_detection import training
+from fraud_detection.evaluation import LARGEST_SCORE
 from fraud_detection.imbalance import (
     IMBALANCE_OPTIONS,
     make_loss,
@@ -605,6 +606,54 @@ def test_predictions_are_batched_and_handle_no_rows():
     assert predict_logits(model, np.empty((0, N_FEATURES))).shape == (0,)
     with pytest.raises(ValueError, match="batch_size"):
         predict_logits(model, features, batch_size=0)
+
+
+class _FixedLogits(nn.Module):
+    """Returns the same logits, one per row, whatever the rows hold."""
+
+    def __init__(self, logits: list[float]) -> None:
+        super().__init__()
+        self.logits = torch.tensor(logits)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return self.logits[: features.shape[0]]
+
+
+def test_a_logit_that_is_not_finite_becomes_the_largest_score():
+    model = _FixedLogits([math.nan, math.inf, -math.inf, 1.5, -2.0])
+    features = np.zeros((5, N_FEATURES), dtype=np.float32)
+
+    logits = predict_logits(model, features)
+    scores = predict_scores(model, features)
+
+    assert logits.tolist() == [LARGEST_SCORE] * 3 + [1.5, -2.0]
+    assert scores[:3].tolist() == [1.0] * 3
+    np.testing.assert_allclose(scores[3:], 1 / (1 + np.exp(-np.array([1.5, -2.0]))))
+
+
+def test_an_mlp_that_overflows_on_the_rows_from_issue_41_gives_the_largest_score():
+    big = 3.4e38
+    columns = np.arange(N_FEATURES)
+    ordinary, _ = _split(10, 1, seed=1)
+    features = np.vstack(
+        [
+            np.full(N_FEATURES, 3e38),
+            np.full(N_FEATURES, big),
+            np.full(N_FEATURES, -big),
+            np.where(columns % 2 == 0, big, -big),
+            np.where(columns < N_FEATURES // 2, big, -big),
+            ordinary[0],
+        ]
+    ).astype(np.float32)
+    model = build_model("mlp", N_FEATURES, dropout=0.0, seed=0)
+    raw = training._logits(model, features)
+    assert math.isnan(raw[0])
+    assert math.isfinite(raw[-1])
+
+    logits = predict_logits(model, features)
+
+    assert np.isfinite(logits).all()
+    np.testing.assert_array_equal(logits, np.where(np.isfinite(raw), raw, LARGEST_SCORE))
 
 
 def test_read_only_arrays_and_numpy_integer_settings_are_accepted():
