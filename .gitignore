@@ -38,7 +38,9 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
-# Packaging writes build/ and dist/ only at the top of the repo.
+# Packaging writes build/ and dist/ only at the top of the repo. Ruff skips what
+# Git ignores, so it skips these, but lints a source folder such as
+# src/fraud_detection/dist/ (see exclude in pyproject.toml).
 /build/
 /dist/
 .coverage
@@ -48,13 +50,34 @@ htmlcov/
 # dataset (a zip holding creditcard.csv) is downloaded outside Git.
 # A rule that starts with / ignores only the folder at the top of the repo,
 # where the tools write it, so a source folder such as src/fraud_detection/data/
-# can be committed. The file type rules work at any depth.
+# can be committed. The file type rules work at any depth, so rows converted to
+# another format, or compressed, stay ignored in a nested data/ folder too. So
+# does a raw/ folder inside any data/ folder, which holds rows in any format.
 /data/
+**/data/raw/
 *.csv
+*.tsv
+*.jsonl
+*.ndjson
 *.parquet
-*.zip
+*.feather
+*.arrow
+*.orc
+*.avro
+*.xls
+*.xlsx
+*.hdf5
 *.npy
 *.npz
+# Compressed files and archives, such as creditcard.csv.gz
+*.zip
+*.gz
+*.bz2
+*.xz
+*.zst
+*.7z
+*.tar
+*.tgz
 
 # Experiment runs and trained models. MLflow's SQLite store writes -journal,
 # -wal and -shm files next to mlflow.db. The run folders are ignored at any

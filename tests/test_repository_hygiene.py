@@ -1,5 +1,5 @@
 """Check that data, trained models and credentials stay out of Git, and out of the code that
-components upload to Azure ML.
+components upload to Azure ML, and that ruff reads the source that Git keeps.
 
 Only rules in the repository's .gitignore files count, so a rule in someone's global or per-clone
 excludes cannot make these tests pass on one machine and fail on another.
@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
@@ -53,6 +54,7 @@ MUST_BE_IGNORED = (
     # Data
     "data/creditcard.csv",
     "data/raw/transactions.json",
+    "data/transactions.json",
     "creditcard.csv",
     "creditcardfraud.zip",
     "components/data/creditcard.csv",
@@ -60,10 +62,30 @@ MUST_BE_IGNORED = (
     "transactions.parquet",
     "features.npy",
     "features.npz",
+    # Rows converted to another format, or compressed, inside a nested data/ folder
+    "components/data/raw/transactions.json",
+    "components/data/train.tsv",
+    "components/data/train.jsonl",
+    "components/data/train.ndjson",
+    "components/data/train.feather",
+    "components/data/train.arrow",
+    "components/data/train.orc",
+    "components/data/train.avro",
+    "components/data/train.xls",
+    "components/data/train.xlsx",
+    "components/data/train.hdf5",
+    "src/fraud_detection/data/creditcard.csv.gz",
+    "src/fraud_detection/data/creditcard.csv.bz2",
+    "src/fraud_detection/data/creditcard.csv.xz",
+    "src/fraud_detection/data/creditcard.csv.zst",
+    "src/fraud_detection/data/creditcardfraud.7z",
+    "src/fraud_detection/data/creditcardfraud.tar",
+    "src/fraud_detection/data/creditcardfraud.tgz",
     # Experiment runs and trained models
     "mlruns/0/meta.yaml",
     "components/train/mlruns/0/meta.yaml",
     "mlartifacts/1/model/MLmodel",
+    "notebooks/mlartifacts/1/model/MLmodel",
     "mlflow.db",
     "mlflow.db-journal",
     "mlflow.db-wal",
@@ -80,6 +102,7 @@ MUST_BE_IGNORED = (
     "downloads/named-outputs/model/MLmodel",
     "downloads/hd-artifacts/trial-1/std_log.txt",
     "components/train/checkpoints/epoch-1.tar",
+    "components/train/checkpoints/metadata.json",
     "model.pt",
     "model.pt2",
     "model.pth",
@@ -102,6 +125,8 @@ MUST_BE_IGNORED = (
     ".manifest.json.partial",
 )
 
+# Git must not ignore these paths, and ruff must lint and format-check each Python file among them,
+# so CI never passes source that ruff didn't read.
 MUST_BE_COMMITTABLE = (
     ".env.example",
     ".python-version",
@@ -247,6 +272,32 @@ def _left_out_of_upload(ignore_file: Path, paths: Iterable[str], scratch: Path) 
     return _ignored(paths, cwd=scratch)
 
 
+def _ruff_reports(args: list[str], repo: Path, home: Path) -> set[str]:
+    """Return the files that ruff, run with args on the repository at repo, reports a problem in.
+
+    Ruff also skips the files that the user's global Git excludes ignore, so HOME and
+    XDG_CONFIG_HOME point at home, an empty folder. A missing ruff reports no file.
+    """
+    env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home)}
+    command = [
+        sys.executable,
+        "-I",
+        "-m",
+        "ruff",
+        *args,
+        "--no-cache",
+        "--output-format",
+        "concise",
+    ]
+    result = subprocess.run(
+        [*command, "."], cwd=repo, env=env, capture_output=True, text=True, check=False
+    )
+    if result.returncode not in (0, 1):
+        pytest.fail(f"{' '.join(command)} exited {result.returncode}: {result.stderr.strip()}")
+    found = re.findall(r"^(.+?):\d+:\d+: ", result.stdout, flags=re.MULTILINE)
+    return {Path(path).as_posix() for path in found}
+
+
 @pytest.fixture(scope="module")
 def code_folders(read_component_yaml):
     """Every folder a component uploads as its code, relative to the repository."""
@@ -275,6 +326,26 @@ def test_gitignore_ignores(path):
 @pytest.mark.parametrize("path", MUST_BE_COMMITTABLE)
 def test_gitignore_does_not_ignore(path):
     assert not _ignored_by_gitignore(path)
+
+
+def test_ruff_lints_and_format_checks_committable_python(tmp_path):
+    # `make lint` runs ruff on the whole checkout. Run it the same way on a scratch repository with
+    # the project's settings and .gitignore, a badly written copy of each committable Python file,
+    # and a build output in the top-level dist/, which .gitignore ignores.
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    home.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", "--template=", str(repo)], check=True, capture_output=True
+    )
+    for name in ("pyproject.toml", ".gitignore"):
+        shutil.copyfile(REPO_ROOT / name, repo / name)
+    committable = {path for path in MUST_BE_COMMITTABLE if path.endswith(".py")}
+    for path in [*committable, "dist/fraud_detection/__init__.py"]:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text("import os\nx=1\n", encoding="utf-8")
+
+    assert _ruff_reports(["check"], repo, home) == committable
+    assert _ruff_reports(["format", "--check"], repo, home) == committable
 
 
 def test_workspace_tool_writes_private_files_where_gitignore_ignores_them():
