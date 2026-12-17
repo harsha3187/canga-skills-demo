@@ -525,9 +525,10 @@ def _read_jobs(table: _Table | None, compute: Compute | None, problems: list[str
         and jobs.nodes_per_job * jobs.max_concurrent_jobs != compute.max_instances
     ):
         problems.append(
-            "settings.jobs.max_concurrent_jobs must be compute.max_instances / nodes_per_job"
-            f" ({compute.max_instances} / {jobs.nodes_per_job}); to run fewer jobs at once, lower"
-            " max_instances"
+            f"settings.jobs.max_concurrent_jobs is {jobs.max_concurrent_jobs}, but must equal"
+            f" compute.max_instances / nodes_per_job ({compute.max_instances} /"
+            f" {jobs.nodes_per_job}): only the cluster's node count limits how many jobs run at"
+            " once; to run fewer, lower max_instances as well"
         )
     run_hours = jobs.planned_runs * jobs.max_run_minutes / 60
     if jobs.training_node_hours > run_hours:

@@ -315,9 +315,9 @@ def check_limits(settings: Any) -> None:
         problems.append(f"nodes_per_job is {jobs.nodes_per_job}, not 1")
     if jobs.nodes_per_job * jobs.max_concurrent_jobs != compute.max_instances:
         problems.append(
-            f"max_concurrent_jobs is {jobs.max_concurrent_jobs}, not max_instances / nodes_per_job;"
-            f" the training job runs as many runs at once as the cluster's {compute.max_instances}"
-            " nodes allow, so lower max_instances to run fewer"
+            f"max_concurrent_jobs is {jobs.max_concurrent_jobs}, not max_instances / nodes_per_job"
+            f" ({compute.max_instances} / {jobs.nodes_per_job}): only the cluster's node count"
+            " limits how many runs go at once; to run fewer, lower max_instances as well"
         )
     if compute.size != CLUSTER_SIZE:
         problems.append(f"the cluster's size is {compute.size}, not {CLUSTER_SIZE}")
