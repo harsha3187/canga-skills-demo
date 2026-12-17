@@ -91,6 +91,8 @@ MUST_BE_IGNORED = (
     "components/train/feature_transform.json",
     ".feature_transform.json.k3x9q2.partial",
     "components/train/.feature_transform.json.k3x9q2.partial",
+    "replay_plan.json",
+    "components/evaluate/replay_plan.json",
     ".creditcard.csv.k3x9q2.partial",
     "components/split/.train.csv.partial",
     ".manifest.json.partial",

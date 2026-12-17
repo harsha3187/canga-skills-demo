@@ -92,6 +92,9 @@ checkpoints/
 # one behind.
 feature_transform.json
 .*.partial
+# A replay plan holds 100 test rows and the model's recorded score for each, so it
+# stays out of Git like the test partition it came from.
+replay_plan.json
 
 # Skills restored from skills-lock.json (see AGENTS.md). Only these names are
 # ignored, so the project can still commit its own skills under .agents/skills/.
