@@ -54,6 +54,7 @@ MUST_BE_IGNORED = (
     # Data
     "data/creditcard.csv",
     "data/raw/transactions.json",
+    "data/transactions.json",
     "creditcard.csv",
     "creditcardfraud.zip",
     "components/data/creditcard.csv",
@@ -101,6 +102,7 @@ MUST_BE_IGNORED = (
     "downloads/named-outputs/model/MLmodel",
     "downloads/hd-artifacts/trial-1/std_log.txt",
     "components/train/checkpoints/epoch-1.tar",
+    "components/train/checkpoints/metadata.json",
     "model.pt",
     "model.pt2",
     "model.pth",
@@ -270,18 +272,30 @@ def _left_out_of_upload(ignore_file: Path, paths: Iterable[str], scratch: Path) 
     return _ignored(paths, cwd=scratch)
 
 
-def _ruff_report(args: list[str], path: str, source: str) -> str:
-    """Return what ruff, run with args, reports on source read as the file at path.
+def _ruff_reports(args: list[str], repo: Path, home: Path) -> set[str]:
+    """Return the files that ruff, run with args on the repository at repo, reports a problem in.
 
-    With --force-exclude, ruff reports nothing when its exclude settings skip the path, as
-    `make lint` skips a file it finds there. A missing ruff reports only an error, never a finding.
+    Ruff also skips the files that the user's global Git excludes ignore, so HOME and
+    XDG_CONFIG_HOME point at home, an empty folder. A missing ruff reports no file.
     """
-    command = [sys.executable, "-I", "-m", "ruff", *args, "--force-exclude"]
-    command += ["--stdin-filename", path, "-"]
+    env = {**os.environ, "HOME": str(home), "XDG_CONFIG_HOME": str(home)}
+    command = [
+        sys.executable,
+        "-I",
+        "-m",
+        "ruff",
+        *args,
+        "--no-cache",
+        "--output-format",
+        "concise",
+    ]
     result = subprocess.run(
-        command, cwd=REPO_ROOT, input=source, capture_output=True, text=True, check=False
+        [*command, "."], cwd=repo, env=env, capture_output=True, text=True, check=False
     )
-    return result.stdout + result.stderr
+    if result.returncode not in (0, 1):
+        pytest.fail(f"{' '.join(command)} exited {result.returncode}: {result.stderr.strip()}")
+    found = re.findall(r"^(.+?):\d+:\d+: ", result.stdout, flags=re.MULTILINE)
+    return {Path(path).as_posix() for path in found}
 
 
 @pytest.fixture(scope="module")
@@ -314,11 +328,24 @@ def test_gitignore_does_not_ignore(path):
     assert not _ignored_by_gitignore(path)
 
 
-@pytest.mark.parametrize("path", [path for path in MUST_BE_COMMITTABLE if path.endswith(".py")])
-def test_ruff_lints_and_format_checks_committable_python(path):
-    # Ruff also skips every file .gitignore ignores, which test_gitignore_does_not_ignore rules out.
-    assert "F401" in _ruff_report(["check", "--output-format", "concise"], path, "import os\n")
-    assert "+x = 1" in _ruff_report(["format", "--diff"], path, "x=1\n")
+def test_ruff_lints_and_format_checks_committable_python(tmp_path):
+    # `make lint` runs ruff on the whole checkout. Run it the same way on a scratch repository with
+    # the project's settings and .gitignore, a badly written copy of each committable Python file,
+    # and a build output in the top-level dist/, which .gitignore ignores.
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    home.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", "--template=", str(repo)], check=True, capture_output=True
+    )
+    for name in ("pyproject.toml", ".gitignore"):
+        shutil.copyfile(REPO_ROOT / name, repo / name)
+    committable = {path for path in MUST_BE_COMMITTABLE if path.endswith(".py")}
+    for path in [*committable, "dist/fraud_detection/__init__.py"]:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text("import os\nx=1\n", encoding="utf-8")
+
+    assert _ruff_reports(["check"], repo, home) == committable
+    assert _ruff_reports(["format", "--check"], repo, home) == committable
 
 
 def test_workspace_tool_writes_private_files_where_gitignore_ignores_them():

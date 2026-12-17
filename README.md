@@ -158,8 +158,9 @@ such as `outputs/`, `artifacts/`, `checkpoints/`, `mlruns/` and `mlartifacts/`, 
 Ruff lints and format-checks every Python file that Git doesn't ignore, except in folders that tools make, such
 as `venv/` and `node_modules/`. Ruff's default `exclude` list also skips every folder named `dist/`, so
 `[tool.ruff]` in `pyproject.toml` repeats that list without `dist`. Ruff still skips the top-level `dist/`,
-because it skips what `.gitignore` ignores. `tests/test_repository_hygiene.py` checks that ruff reads each Python
-path in `MUST_BE_COMMITTABLE`.
+because it skips what `.gitignore` ignores. `tests/test_repository_hygiene.py` runs ruff on a scratch copy of
+the repo and checks that it reports a badly written file at each Python path in `MUST_BE_COMMITTABLE` and none in
+the top-level `dist/`.
 
 To commit a file that a rule ignores, add `!` rules below that rule in `.gitignore`, and add the path to
 `MUST_BE_COMMITTABLE` in `tests/test_repository_hygiene.py`. When a folder rule ignores the file, a `!` rule for
