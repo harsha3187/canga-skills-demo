@@ -1,0 +1,64 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: fraud_evaluate
+display_name: Test the frozen winner once
+version: "1"
+is_deterministic: false
+description: >-
+  Checks the frozen winner by ranking its six repeat runs again on validation, then scores the test partition
+  once. Before it opens test.csv it writes claim.json to the claims folder with an exclusive create; after,
+  it writes result.json there. A retry that finds both for the same winner republishes the stored result
+  without reading test again; a claim without a result, or for another winner, is refused and the owner
+  decides. It publishes the winner's bundle, the test report and the endpoint replay plan, and logs the test
+  result in its own MLflow run.
+inputs:
+  code_commit:
+    type: string
+    description: The Git commit the driver submitted, 40 hexadecimal characters.
+  environment_sha256:
+    type: string
+    description: The SHA-256 of this job environment, from the driver.
+  frozen:
+    type: uri_folder
+    mode: ro_mount
+    description: The freeze step's output, with frozen.json and the six repeat runs.
+  manifest:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's manifest.json.
+  train:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's train.csv.
+  validation:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's validation.csv.
+  test:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's test.csv. No other component mounts it.
+outputs:
+  claims:
+    type: uri_folder
+    mode: rw_mount
+    description: The fixed claim ledger of this split, holding claim.json and result.json.
+  evaluation:
+    type: uri_folder
+    mode: upload
+    description: Holds bundle/, replay/ and, last, evaluation.json.
+code: ../../src
+environment:
+  image: mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:20261209.v2
+  conda_file: ../train/environment.yml
+command: >-
+  python -m fraud_detection.pipelines evaluate
+  --code-commit ${{inputs.code_commit}}
+  --environment-sha256 ${{inputs.environment_sha256}}
+  --frozen ${{inputs.frozen}}
+  --manifest ${{inputs.manifest}}
+  --train ${{inputs.train}}
+  --validation ${{inputs.validation}}
+  --test ${{inputs.test}}
+  --claims ${{outputs.claims}}
+  --out ${{outputs.evaluation}}
