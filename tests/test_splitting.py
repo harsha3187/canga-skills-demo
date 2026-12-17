@@ -21,6 +21,7 @@ from fraud_detection.ingestion.source import ExpectedDataset
 from fraud_detection.ingestion.validation import validate_csv
 from fraud_detection.splitting import __main__ as cli
 from fraud_detection.splitting import split as split_module
+from fraud_detection.splitting.partitions import SplitRefused, load_manifest
 from fraud_detection.splitting.split import (
     MANIFEST_NAME,
     PARTITION_COLUMNS,
@@ -294,6 +295,30 @@ def test_too_few_fraud_or_legitimate_rows_pauses_the_split_and_publishes_no_part
     assert (manifest["status"], manifest["review"]) == ("needs_review", [reason])
     assert manifest["partitions"]["test"]["fraud_rows"] == fraud_by_window[2]
     assert split.files() == [f"manifest/{MANIFEST_NAME}"]
+
+
+def test_a_split_frozen_under_looser_rules_is_refused_by_the_reader(make_split, monkeypatch):
+    split = make_split(one_per_second((10, 2, 2)))
+    with monkeypatch.context() as patch:
+        patch.setattr(split_module, "MIN_EVALUATION_FRAUD_ROWS", 1)
+        result = split()
+    folder = split.outs["manifest_out"]
+
+    assert result.status == "frozen"
+    with pytest.raises(SplitRefused, match="its method is not the one this code writes"):
+        load_manifest(folder, split_id=result.manifest["split_id"])
+
+    manifest = split.manifest()
+    manifest["method"]["min_evaluation_fraud_rows"] = 50
+    manifest["split_id"] = manifest_digest(manifest)
+    (folder / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+
+    reasons = (
+        "validation: 2 fraud rows, fewer than the 50 needed;"
+        " test: 2 fraud rows, fewer than the 50 needed"
+    )
+    with pytest.raises(SplitRefused, match=re.escape(f"breaks the split's guardrails: {reasons}")):
+        load_manifest(folder, split_id=manifest["split_id"])
 
 
 @pytest.mark.parametrize(

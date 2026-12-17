@@ -57,7 +57,9 @@ MAX_SOURCE_BYTES = 1 << 30
 PARTITION_COLUMNS = ("row_id", *COLUMNS)
 # The split ID of the frozen split of the pinned version 3 file. It stays None until a person who
 # has pinned KAGGLE_V3_SHA256 runs this command on the verified file and pins the printed `split:`
-# value here through a reviewed change. Loaders refuse every split while it is None.
+# value here through a reviewed change. Loaders refuse every split while it is None. The ID hashes
+# every manifest key but `split_id`, including the method text and warning wording, so it depends on
+# this code too: a change to what the manifest holds, such as a new count, gives a new ID to pin.
 FROZEN_SPLIT_ID: str | None = None
 
 OUTPUT_CONFLICT = (
@@ -172,6 +174,18 @@ def check_output_folders(source: Path, folders: Iterable[Path]) -> None:
     resolved = [Path(folder).resolve() for folder in folders]
     if any(place.is_relative_to(folder) for place in places for folder in resolved):
         raise OutputConflict(OUTPUT_CONFLICT)
+
+
+def split_method() -> dict[str, Any]:
+    """The manifest's `method` block: the rules this code splits by."""
+    return {
+        "order_column": "Time",
+        "time_groups_kept_whole": True,
+        "target_percent": dict(TARGET_PERCENT),
+        "max_share_deviation_percent": MAX_SHARE_DEVIATION_PERCENT,
+        "min_evaluation_fraud_rows": MIN_EVALUATION_FRAUD_ROWS,
+        "row_id": "0-based position of the data row in the verified source file",
+    }
 
 
 def manifest_digest(manifest: Mapping[str, Any]) -> str:
@@ -480,14 +494,7 @@ def split_dataset(
             manifest: dict[str, Any] = {
                 "format": MANIFEST_FORMAT,
                 "status": status,
-                "method": {
-                    "order_column": "Time",
-                    "time_groups_kept_whole": True,
-                    "target_percent": dict(TARGET_PERCENT),
-                    "max_share_deviation_percent": MAX_SHARE_DEVIATION_PERCENT,
-                    "min_evaluation_fraud_rows": MIN_EVALUATION_FRAUD_ROWS,
-                    "row_id": "0-based position of the data row in the verified source file",
-                },
+                "method": split_method(),
                 "source": _source_section(validation),
                 "cuts": None
                 if cuts is None

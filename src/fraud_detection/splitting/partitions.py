@@ -1,13 +1,16 @@
 """Read the frozen split. Training code gets train and validation; test rows are read only to score.
 
 `load_manifest` trusts a manifest only when its recomputed ID is the pinned `FROZEN_SPLIT_ID`, and
-each partition file is then checked against the SHA-256 and size that manifest gives it before any
-row is returned. `read_training_partitions` reads train and validation and refuses any folder that
-holds `test.csv`. Test rows are read only inside `evaluate_held_out_test`, after the ranking and
-scorer are checked, and scored once through `selection.evaluate_winner_on_test`.
+then checks the split's own guardrails again: the method this code writes, no review reasons or
+problems, every cross-partition count 0, and the share and fraud-row limits. Each partition file is
+then checked against the SHA-256 and size that manifest gives it before any row is returned.
+`read_training_partitions` reads train and validation and refuses any folder that holds `test.csv`.
+Test rows are read only inside `evaluate_held_out_test`, after the ranking and scorer are checked,
+and scored once through `selection.evaluate_winner_on_test`.
 
 These are guard rails against mistakes, not access control: any code that can read the test folder
-can read the file itself. The control is which folders each Azure ML job mounts (README).
+can read the file itself. Which folders each Azure ML job mounts keeps honest jobs away from test,
+but mounts too stop mistakes, not reads or writes (README, "Reading the split").
 """
 
 import csv
@@ -41,9 +44,11 @@ from fraud_detection.splitting.split import (
     MANIFEST_NAME,
     PARTITION_COLUMNS,
     ROLES,
+    _review_reasons,
     folders_overlap,
     manifest_digest,
     records_sha256,
+    split_method,
 )
 
 MAX_MANIFEST_BYTES = 1 << 20
@@ -52,6 +57,10 @@ _TIME = PARTITION_COLUMNS.index("Time") - 1
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _ROW_ID = re.compile(r"0|[1-9][0-9]{0,18}")
 _INT64_MAX = 2**63 - 1
+# The counts `split._cross_partition` writes. A frozen split has exactly these, each 0.
+_CROSS_PARTITION_COUNTS = frozenset(
+    {"shared_times", "duplicate_groups", "conflicting_label_groups"}
+)
 # Only this module holds it, so only load_manifest and evaluate_held_out_test issue their results.
 _ISSUE = object()
 
@@ -66,6 +75,14 @@ def _is_hex64(value: object) -> bool:
 
 def _is_count(value: object, *, minimum: int = 0) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def _is_zero(value: object) -> bool:
+    return _is_count(value) and value == 0
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
 def _read_bounded(path: Path, *, limit: int, size: int | None = None) -> bytes:
@@ -167,10 +184,51 @@ def _entry(role: str, value: object) -> PartitionEntry:
     )
 
 
+def _check_guardrails(
+    manifest: Mapping[str, Any], entries: Mapping[str, PartitionEntry], total: int
+) -> None:
+    """Refuse a manifest the split would not have frozen under this code's rules."""
+    if _canonical(manifest.get("method")) != _canonical(split_method()):
+        raise SplitRefused(f"{MANIFEST_NAME}: its method is not the one this code writes")
+    if (
+        manifest.get("review") != []
+        or manifest.get("problems") != []
+        or not _is_zero(manifest.get("problem_count"))
+    ):
+        raise SplitRefused(f"{MANIFEST_NAME}: it lists review reasons or problems")
+    cross = manifest.get("cross_partition")
+    if (
+        not isinstance(cross, dict)
+        or set(cross) != _CROSS_PARTITION_COUNTS
+        or not all(_is_zero(count) for count in cross.values())
+    ):
+        raise SplitRefused(f"{MANIFEST_NAME}: cross_partition must hold its three counts, all 0")
+    counts = {}
+    for role, entry in entries.items():
+        legitimate = manifest["partitions"][role].get("legitimate_rows")
+        if not _is_count(legitimate) or legitimate != entry.rows - entry.fraud_rows:
+            raise SplitRefused(
+                f"{MANIFEST_NAME}: partition {role}: legitimate_rows is not rows minus fraud_rows"
+            )
+        counts[role] = {
+            "rows": entry.rows,
+            "fraud_rows": entry.fraud_rows,
+            "legitimate_rows": legitimate,
+        }
+    if reasons := _review_reasons(counts, total):
+        raise SplitRefused(f"{MANIFEST_NAME}: breaks the split's guardrails: {'; '.join(reasons)}")
+
+
 def load_manifest(folder: Path, *, split_id: str | None = FROZEN_SPLIT_ID) -> SplitManifest:
     """Read `manifest.json` from folder, and trust it only if it is the frozen split split_id.
 
-    The default is the ID pinned in code; while none is pinned, every manifest is refused.
+    The default is the ID pinned in code; while none is pinned, a call without split_id refuses
+    every manifest. A manifest with the right ID is still refused unless it keeps the split's
+    guardrails: the method this code writes, no review reasons or problems, every cross-partition
+    count 0, consistent counts, each share within its limit, fraud in train and enough of it in
+    validation and test, and legitimate rows in every partition. This catches a split made under
+    other rules or by other code; it does not vouch for a forged one, so callers still pass the
+    pinned ID.
     """
     if split_id is None:
         raise SplitRefused(
@@ -205,10 +263,10 @@ def load_manifest(folder: Path, *, split_id: str | None = FROZEN_SPLIT_ID) -> Sp
     if not isinstance(partitions, dict) or set(partitions) != set(ROLES):
         raise SplitRefused(f"{MANIFEST_NAME}: needs exactly the partitions {', '.join(ROLES)}")
     entries = {role: _entry(role, partitions[role]) for role in ROLES}
-    if not isinstance(source, dict) or source.get("rows") != sum(
-        entry.rows for entry in entries.values()
-    ):
+    total = sum(entry.rows for entry in entries.values())
+    if not isinstance(source, dict) or not _is_count(source.get("rows")) or source["rows"] != total:
         raise SplitRefused(f"{MANIFEST_NAME}: the partitions do not add up to the source rows")
+    _check_guardrails(manifest, entries, total)
     return SplitManifest(
         split_id=split_id,
         folder=folder,
