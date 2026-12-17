@@ -129,18 +129,22 @@ ALLOWED_GUIDS = {
     b"11111111-2222-3333-4444-555555555555",
 }
 
-# Paths inside a component's code folder that its upload must leave out. Every path in
-# MUST_BE_IGNORED that .gitignore ignores there, at the top or inside the package, must be left out
-# too: the driver doesn't count an ignored file as a change, so nothing else stops it.
+# Paths inside a component's code folder that its upload must leave out, one for each pattern #59
+# names. Every path in MUST_BE_IGNORED that .gitignore ignores there, at the top or inside the
+# package, must be left out too: the driver doesn't count an ignored file as a change, so nothing
+# else stops it.
 MUST_NOT_BE_UPLOADED = (
     ".env",
     "fraud_detection/.env.local",
     "kaggle.json",
     "fraud_detection/ingestion/kaggle.json",
     ".kaggle/access_token",
+    "access_token",
     "config.json",
     "fraud_detection/workspace/config.json",
     "server.pem",
+    "server.key",
+    "client.pfx",
     "out/creditcard.csv",
     "fraud_detection/data/creditcard.csv",
     "fraud_detection/__pycache__/synthetic.cpython-312.pyc",
