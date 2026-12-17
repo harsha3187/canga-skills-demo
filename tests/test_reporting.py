@@ -94,11 +94,13 @@ class StrictTracker:
         self.artifacts[artifact_file] = json.loads(json.dumps(dictionary, allow_nan=False))
 
 
-def validation_scores(caught):
-    """Two legitimate rows above `caught` fraud at 10.0, then a tied group of one legitimate and
-    three fraud rows at 8.0 that takes false alarms from 2 (10 per 10,000) to 3 (15)."""
+def validation_scores(caught, threshold=10.0):
+    """Two legitimate rows above `caught` fraud at `threshold`, then a tied group of one legitimate
+    and three fraud rows at 8.0 that takes false alarms from 2 (10 per 10,000) to 3 (15). Any
+    `threshold` between 8.0 and 10.5 keeps the rows in the same order, so only the threshold moves.
+    """
     scores = np.zeros(ROWS)
-    scores[:caught] = 10.0
+    scores[:caught] = threshold
     scores[caught : caught + 3] = 8.0
     scores[caught + 3 : FRAUD] = -1.0
     scores[FRAUD : FRAUD + 2] = 10.5
@@ -106,8 +108,8 @@ def validation_scores(caught):
     return scores
 
 
-def make_run(approach, seed, caught):
-    scores = validation_scores(caught)
+def make_run(approach, seed, caught, threshold=10.0):
+    scores = validation_scores(caught, threshold)
     ticks = iter(range(100))
     return score_validation(
         approach=approach,
@@ -124,8 +126,14 @@ def make_run(approach, seed, caught):
 
 @pytest.fixture(scope="module")
 def mlp():
+    # Each seed picks its own threshold. The median seed's (10.25) is neither the best seed's, the
+    # middle value nor the cnn's 10.0, so logging or testing at any other threshold shows up.
     return summarize_finalist(
-        [make_run("mlp", 0, 15), make_run("mlp", 1, 16), make_run("mlp", 2, 14)]
+        [
+            make_run("mlp", 0, 15, threshold=10.25),
+            make_run("mlp", 1, 16, threshold=9.0),
+            make_run("mlp", 2, 14, threshold=9.5),
+        ]
     )
 
 
@@ -171,7 +179,7 @@ def test_a_seed_run_logs_every_agreed_metric_its_crossing_params_and_artifacts(m
         "validation_false_alarms": 2,
         "validation_allowed_false_alarms": 2,
         "validation_excess_false_alarms": 0,
-        "validation_threshold": 10.0,
+        "validation_threshold": 10.25,
         "validation_precision": 15 / 17,
         "validation_recall": 0.75,
         "validation_f1": 30 / 37,
@@ -232,7 +240,7 @@ def test_a_seed_run_logs_every_agreed_metric_its_crossing_params_and_artifacts(m
         "recall_after": 0.9,
     }
     curve = tracker.artifacts["validation_pr_curve.json"]
-    assert curve["thresholds"] == [10.5, 10.0, 8.0, 0.0, -1.0]
+    assert curve["thresholds"] == [10.5, 10.25, 8.0, 0.0, -1.0]
     assert curve["recall"] == [0.0, 0.75, 0.9, 0.9, 1.0]
     assert curve["precision"] == pytest.approx([0.0, 15 / 17, 18 / 21, 18 / 1_998, 0.01])
 
@@ -278,7 +286,7 @@ def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(
     }
     assert tracker.metrics == pytest.approx(
         {
-            "finalist_frozen_threshold": 10.0,
+            "finalist_frozen_threshold": 10.25,
             "finalist_recall_min": 0.7,
             "finalist_recall_median": 0.75,
             "finalist_recall_max": 0.8,
@@ -296,10 +304,11 @@ def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(
     )
     assert tracker.tags == {"report_complete": "true"}
     summary = tracker.artifacts["finalist_summary.json"]
-    assert (summary["median_seed"], summary["frozen_threshold"]) == (0, 10.0)
+    assert (summary["median_seed"], summary["frozen_threshold"]) == (0, 10.25)
     assert summary["rows_sha256"] == VALIDATION.sha256
     best = summary["runs_best_first"]
     assert [run["seed"] for run in best] == [1, 0, 2]
+    assert [run["threshold"] for run in best] == [9.0, 10.25, 9.5]
     assert [run["true_positives"] for run in best] == [16, 15, 14]
     assert [run["false_negatives"] for run in best] == [4, 5, 6]
     assert [run["model_version"] for run in best] == ["mlp-seed-1", "mlp-seed-0", "mlp-seed-2"]
@@ -309,8 +318,12 @@ def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(
 
 def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):
     # The frozen threshold lets 3 false alarms through 2,000 test rows, where 2 are allowed.
+    # The cnn's threshold (10.0) would catch 14 fraud, the worst seed's (9.5) 16 and the best's 18.
     scores = np.zeros(ROWS)
-    scores[:12] = 10.0
+    scores[:12] = 10.25
+    scores[12:14] = 10.0
+    scores[14:16] = 9.5
+    scores[16:18] = 9.0
     scores[FRAUD : FRAUD + 3] = 11.0
     result = evaluate_winner_on_test(
         ranking,
@@ -342,7 +355,7 @@ def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):
     assert set(tracker.metrics) == {f"test_{name}" for name in METRIC_NAMES}
     missed = {name: tracker.metrics[f"test_{name}"] for name in METRIC_NAMES}
     assert missed["target_met"] == 0.0
-    assert (missed["threshold"], missed["false_alarms_per_10k"]) == (10.0, 15.0)
+    assert (missed["threshold"], missed["false_alarms_per_10k"]) == (10.25, 15.0)
     assert (missed["false_alarms"], missed["allowed_false_alarms"]) == (3.0, 2.0)
     assert (missed["excess_false_alarms"], missed["false_negatives"]) == (1.0, 8.0)
     assert (missed["recall_low"], missed["recall_high"]) == pytest.approx(
@@ -359,7 +372,14 @@ def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):
         TEST.sha256,
     )
     assert report["target"]["met"] is False
-    assert tracker.artifacts["test_pr_curve.json"]["thresholds"] == [11.0, 10.0, 0.0]
+    assert tracker.artifacts["test_pr_curve.json"]["thresholds"] == [
+        11.0,
+        10.25,
+        10.0,
+        9.5,
+        9.0,
+        0.0,
+    ]
 
 
 def test_each_report_takes_only_the_record_it_describes(mlp):

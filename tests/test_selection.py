@@ -32,14 +32,15 @@ TEST = PartitionRows(
 )
 
 
-def scores_for(caught, false_alarms=0, rest=7.0):
-    """Validation scores whose chosen threshold (10.0) catches `caught` fraud with `false_alarms`.
+def scores_for(caught, false_alarms=0, rest=7.0, threshold=10.0):
+    """Validation scores whose chosen threshold catches `caught` fraud with `false_alarms`.
 
     Eleven legitimate rows at 8.0 would break the target, so the remaining fraud at `rest` is
-    never flagged; a lower `rest` gives a lower average precision with the same counts.
+    never flagged; a lower `rest` gives a lower average precision with the same counts. Any
+    `threshold` between 8.0 and 10.5 keeps the rows in the same order, so only the threshold moves.
     """
     scores = np.zeros(ROWS)
-    scores[:caught] = 10.0
+    scores[:caught] = threshold
     scores[caught:FRAUD] = rest
     scores[FRAUD : FRAUD + false_alarms] = 10.5
     scores[FRAUD + false_alarms : FRAUD + false_alarms + 11] = 8.0
@@ -70,9 +71,12 @@ def make_run(
     seconds=1.0,
     rows=VALIDATION,
     params=None,
+    threshold=10.0,
 ):
     scorer = Scorer(
-        f"{approach}-seed-{seed}", "logit", CountingScore(scores_for(caught, false_alarms, rest))
+        f"{approach}-seed-{seed}",
+        "logit",
+        CountingScore(scores_for(caught, false_alarms, rest, threshold)),
     )
     return score_validation(
         approach=approach,
@@ -87,17 +91,24 @@ def make_run(
     )
 
 
-def make_finalist(approach, caught_by_seed, seeds=(0, 1, 2)):
+def make_finalist(approach, caught_by_seed, seeds=(0, 1, 2), thresholds=(10.0, 10.0, 10.0)):
     return summarize_finalist(
-        make_run(approach, seed, caught=caught)
-        for seed, caught in zip(seeds, caught_by_seed, strict=True)
+        make_run(approach, seed, caught=caught, threshold=threshold)
+        for seed, caught, threshold in zip(seeds, caught_by_seed, thresholds, strict=True)
     )
 
 
 @pytest.fixture(scope="module")
 def ranking():
-    # The mlp has the best seed and the higher mean; the cnn has the better median.
-    return rank_finalists([make_finalist("mlp", (90, 60, 60)), make_finalist("cnn", (70, 70, 50))])
+    # The mlp has the best seed and the higher mean; the cnn has the better median. Each cnn seed
+    # picks its own threshold, and the median seed's (10.25) is neither the best seed's, the middle
+    # value nor the mlp's 10.0, so freezing any other threshold shows up on test.
+    return rank_finalists(
+        [
+            make_finalist("mlp", (90, 60, 60)),
+            make_finalist("cnn", (70, 70, 50), thresholds=(9.0, 10.25, 9.5)),
+        ]
+    )
 
 
 def test_runs_rank_by_fraud_caught_then_false_alarms_ap_time_name_and_seed_in_any_input_order():
@@ -252,9 +263,16 @@ def test_a_ranking_needs_one_seed_set_distinct_approaches_and_ranking_order(rank
 
 
 def test_the_winner_is_scored_once_on_test_at_its_frozen_threshold_and_a_miss_is_reported(ranking):
+    # Best, median and worst seed: only the median seed's threshold is frozen.
+    seed_thresholds = [run.threshold_choice.threshold for run in ranking.winner.runs]
+    assert seed_thresholds == [9.0, 10.25, 9.5]
     # On test the frozen threshold lets 12 false alarms through, two more than 10,000 rows allow.
+    # The mlp's threshold (10.0) would catch 70 fraud, the worst seed's (9.5) 80 and the best's 90.
     test_scores = np.zeros(ROWS)
-    test_scores[:60] = 10.0
+    test_scores[:60] = 10.25
+    test_scores[60:70] = 10.0
+    test_scores[70:80] = 9.5
+    test_scores[80:90] = 9.0
     test_scores[FRAUD : FRAUD + 12] = 11.0
     score = CountingScore(test_scores)
 
@@ -267,10 +285,10 @@ def test_the_winner_is_scored_once_on_test_at_its_frozen_threshold_and_a_miss_is
     )
 
     assert score.calls == 1
-    assert (result.approach, result.seed, result.threshold) == ("cnn", 1, 10.0)
+    assert (result.approach, result.seed, result.threshold) == ("cnn", 1, 10.25)
     assert result.frozen is ranking.winner.median_run
     evaluation = result.evaluation
-    assert (evaluation.partition, evaluation.threshold) == ("test", 10.0)
+    assert (evaluation.partition, evaluation.threshold) == ("test", 10.25)
     assert (evaluation.true_positives, evaluation.false_negatives) == (60, 40)
     assert (evaluation.false_positives, evaluation.excess_false_alarms) == (12, 2)
     assert not evaluation.target_met
@@ -336,10 +354,14 @@ def test_a_test_result_is_issued_only_by_evaluate_winner_on_test(ranking):
         TestResult(**fields)
     with pytest.raises(ValueError, match="issued only by"):
         dataclasses.replace(result, evaluation=result.evaluation)
-    # Even holding the token, a test-tuned threshold or a claim of another checkpoint is refused.
+    # Even holding the token, a test-tuned threshold, another seed's threshold or a claim of
+    # another checkpoint is refused.
     retuned = evaluate(LABELS, np.zeros(ROWS), 0.0, partition="test")
     with pytest.raises(ValueError, match="frozen threshold"):
         TestResult(**{**fields, "evaluation": retuned}, _issued_by=selection._ISSUE)
+    best_seeds = evaluate(LABELS, np.zeros(ROWS), 9.0, partition="test")
+    with pytest.raises(ValueError, match="frozen threshold"):
+        TestResult(**{**fields, "evaluation": best_seeds}, _issued_by=selection._ISSUE)
     with pytest.raises(ValueError, match="winner's median checkpoint"):
         TestResult(**{**fields, "model_version": "mlp-seed-1"}, _issued_by=selection._ISSUE)
 
