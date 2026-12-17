@@ -252,6 +252,39 @@ def test_the_checkpoint_is_the_best_validation_epoch(monkeypatch):
     assert _same_weights(result.model.state_dict(), weights_at_scoring[4])
 
 
+def test_pretraining_stops_for_time_with_the_best_checkpoint(monkeypatch):
+    train_x, train_y = _split(60, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    model = build_autoencoder(N_FEATURES, dropout=0.0, seed=0)
+    script = iter([0.7, 0.6, 0.9])
+    weights_at_scoring = []
+    now = [0.0]
+
+    def scripted_average_precision(labels, scores):
+        weights_at_scoring.append(copy.deepcopy(model.state_dict()))
+        now[0] += 100.0
+        return next(script)
+
+    # Each epoch takes 100 s; a third would end at 300 s, past the 250 s budget.
+    monkeypatch.setattr(autoencoder, "average_precision", scripted_average_precision)
+
+    result = pretrain_autoencoder(
+        model,
+        PretrainingConfig(batch_size=16),
+        train_x,
+        train_y,
+        validation_x,
+        validation_y,
+        time_budget_seconds=250.0,
+        clock=lambda: now[0],
+    )
+
+    assert len(result.history) == 2
+    assert result.stopped_for_time
+    assert not result.stopped_early
+    assert _same_weights(result.model.state_dict(), weights_at_scoring[0])
+
+
 def test_the_scores_that_chose_the_checkpoint_are_the_scores_served(monkeypatch):
     train_x, train_y = _split(200, 20, seed=1)
     validation_x, validation_y = _split(100, 10, seed=2)

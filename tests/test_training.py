@@ -225,6 +225,110 @@ def test_a_run_that_keeps_improving_trains_every_epoch(monkeypatch):
     assert not result.stopped_early
 
 
+def test_a_time_budget_stops_before_an_epoch_that_would_overrun_and_keeps_the_best_weights(
+    monkeypatch,
+):
+    train_x, train_y = _split(60, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    model = build_model("mlp", N_FEATURES, dropout=0.0, seed=0)
+    clock = _Clock()
+    script = iter([(0.6, 100.0), (0.5, 150.0), (0.9, 0.0)])
+    weights_at_scoring = []
+
+    def scripted_average_precision(labels, scores):
+        weights_at_scoring.append(copy.deepcopy(model.state_dict()))
+        average_precision, seconds = next(script)
+        clock.now += seconds
+        return average_precision
+
+    monkeypatch.setattr(training, "average_precision", scripted_average_precision)
+
+    # Epoch 1 takes 100 s and epoch 2 150 s. Epoch 3 would start at 250 s and, as slow as epoch 2,
+    # end at 400 s, past the 380 s budget, so it never starts.
+    result = train_model(
+        model,
+        TrainingConfig(batch_size=16),
+        train_x,
+        train_y,
+        validation_x,
+        validation_y,
+        time_budget_seconds=380.0,
+        clock=clock,
+    )
+
+    assert len(result.history) == 2
+    assert result.stopped_for_time
+    assert not result.stopped_early
+    assert result.best_epoch == 1
+    assert _same_weights(result.model.state_dict(), weights_at_scoring[0])
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _SlowBatches(nn.Module):
+    """Advances a fake clock on each training batch: `seconds[epoch - 1]` per batch."""
+
+    def __init__(self, inner: nn.Module, clock: _Clock, seconds: list[float]) -> None:
+        super().__init__()
+        self.inner, self.n_features = inner, inner.n_features
+        self.clock, self.seconds, self.epoch = clock, seconds, 0
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            self.clock.now += self.seconds[self.epoch]
+        return self.inner(features)
+
+
+def test_a_time_budget_drops_an_unfinished_epoch_and_refuses_when_no_epoch_finished(monkeypatch):
+    train_x, train_y = _split(64, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    clock = _Clock()
+    model = _SlowBatches(build_model("mlp", N_FEATURES, dropout=0.0, seed=0), clock, [10.0, 30.0])
+    weights_at_scoring = []
+
+    def recording_average_precision(labels, scores):
+        weights_at_scoring.append(copy.deepcopy(model.state_dict()))
+        model.epoch += 1
+        return 0.5
+
+    monkeypatch.setattr(training, "average_precision", recording_average_precision)
+    # Four batches an epoch: epoch 1 ends at 40 s; epoch 2 starts, as 40 + 40 <= 100, but its
+    # batches take 30 s, so the budget passes after its third batch and that epoch is dropped.
+    config = TrainingConfig(batch_size=16)
+    args = (train_x, train_y, validation_x, validation_y)
+    result = train_model(model, config, *args, time_budget_seconds=100.0, clock=clock)
+
+    assert len(result.history) == 1
+    assert result.stopped_for_time
+    assert clock.now == 130.0
+    assert _same_weights(result.model.state_dict(), weights_at_scoring[0])
+
+    clock.now, model.epoch = 0.0, 0
+    with pytest.raises(training.TimeBudgetExhausted, match="before the first epoch finished"):
+        train_model(model, config, *args, time_budget_seconds=15.0, clock=clock)
+
+
+@pytest.mark.parametrize("budget", [0, -1.0, math.nan, math.inf, True, "60"])
+def test_a_time_budget_must_be_a_positive_finite_number(budget):
+    train_x, train_y = _split(60, 10, seed=1)
+    with pytest.raises(ValueError, match="time_budget_seconds"):
+        train_model(
+            build_model("mlp", N_FEATURES, dropout=0.0, seed=0),
+            TrainingConfig(max_epochs=1),
+            train_x,
+            train_y,
+            train_x,
+            train_y,
+            time_budget_seconds=budget,
+        )
+
+
 def test_early_stopping_ranks_logits_not_saturated_probabilities():
     model = _LogitIsFirstColumn()
     validation_x = np.array([[100.0], [90.0]], dtype=np.float32)

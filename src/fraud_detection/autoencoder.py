@@ -11,7 +11,8 @@ The checkpoint is the trained `Autoencoder` held in memory; nothing is saved or 
 
 import copy
 import math
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -28,6 +29,7 @@ from fraud_detection.training import (
     TrainingConfig,
     _as_features,
     _as_labels,
+    _EpochTimer,
 )
 
 CODE_WIDTH = 16
@@ -153,7 +155,8 @@ class PretrainingResult:
     """The autoencoder, holding the best epoch's weights and in eval mode, and its history.
 
     `legitimate_rows` were trained on; `excluded_fraud_rows` were found in the training input and
-    left out.
+    left out. `stopped_early` means patience ended training; `stopped_for_time` means the time
+    budget did.
     """
 
     model: Autoencoder
@@ -163,6 +166,7 @@ class PretrainingResult:
     stopped_early: bool
     legitimate_rows: int
     excluded_fraud_rows: int
+    stopped_for_time: bool = False
 
 
 def _legitimate_rows(labels: ArrayLike, n_rows: int) -> np.ndarray:
@@ -189,18 +193,23 @@ def pretrain_autoencoder(
     train_labels: ArrayLike,
     validation_features: ArrayLike,
     validation_labels: ArrayLike,
+    *,
+    time_budget_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> PretrainingResult:
     """Train model in place on the legitimate training rows and return its best validation epoch.
 
     Training rows labelled fraud are counted and left out, so the autoencoder only learns what
     legitimate payments look like. Validation rows keep both classes: after each epoch, the AP of
     their anomaly scores picks the checkpoint, and training stops once it has not improved for
-    PATIENCE epochs. A ValueError stops training if the loss, gradients or weights stop being
-    finite. The same model weights, config and data give the same result, whatever the caller's
-    global random state, which is left unchanged.
+    PATIENCE epochs, or before an epoch that would likely end after time_budget_seconds. A
+    ValueError stops training if the loss, gradients or weights stop being finite. The same model
+    weights, config and data give the same result, whatever the caller's global random state,
+    which is left unchanged.
     """
     if not isinstance(model, Autoencoder):
         raise TypeError(f"pretrain_autoencoder needs an Autoencoder, got {type(model).__name__}")
+    timer = _EpochTimer(time_budget_seconds, clock)
     train_x = _as_features(train_features, "train_features")
     legitimate = _legitimate_rows(train_labels, train_x.shape[0])
     validation_x = _as_features(validation_features, "validation_features")
@@ -227,14 +236,21 @@ def pretrain_autoencoder(
     best_epoch = 0
     best_state: dict[str, torch.Tensor] = {}
     epochs_without_improvement = 0
+    stopped_for_time = False
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(config.seed)
         for epoch in range(1, config.max_epochs + 1):
+            if not timer.next_epoch_fits():
+                stopped_for_time = True
+                break
             # Validation scoring at the end of each epoch leaves the model in eval mode.
             model.train()
             order = torch.randperm(n_legitimate, generator=shuffle)
             loss_total = 0.0
             for start in range(0, n_legitimate, config.batch_size):
+                if timer.out_of_time():
+                    stopped_for_time = True
+                    break
                 rows = batch_features[order[start : start + config.batch_size]]
                 optimizer.zero_grad()
                 reconstruction = model(rows)
@@ -251,11 +267,14 @@ def pretrain_autoencoder(
                 if not _all_finite(model.parameters()):
                     raise ValueError(f"weights are not finite at epoch {epoch}")
                 loss_total += loss.item() * rows.shape[0]
+            if stopped_for_time:
+                break
 
             validation_ap = average_precision(
                 validation_y, predict_anomaly_scores(model, validation_x)
             )
             history.append(EpochResult(epoch, loss_total / n_legitimate, validation_ap))
+            timer.end_epoch()
             if validation_ap > best_average_precision:
                 best_average_precision, best_epoch = validation_ap, epoch
                 best_state = {key: value.clone() for key, value in model.state_dict().items()}
@@ -272,9 +291,10 @@ def pretrain_autoencoder(
         best_epoch=best_epoch,
         best_validation_average_precision=best_average_precision,
         history=tuple(history),
-        stopped_early=len(history) < config.max_epochs,
+        stopped_early=not stopped_for_time and len(history) < config.max_epochs,
         legitimate_rows=n_legitimate,
         excluded_fraud_rows=train_x.shape[0] - n_legitimate,
+        stopped_for_time=stopped_for_time,
     )
 
 

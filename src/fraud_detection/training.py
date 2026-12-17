@@ -4,10 +4,16 @@ Decision #8 fixes the procedure: AdamW with a learning rate from 0.0001 to 0.003
 epochs, and early stopping once validation average precision (AP) has not improved for 5 epochs in
 a row, keeping the weights from the best epoch. Imbalance treatments change the training rows and
 loss only; validation rows are scored as given, at their natural fraud rate.
+
+Decision #9 caps each Azure ML run at 60 minutes. A caller can pass a time budget: training then
+stops before an epoch that, taking as long as the slowest epoch so far, would end after the budget,
+and still returns the best epoch's weights instead of losing them to a timeout.
 """
 
 import math
 import numbers
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -85,13 +91,72 @@ class EpochResult:
 
 @dataclass(frozen=True)
 class TrainingResult:
-    """The trained model, holding the best epoch's weights and in eval mode, and its history."""
+    """The trained model, holding the best epoch's weights and in eval mode, and its history.
+
+    `stopped_early` means patience ended training before max_epochs; `stopped_for_time` means the
+    time budget did, so the run did not finish its planned training.
+    """
 
     model: nn.Module
     best_epoch: int
     best_validation_average_precision: float
     history: tuple[EpochResult, ...]
     stopped_early: bool
+    stopped_for_time: bool = False
+
+
+class TimeBudgetExhausted(RuntimeError):
+    """The time budget ran out before the first epoch finished, so there are no weights to keep."""
+
+
+class _EpochTimer:
+    """Tells a training loop whether it may start another epoch or batch within its time budget.
+
+    Before each epoch after the first, `next_epoch_fits` is False once the time since the timer
+    started, plus the slowest epoch so far, would pass the budget. Before each batch,
+    `out_of_time` is True once the budget has passed, so the loop drops the unfinished epoch and
+    keeps its best finished one; with no finished epoch it raises TimeBudgetExhausted instead.
+    No budget means there is always time.
+    """
+
+    def __init__(self, budget_seconds: float | None, clock: Callable[[], float]) -> None:
+        if budget_seconds is not None and (
+            isinstance(budget_seconds, bool)
+            or not isinstance(budget_seconds, numbers.Real)
+            or not math.isfinite(budget_seconds)
+            or budget_seconds <= 0
+        ):
+            raise ValueError(
+                f"time_budget_seconds must be None or a finite number above 0, "
+                f"got {budget_seconds!r}"
+            )
+        self._budget = budget_seconds
+        self._clock = clock
+        self._start = clock()
+        self._epoch_start = self._start
+        self._slowest = 0.0
+        self._epochs = 0
+
+    def next_epoch_fits(self) -> bool:
+        now = self._clock()
+        budget, slowest = self._budget, self._slowest
+        if budget is not None and self._epochs and now - self._start + slowest > budget:
+            return False
+        self._epoch_start = now
+        return True
+
+    def out_of_time(self) -> bool:
+        if self._budget is None or self._clock() - self._start <= self._budget:
+            return False
+        if not self._epochs:
+            raise TimeBudgetExhausted(
+                f"the {self._budget:g} s time budget ran out before the first epoch finished"
+            )
+        return True
+
+    def end_epoch(self) -> None:
+        self._slowest = max(self._slowest, self._clock() - self._epoch_start)
+        self._epochs += 1
 
 
 def _as_features(features: ArrayLike, name: str) -> np.ndarray:
@@ -151,12 +216,17 @@ def train_model(
     train_labels: ArrayLike,
     validation_features: ArrayLike,
     validation_labels: ArrayLike,
+    *,
+    time_budget_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> TrainingResult:
     """Train model in place and return it with the weights of its best validation epoch.
 
     The same model weights, config and data give the same result, whatever the caller's global
-    random state, which is left unchanged.
+    random state, which is left unchanged. With time_budget_seconds, training stops before an epoch
+    that would likely end after the budget, measured on clock from this call.
     """
+    timer = _EpochTimer(time_budget_seconds, clock)
     train_x = _as_features(train_features, "train_features")
     train_y = _as_labels(train_labels, train_x.shape[0], "train_labels")
     validation_x = _as_features(validation_features, "validation_features")
@@ -189,23 +259,33 @@ def train_model(
     best_epoch = 0
     best_state: dict[str, torch.Tensor] = {}
     epochs_without_improvement = 0
+    stopped_for_time = False
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(config.seed)
         for epoch in range(1, config.max_epochs + 1):
+            if not timer.next_epoch_fits():
+                stopped_for_time = True
+                break
             # Validation scoring at the end of each epoch leaves the model in eval mode.
             model.train()
             order = torch.randperm(batch_labels.shape[0], generator=shuffle)
             loss_total = 0.0
             for start in range(0, order.shape[0], config.batch_size):
+                if timer.out_of_time():
+                    stopped_for_time = True
+                    break
                 rows = order[start : start + config.batch_size]
                 optimizer.zero_grad()
                 loss = loss_function(model(batch_features[rows]), batch_labels[rows])
                 loss.backward()
                 optimizer.step()
                 loss_total += loss.item() * rows.shape[0]
+            if stopped_for_time:
+                break
 
             validation_ap = average_precision(validation_y, predict_logits(model, validation_x))
             history.append(EpochResult(epoch, loss_total / order.shape[0], validation_ap))
+            timer.end_epoch()
             if validation_ap > best_average_precision:
                 best_average_precision, best_epoch = validation_ap, epoch
                 best_state = {key: value.clone() for key, value in model.state_dict().items()}
@@ -222,5 +302,6 @@ def train_model(
         best_epoch=best_epoch,
         best_validation_average_precision=best_average_precision,
         history=tuple(history),
-        stopped_early=len(history) < config.max_epochs,
+        stopped_early=not stopped_for_time and len(history) < config.max_epochs,
+        stopped_for_time=stopped_for_time,
     )
