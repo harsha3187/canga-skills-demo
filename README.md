@@ -1029,6 +1029,8 @@ the folder.
 
 ### Create it, for #28
 
+Run these steps only after the owner approves hosting in #28: each `create` starts a deployment that Azure bills.
+
 #28 creates the deployment in two steps, with one replica and no traffic until the checks pass (D-98). The
 examples use version 3, the variables from above, and `ENDPOINT_NAME` set to the private file's `endpoint_name`.
 
@@ -1038,21 +1040,26 @@ examples use version 3, the variables from above, and `ENDPOINT_NAME` set to the
 
    ```sh
    PROBE_NAME="tagcheck-$(date +%s)"
+   probe_ok=0
    (umask 077; .tools/bin/uv run --no-sync python -I -c 'import json; m = json.load(open(".azureml/model.json")); t = m["tags"]; t["threshold"] = "0.5" if t["threshold"] == "0.25" else "0.25"; json.dump(m, open(".azureml/wrong-tag-model.json", "w"))') &&
      PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace deployment --model .azureml/wrong-tag-model.json --out .azureml/rendered/wrong-tag &&
      { az ml online-deployment create --file .azureml/rendered/wrong-tag/deployment.yml --name "$PROBE_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --output none; true; } &&
      test "$(az ml online-deployment show --name "$PROBE_NAME" --endpoint-name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --query provisioning_state --output tsv)" = Failed &&
-     az ml online-deployment get-logs --name "$PROBE_NAME" --endpoint-name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --lines 200 | grep -F "the bundle differs from its tags: threshold"
+     az ml online-deployment get-logs --name "$PROBE_NAME" --endpoint-name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --lines 200 | grep -F "the bundle differs from its tags: threshold" &&
+     probe_ok=1
    az ml online-deployment delete --name "$PROBE_NAME" --endpoint-name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --yes
+   test "$probe_ok" = 1
    ```
 
-   `create` must end with the deployment `Failed`; the `true` lets the check go on, and `test` makes sure it was
-   this try's deployment that failed. `grep` must print the refusal line, and `delete` must succeed. The new
-   name means a retry never reads an older try's log, and `delete` can only remove this try's deployment, never
-   `fraud-v3`. If `deployment` refuses, nothing is created, so `delete` reports it isn't found: fix what
-   `deployment` names and run the block again. If `test` or `grep` fails, stop and find out why before step 2:
-   a deployment that started means the endpoint isn't checking its tags. If `delete` fails, run it again with
-   the same `PROBE_NAME`. Go on to step 2 only after `grep` printed the line and `delete` succeeded.
+   `create` must end with the deployment `Failed`; the `true` lets the check go on, and the first `test` makes
+   sure it was this try's deployment that failed. `grep` must print the refusal line, and `delete` must succeed.
+   `delete` runs whether the check passed or not, even in a script under `bash -e`, so the probe never stays up,
+   and the last line fails unless the check passed. The new name means a retry never reads an older try's log,
+   and `delete` can only remove this try's deployment, never `fraud-v3`. If `deployment` refuses, nothing is
+   created, so `delete` reports it isn't found: fix what `deployment` names and run the block again. If the first
+   `test` or `grep` fails, the last line fails too: stop and find out why before step 2, because a deployment that
+   started means the endpoint isn't checking its tags. If `delete` fails, run it again with the same
+   `PROBE_NAME`. Go on to step 2 only after `grep` printed the line, `delete` succeeded and the last line passed.
 2. The real deployment, still with no traffic. Render it and create it:
 
    ```sh
@@ -1067,11 +1074,13 @@ examples use version 3, the variables from above, and `ENDPOINT_NAME` set to the
    ```sh
    SCORING_URI="$(az ml online-endpoint show --name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --query scoring_uri --output tsv)"
    .tools/bin/uv run --no-sync python -I -c 'import json; print(json.dumps({"transaction_id": "synthetic-1", "Time": 0, **{f"V{i}": 0 for i in range(1, 29)}, "Amount": 0}))' > .azureml/payment.json
-   { printf 'Authorization: Bearer '; az account get-access-token --resource https://ml.azure.com --query accessToken --output tsv; } |
+   { printf 'Authorization: Bearer '; az account get-access-token --resource https://ml.azure.com --subscription "$SUBSCRIPTION_ID" --query accessToken --output tsv; } |
      curl -sS -D - -H @- -H "Content-Type: application/json" -H "azureml-model-deployment: fraud-v3" --data-binary @.azureml/payment.json "$SCORING_URI"
    ```
 
-   It must answer 200, with the registered `model_version`. Then send the same payment with `"Class": 0` added.
+   It must answer 200, with the registered `model_version`. This 200 is also the bundle-location check: `init()`
+   refuses to start when `$AZUREML_MODEL_DIR` holds no `bundle` folder, so it shows the model arrived at
+   `$AZUREML_MODEL_DIR/bundle`. Record it in #28 as that check. Then send the same payment with `"Class": 0` added.
    It must answer 424 with `ms-azureml-model-error-statuscode: 400`. Note whether the body still holds
    `{"error": "Class is not accepted"}`. In #28, record only the statuses, those header values and the refusal
    lines, never the token, the scoring URI or an ID.
