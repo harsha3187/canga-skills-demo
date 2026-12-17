@@ -448,6 +448,35 @@ def test_clean_commit_needs_src_and_components_to_match_head(tmp_path):
         clean_commit(repo)
 
 
+def test_clean_commit_refuses_files_in_src_that_git_ignores(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.csv\n*.swp\n__pycache__/\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    (repo / "src" / "__pycache__").mkdir()
+    (repo / "src" / "__pycache__" / "a.cpython-312.pyc").write_bytes(b"\0")
+    (repo / "out").mkdir()
+    (repo / "out" / "creditcard.csv").write_text("Time\n", encoding="utf-8")
+    assert clean_commit(repo)
+    for name, exclude in [
+        ("out/creditcard.csv", None),
+        (".kaggle.json.swp", None),
+        ("notes.txt", "notes.txt"),
+    ]:
+        (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / "src" / name).write_text("synthetic\n", encoding="utf-8")
+        if exclude:
+            (repo / ".git" / "info").mkdir(exist_ok=True)
+            (repo / ".git" / "info" / "exclude").write_text(exclude + "\n", encoding="utf-8")
+        with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):
+            clean_commit(repo)
+        (repo / "src" / name).unlink()
+    assert clean_commit(repo)
+
+
 @pytest.fixture
 def pinned(monkeypatch):
     """Pin this file's data digest and split ID, as #26 will pin the real ones."""

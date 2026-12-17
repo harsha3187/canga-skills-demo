@@ -264,19 +264,32 @@ def clean_commit(root: Path = ROOT) -> str:
     """The commit at HEAD, refused while `src/` or `components/` differ from it.
 
     Jobs upload those folders from the working tree, so a job's `code_commit` is true only when
-    they match the commit.
+    they match the commit. A file that Git ignores isn't a change, but a job could still upload
+    it, so one in `src/` is refused too. For example, `src/out/creditcard.csv` or a Vim swap file
+    of `src/kaggle.json`. Only `__pycache__` folders are allowed, because the upload always leaves
+    them out.
     """
     try:
         changed = _git(
             ["status", "--porcelain", "--untracked-files=all", "--", "src", "components"], root
         )
+        ignored = _git(
+            ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "src"], root
+        )
         head = _git(["rev-parse", "--verify", "HEAD^{commit}"], root)
     except (OSError, subprocess.TimeoutExpired):
         raise DriverRefused("Git could not report the commit") from None
-    if changed.returncode != 0 or head.returncode != 0:
+    if changed.returncode != 0 or ignored.returncode != 0 or head.returncode != 0:
         raise DriverRefused("Git could not report the commit")
     if changed.stdout.strip():
         raise DriverRefused("src/ or components/ has changes; commit them, then run again")
+    if any(
+        path and "__pycache__" not in path.split("/")[:-1] for path in ignored.stdout.split("\0")
+    ):
+        raise DriverRefused(
+            "src/ holds files that Git ignores, which a job could upload; list them with"
+            " `git status --ignored src`, move them out of src/, then run again"
+        )
     commit = head.stdout.strip()
     if not _HEX40.fullmatch(commit):
         raise DriverRefused("HEAD is not a SHA-1 commit")

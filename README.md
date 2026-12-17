@@ -654,11 +654,15 @@ does the first real run. CI runs the same jobs on this machine, on synthetic dat
   and [Pin the split ID second](#pin-the-split-id-second). Until then, every command refuses.
 - `src/` and `components/` are committed. The jobs upload those folders from your checkout and record the commit,
   so the driver refuses to start while they have changes. Other files, such as this README, don't matter.
-- Files that Git ignores don't count as changes, but the upload would still take them. So `src/.amlignore` leaves
-  local secrets, data and models out of it, at any depth. For example, `src/.env` and `src/out/creditcard.csv`
-  stay on your machine. The Azure ML SDK reads only that file, not the repository's `.gitignore`. When you add a
-  secret, data or model rule to `.gitignore`, add it to `src/.amlignore` too, and never start a rule with `!`.
-  `tests/test_repository_hygiene.py` checks both.
+- `src/` holds no files that Git ignores, other than `__pycache__` folders. They aren't changes, but the upload
+  could still take them, so the driver refuses those too. For example, `src/out/creditcard.csv` or
+  `src/.kaggle.json.swp`, a Vim swap file holding a copy of your Kaggle token. Run `git status --ignored src` to
+  list them, then move them out of `src/`.
+- `src/.amlignore` also leaves local secrets, data and models out of the upload, at any depth, for an upload made
+  some other way. The Azure ML SDK reads only that file, not the repository's `.gitignore`. When you add a rule
+  to `.gitignore` that applies at any depth, such as `*.parquet`, copy it to `src/.amlignore` too. Use only
+  letters, digits and `_ . - * [ ] /` in a rule there, so the SDK and Git match it alike; in particular, never
+  start one with `!`. `tests/test_repository_hygiene.py` checks both.
 - The checkout stays at that commit until the command ends. Each job uploads the checkout when it is submitted,
   and `run train` submits the test only after training, hours later. So the driver checks again before each
   submission. If you checked out another branch meanwhile, it submits nothing and asks you to check the commit

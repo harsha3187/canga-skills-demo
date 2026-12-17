@@ -136,6 +136,7 @@ ALLOWED_GUIDS = {
 MUST_NOT_BE_UPLOADED = (
     ".env",
     "fraud_detection/.env.local",
+    ".env.production",
     "kaggle.json",
     "fraud_detection/ingestion/kaggle.json",
     ".kaggle/access_token",
@@ -144,12 +145,21 @@ MUST_NOT_BE_UPLOADED = (
     "fraud_detection/workspace/config.json",
     "server.pem",
     "server.key",
+    "fraud_detection/k3x9q2.key",
     "client.pfx",
     "out/creditcard.csv",
     "fraud_detection/data/creditcard.csv",
     "fraud_detection/__pycache__/synthetic.cpython-312.pyc",
+    # Editor files that hold a copy of a secret
+    ".kaggle.json.swp",
+    "fraud_detection/workspace/.config.json.swp",
+    ".vscode/launch.json",
 )
 NESTED_IN = ("", "fraud_detection/")
+
+# Rules in an upload ignore file may use only these characters. The SDK and Git match such rules
+# alike; they differ on others, for example the SDK trims a leading space and Git doesn't.
+PLAIN_RULE_RE = re.compile(r"[A-Za-z0-9_.*\[\]/-]+")
 
 
 def _git(*args: str, ok_codes: tuple[int, ...] = (0,)) -> str:
@@ -177,9 +187,12 @@ def _ignored_by_gitignore(path: str) -> bool:
 
 
 def _ignored(paths: Iterable[str], cwd: Path = REPO_ROOT) -> set[str]:
-    """Return the paths that a .gitignore file in the repository at cwd ignores, in one git call."""
-    command = ["git", "-c", f"core.excludesFile={os.devnull}", "check-ignore", "--no-index"]
-    command += ["--verbose", "--non-matching", "--stdin", "-z"]
+    """Return the paths that a .gitignore file in the repository at cwd ignores, in one git call.
+
+    Matching is case-sensitive, as in the Azure ML SDK, even on a checkout that ignores case.
+    """
+    command = ["git", "-c", f"core.excludesFile={os.devnull}", "-c", "core.ignoreCase=false"]
+    command += ["check-ignore", "--no-index", "--verbose", "--non-matching", "--stdin", "-z"]
     result = subprocess.run(
         command,
         cwd=cwd,
@@ -210,12 +223,17 @@ def _upload_ignore_file(folder: Path) -> Path | None:
     return None
 
 
+def _rules(ignore_file: Path) -> list[str]:
+    lines = ignore_file.read_text(encoding="utf-8").splitlines()
+    return [line for line in lines if line.strip() and not line.startswith("#")]
+
+
 def _left_out_of_upload(ignore_file: Path, paths: Iterable[str], scratch: Path) -> set[str]:
     """Return the paths, relative to the uploaded folder, that ignore_file leaves out.
 
-    The SDK matches each file against every rule in Git's syntax, and the last match decides. That
-    agrees with Git when no rule starts with "!", so Git decides here, in an empty repository with
-    no other rules.
+    The SDK matches each file against every rule in Git's syntax, case-sensitively, and the last
+    match decides. For plain rules (PLAIN_RULE_RE) that agrees with Git, so Git decides here, in an
+    empty repository with no other rules.
     """
     subprocess.run(
         ["git", "init", "--quiet", "--template=", str(scratch)], check=True, capture_output=True
@@ -275,17 +293,35 @@ def test_no_tracked_file_holds_a_real_guid():
     assert found == {}
 
 
-def test_every_uploaded_code_folder_has_an_ignore_file_with_no_negations(code_folders):
+def test_every_uploaded_code_folder_has_an_ignore_file_of_plain_rules(code_folders):
     problems = {}
     for folder in code_folders:
         ignore_file = _upload_ignore_file(REPO_ROOT / folder)
         if ignore_file is None:
             problems[folder] = "has no .amlignore or .gitignore"
             continue
-        lines = ignore_file.read_text(encoding="utf-8").splitlines()
-        negations = [line for line in lines if line.lstrip().startswith("!")]
-        if negations:
-            problems[folder] = negations
+        odd = [rule for rule in _rules(ignore_file) if not PLAIN_RULE_RE.fullmatch(rule)]
+        if odd:
+            problems[folder] = odd
+
+    assert problems == {}
+
+
+def test_upload_ignore_files_copy_every_gitignore_rule_that_applies_at_any_depth(code_folders):
+    # A rule applies at any depth when it has no "/" but a trailing one; "!" rules add nothing.
+    anywhere = {
+        rule
+        for rule in _rules(REPO_ROOT / ".gitignore")
+        if not rule.startswith("!") and "/" not in rule.rstrip("/")
+    }
+    problems = {}
+    for folder in code_folders:
+        ignore_file = _upload_ignore_file(REPO_ROOT / folder)
+        if ignore_file is None:
+            continue
+        missing = anywhere - set(_rules(ignore_file))
+        if missing:
+            problems[folder] = sorted(missing)
 
     assert problems == {}
 

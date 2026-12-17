@@ -2,10 +2,21 @@
 # file at the top of that folder, .amlignore before .gitignore, so the repository's .gitignore
 # doesn't apply to the upload. These rules keep local secrets, data and models out of it, at any
 # depth. For example, `--data-out src/out` leaves src/out/creditcard.csv, which *.csv keeps out.
+# The workflow driver also refuses to submit while src/ holds any file Git ignores, outside
+# __pycache__, so these rules matter most for an upload made some other way.
 #
-# No rule starts with "!". The SDK checks each file against every rule, and the last match wins, so
-# a negation can bring back a file inside a folder that Git would leave out.
-# tests/test_repository_hygiene.py checks this file.
+# Every .gitignore rule that applies at any depth is copied here. Rules use only letters, digits
+# and _ . - * [ ] /, where the SDK and Git match alike, so no rule starts with "!". The SDK matches
+# case-sensitively, so *.csv doesn't cover DATA.CSV. tests/test_repository_hygiene.py checks this
+# file.
+
+# OS and editors. An editor's swap file holds a copy of the file being edited, such as
+# .kaggle.json.swp.
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
 
 # Secrets and credentials
 .env
@@ -29,6 +40,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 *.egg-info/
+.coverage
+htmlcov/
 
 # Data
 *.csv
