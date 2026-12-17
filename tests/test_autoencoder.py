@@ -336,10 +336,10 @@ def test_anomaly_scores_ignore_dropout_and_batching_and_handle_no_rows():
         predict_anomaly_scores(build_model("mlp", N_FEATURES, dropout=0.0, seed=0), features)
 
 
-def test_an_overflowing_row_gets_the_maximum_score_never_nan_or_infinity():
+def test_a_nan_or_infinite_reconstruction_error_gets_the_maximum_score():
     model = build_autoencoder(N_FEATURES, dropout=0.0, seed=0)
     ordinary, _ = _split(4, 1, seed=1)
-    # Finite in float32, so it passes input checks, but it overflows inside the network.
+    # Finite in float32, so it passes input checks, but its reconstruction error is not finite.
     extreme = np.full((1, N_FEATURES), 3e38, dtype=np.float32)
 
     scores = predict_anomaly_scores(model, np.concatenate([ordinary[:2], extreme, ordinary[2:]]))

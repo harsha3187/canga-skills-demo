@@ -108,9 +108,14 @@ def predict_anomaly_scores(
 
     The score is the mean squared difference between the row and the model's reconstruction of it.
     It is zero or more, and larger means more risk. Use it as it is: it is never scaled, clipped or
-    put through a sigmoid. A row so extreme that float32 arithmetic overflows inside the network
-    scores MAX_ANOMALY_SCORE, above every real score, so it is always flagged; no score is ever NaN
-    or infinite.
+    put through a sigmoid. No score is ever NaN or infinite: a row whose reconstruction error comes
+    out NaN or infinite scores MAX_ANOMALY_SCORE, above every real score.
+
+    An overflow inside the network doesn't always get that far. ReLU turns -inf into 0, so a row can
+    overflow in a hidden layer and still get a finite reconstruction; it then scores its real error,
+    which can be low. So this score alone doesn't guarantee that an extreme row is flagged.
+    Bounding the features before scoring does, as the scoring contract does with
+    `scoring.MAX_STANDARDIZED` (#41).
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be 1 or more, got {batch_size}")

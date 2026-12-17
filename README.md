@@ -139,10 +139,10 @@ Four numpy-only modules judge the models:
 The review threshold is the one that catches the most fraud on validation while keeping false alarms at 10 or
 fewer per 10,000 transactions. On 2,000 rows that allows 2 false alarms, so a third is too many. When two
 thresholds catch the same fraud, the higher one wins, so no false alarm is spent for nothing. Rows that score
-the largest float64, such as an autoencoder overflow, are always flagged; if they alone break the target, the
-report says the target was missed. The test partition reuses that threshold without changing it. Each `log_*`
-function in `reporting.py` takes the tracker as an argument, so the job passes in the `mlflow` module and the
-tests pass in a fake. The package doesn't depend on MLflow.
+the largest float64, such as an autoencoder row whose reconstruction error is NaN or infinite, are always
+flagged; if they alone break the target, the report says the target was missed. The test partition reuses that
+threshold without changing it. Each `log_*` function in `reporting.py` takes the tracker as an argument, so the
+job passes in the `mlflow` module and the tests pass in a fake. The package doesn't depend on MLflow.
 
 Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, which have the same columns as the
 Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
