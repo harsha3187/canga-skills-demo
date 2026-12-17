@@ -310,6 +310,8 @@ def fit_feature_transform(feature_set: FeatureSetName, train: PartitionData) -> 
 
     Decision #7: the mean and population standard deviation of each output column come from all
     train rows, fraud and legitimate. Validation, test and payloads are standardized with them.
+    train must come from `read_training_partitions`, which is the only way to get a
+    `PartitionData` with role train.
     """
     names = feature_names(feature_set)
     if not isinstance(train, PartitionData) or train.role != "train":

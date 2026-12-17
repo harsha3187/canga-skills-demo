@@ -30,6 +30,7 @@ from fraud_detection.scoring import (
     replay_plan,
 )
 from fraud_detection.selection import rank_finalists, score_validation, summarize_finalist
+from fraud_detection.splitting import partitions
 from fraud_detection.splitting.partitions import PartitionData, evaluate_held_out_test
 from fraud_detection.synthetic import FEATURE_COLUMNS, make_transactions
 
@@ -42,6 +43,7 @@ TRANSFORM = fit_feature_transform(
         row_ids=np.arange(len(TRAIN)),
         features=np.array([[row[c] for c in FEATURE_COLUMNS] for row in TRAIN], dtype=np.float64),
         labels=np.array([row["Class"] for row in TRAIN], dtype=np.uint8),
+        _issued_by=partitions._ISSUE,
     ),
 )
 DELETE = object()

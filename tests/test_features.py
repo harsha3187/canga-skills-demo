@@ -21,6 +21,7 @@ from fraud_detection.features import (
     raw_features,
     save_transform,
 )
+from fraud_detection.splitting import partitions
 from fraud_detection.splitting.partitions import PartitionData
 from fraud_detection.synthetic import FEATURE_COLUMNS, make_transactions
 
@@ -30,15 +31,17 @@ TRAIN = make_transactions(600, fraud_count=60, seed=3)
 DELETE = object()
 
 
-def partition(rows=TRAIN, role="train"):
+def partition(rows=TRAIN, role="train", **changes):
+    """Rows the split reader could not give, so the test borrows its private token."""
     values = [[row[column] for column in FEATURE_COLUMNS] for row in rows]
-    return PartitionData(
-        role=role,
-        split_id=SPLIT_ID,
-        row_ids=np.arange(len(rows)),
-        features=np.array(values, dtype=np.float64).reshape(len(rows), len(FEATURE_COLUMNS)),
-        labels=np.array([row["Class"] for row in rows], dtype=np.uint8),
-    )
+    fields = {
+        "role": role,
+        "split_id": SPLIT_ID,
+        "row_ids": np.arange(len(rows)),
+        "features": np.array(values, dtype=np.float64).reshape(len(rows), len(FEATURE_COLUMNS)),
+        "labels": np.array([row["Class"] for row in rows], dtype=np.uint8),
+    }
+    return PartitionData(**{**fields, **changes}, _issued_by=partitions._ISSUE)
 
 
 def payload(**changes):
@@ -245,6 +248,29 @@ def test_the_fit_takes_its_numbers_from_the_train_rows_only():
     assert logged[:, 28].mean() > 1.0
 
 
+def test_only_the_split_reader_makes_a_partition_so_relabelled_rows_are_not_fitted(frozen):
+    training = frozen.training()
+    validation = training.validation
+    relabelled = {
+        "validation as train": lambda: dataclasses.replace(validation, role="train"),
+        "a copy of train": lambda: dataclasses.replace(training.train),
+        "built by hand": lambda: PartitionData(
+            role="train",
+            split_id=validation.split_id,
+            row_ids=validation.row_ids,
+            features=validation.features,
+            labels=validation.labels,
+        ),
+    }
+    for make in relabelled.values():
+        with pytest.raises(ValueError, match="issued only by read_training_partitions"):
+            fit_feature_transform("log_amount", make())
+
+    transform = fit_feature_transform("log_amount", training.train)
+
+    assert (transform.split_id, transform.train_rows) == (frozen.split_id, 1200)
+
+
 def test_the_fit_refuses_train_rows_it_cannot_scale():
     constant = [{**r, "Amount": 0.1} for r in TRAIN]
     with pytest.raises(TransformRefused, match="feature log1p_Amount is constant on train"):
@@ -252,7 +278,7 @@ def test_the_fit_refuses_train_rows_it_cannot_scale():
     for rows in (TRAIN[:1], []):
         with pytest.raises(TransformRefused, match="at least 2 train rows"):
             fit_feature_transform("log_amount", partition(rows))
-    fewer_ids = dataclasses.replace(partition(), row_ids=np.arange(len(TRAIN) - 1))
+    fewer_ids = partition(row_ids=np.arange(len(TRAIN) - 1))
     with pytest.raises(TransformRefused, match="one row of the 30 raw columns per row ID"):
         fit_feature_transform("log_amount", fewer_ids)
 
