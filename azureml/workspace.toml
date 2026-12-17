@@ -32,7 +32,9 @@ ssh_public_access_enabled = false
 identity = "system_assigned"
 
 [jobs]
-# Limits that the cluster cannot enforce by itself; the pipelines (#25) apply them per job.
+# Limits for the training jobs (#25): the pipelines apply nodes_per_job and max_run_minutes to each
+# job. Only the cluster's max_instances caps how many jobs run at once, so max_concurrent_jobs must
+# equal max_instances / nodes_per_job; to run fewer at once, lower max_instances too (#79).
 # Decision #9 caps planned_runs and training_node_hours at 34 each, and training_node_hours must
 # equal planned_runs x max_run_minutes / 60, so the estimate prices all the training runs can use.
 nodes_per_job = 1
