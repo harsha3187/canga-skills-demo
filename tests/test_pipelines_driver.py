@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fraud_detection.ingestion.registration import AzureCallFailed
 from fraud_detection.pipelines import driver
 from fraud_detection.pipelines.__main__ import main
 from fraud_detection.pipelines.driver import (
@@ -484,6 +485,19 @@ def test_render_refuses_a_dirty_tree_without_writing(tmp_path, capsys):
     assert main(["render", "--settings", str(SETTINGS)], owner=made) == 1
     assert not out.exists()
     assert "commit them, then run again" in capsys.readouterr().err
+
+
+def test_a_failed_azure_call_exits_2_naming_only_its_step(monkeypatch, capsys):
+    def fail(workflow, settings, private, owner):
+        raise AzureCallFailed("reading the stored CSV failed (HttpResponseError)")
+
+    monkeypatch.setattr(driver, "run_command", fail)
+    made = Owner(connect=None, commit=None, sleep=None, out=None)
+    argv = ["run", "prepare", "--settings", str(SETTINGS)]
+    assert main(argv, owner=made) == 2
+    assert capsys.readouterr().err == (
+        "error: reading the stored CSV failed (HttpResponseError); details are hidden\n"
+    )
 
 
 def test_run_train_checks_the_cluster_then_trains_and_tests(

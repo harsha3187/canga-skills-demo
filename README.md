@@ -435,6 +435,11 @@ trust the report alone. It reads the stored CSV again, checks it fully, and requ
 Only URIs of the form `azureml://datastores/workspaceblobstore/paths/<path>.csv` are accepted. The driver's
 token is sent only to the workspace's own storage account.
 
+If an Azure call fails, registration stops with `AzureCallFailed`. Its message names only the step and the type
+of Azure's error, for example `reading the stored CSV failed (HttpResponseError)`. Azure's own text often names
+the subscription, resource group and workspace, so it's dropped, from a printed traceback too. The driver prints
+`error: reading the stored CSV failed (HttpResponseError); details are hidden` and exits 2.
+
 Azure ML can give a job output's URI in a long form that names the workspace, such as
 `azureml://subscriptions/<id>/resourcegroups/<group>/workspaces/<name>/datastores/workspaceblobstore/paths/<path>`.
 Pass it through `AzureMLDataAssets.short_uri` first. It shortens a URI only when it names the client's own
@@ -649,6 +654,11 @@ does the first real run. CI runs the same jobs on this machine, on synthetic dat
   and [Pin the split ID second](#pin-the-split-id-second). Until then, every command refuses.
 - `src/` and `components/` are committed. The jobs upload those folders from your checkout and record the commit,
   so the driver refuses to start while they have changes. Other files, such as this README, don't matter.
+- Files that Git ignores don't count as changes, but the upload would still take them. So `src/.amlignore` leaves
+  local secrets, data and models out of it, at any depth. For example, `src/.env` and `src/out/creditcard.csv`
+  stay on your machine. The Azure ML SDK reads only that file, not the repository's `.gitignore`. When you add a
+  secret, data or model rule to `.gitignore`, add it to `src/.amlignore` too, and never start a rule with `!`.
+  `tests/test_repository_hygiene.py` checks both.
 - The checkout stays at that commit until the command ends. Each job uploads the checkout when it is submitted,
   and `run train` submits the test only after training, hours later. So the driver checks again before each
   submission. If you checked out another branch meanwhile, it submits nothing and asks you to check the commit

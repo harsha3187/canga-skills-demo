@@ -1,0 +1,67 @@
+# Every component uploads src/ as its code (`code: ../../src`). The Azure ML SDK reads only an ignore
+# file at the top of that folder, .amlignore before .gitignore, so the repository's .gitignore
+# doesn't apply to the upload. These rules keep local secrets, data and models out of it, at any
+# depth. For example, `--data-out src/out` leaves src/out/creditcard.csv, which *.csv keeps out.
+#
+# No rule starts with "!". The SDK checks each file against every rule, and the last match wins, so
+# a negation can bring back a file inside a folder that Git would leave out.
+# tests/test_repository_hygiene.py checks this file.
+
+# Secrets and credentials
+.env
+.env.*
+.azure/
+.azureml/
+config.json
+.kaggle/
+kaggle.json
+access_token
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.venv/
+.tools/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Data
+*.csv
+*.parquet
+*.zip
+*.npy
+*.npz
+
+# Experiment runs and trained models
+mlruns/
+mlartifacts/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+outputs/
+artifacts/
+named-outputs/
+hd-artifacts/
+checkpoints/
+*.pt
+*.pt2
+*.pth
+*.bin
+*.h5
+*.ckpt
+*.onnx
+*.safetensors
+*.pkl
+*.pickle
+*.joblib
+feature_transform.json
+.*.partial
+replay_plan.json

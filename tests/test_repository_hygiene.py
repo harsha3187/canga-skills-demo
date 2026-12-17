@@ -1,4 +1,5 @@
-"""Check that data, trained models and credentials stay out of Git.
+"""Check that data, trained models and credentials stay out of Git, and out of the code that
+components upload to Azure ML.
 
 Only rules in the repository's .gitignore files count, so a rule in someone's global or per-clone
 excludes cannot make these tests pass on one machine and fail on another.
@@ -6,7 +7,10 @@ excludes cannot make these tests pass on one machine and fail on another.
 
 import os
 import re
+import shutil
 import subprocess
+import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -125,6 +129,24 @@ ALLOWED_GUIDS = {
     b"11111111-2222-3333-4444-555555555555",
 }
 
+# Paths inside a component's code folder that its upload must leave out. Every path in
+# MUST_BE_IGNORED that .gitignore ignores there, at the top or inside the package, must be left out
+# too: the driver doesn't count an ignored file as a change, so nothing else stops it.
+MUST_NOT_BE_UPLOADED = (
+    ".env",
+    "fraud_detection/.env.local",
+    "kaggle.json",
+    "fraud_detection/ingestion/kaggle.json",
+    ".kaggle/access_token",
+    "config.json",
+    "fraud_detection/workspace/config.json",
+    "server.pem",
+    "out/creditcard.csv",
+    "fraud_detection/data/creditcard.csv",
+    "fraud_detection/__pycache__/synthetic.cpython-312.pyc",
+)
+NESTED_IN = ("", "fraud_detection/")
+
 
 def _git(*args: str, ok_codes: tuple[int, ...] = (0,)) -> str:
     command = ["git", "-c", f"core.excludesFile={os.devnull}", *args]
@@ -148,6 +170,66 @@ def _rule_for(path: str) -> tuple[str, str]:
 def _ignored_by_gitignore(path: str) -> bool:
     source, pattern = _rule_for(path)
     return Path(source).name == ".gitignore" and not pattern.startswith("!")
+
+
+def _ignored(paths: Iterable[str], cwd: Path = REPO_ROOT) -> set[str]:
+    """Return the paths that a .gitignore file in the repository at cwd ignores, in one git call."""
+    command = ["git", "-c", f"core.excludesFile={os.devnull}", "check-ignore", "--no-index"]
+    command += ["--verbose", "--non-matching", "--stdin", "-z"]
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        input="".join(f"{path}\0" for path in paths),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode not in (0, 1):
+        pytest.fail(f"{' '.join(command)} exited {result.returncode}: {result.stderr.strip()}")
+    # Each path is reported as four fields: source, line number, pattern and path.
+    fields = result.stdout.split("\0")[:-1]
+    return {
+        path
+        for source, _line, pattern, path in zip(*[iter(fields)] * 4, strict=True)
+        if Path(source).name == ".gitignore" and not pattern.startswith("!")
+    }
+
+
+def _upload_ignore_file(folder: Path) -> Path | None:
+    """Return the file the Azure ML SDK reads to leave files out of an upload of folder.
+
+    It reads .amlignore, or .gitignore when there is none, at the top of the folder only.
+    """
+    for name in (".amlignore", ".gitignore"):
+        if (folder / name).is_file():
+            return folder / name
+    return None
+
+
+def _left_out_of_upload(ignore_file: Path, paths: Iterable[str], scratch: Path) -> set[str]:
+    """Return the paths, relative to the uploaded folder, that ignore_file leaves out.
+
+    The SDK matches each file against every rule in Git's syntax, and the last match decides. That
+    agrees with Git when no rule starts with "!", so Git decides here, in an empty repository with
+    no other rules.
+    """
+    subprocess.run(
+        ["git", "init", "--quiet", "--template=", str(scratch)], check=True, capture_output=True
+    )
+    shutil.copyfile(ignore_file, scratch / ".gitignore")
+    return _ignored(paths, cwd=scratch)
+
+
+@pytest.fixture(scope="module")
+def code_folders(read_component_yaml):
+    """Every folder a component uploads as its code, relative to the repository."""
+    folders = set()
+    for path in REPO_ROOT.glob("components/*/component.yml"):
+        code = read_component_yaml(path).get("code")
+        if code:
+            folders.add((path.parent / code).resolve().relative_to(REPO_ROOT).as_posix())
+    assert folders
+    return sorted(folders)
 
 
 def test_no_tracked_file_is_ignored():
@@ -187,3 +269,54 @@ def test_no_tracked_file_holds_a_real_guid():
 
     # Only file names and counts are reported, never the GUIDs themselves.
     assert found == {}
+
+
+def test_every_uploaded_code_folder_has_an_ignore_file_with_no_negations(code_folders):
+    problems = {}
+    for folder in code_folders:
+        ignore_file = _upload_ignore_file(REPO_ROOT / folder)
+        if ignore_file is None:
+            problems[folder] = "has no .amlignore or .gitignore"
+            continue
+        lines = ignore_file.read_text(encoding="utf-8").splitlines()
+        negations = [line for line in lines if line.lstrip().startswith("!")]
+        if negations:
+            problems[folder] = negations
+
+    assert problems == {}
+
+
+def test_uploads_leave_out_secrets_data_and_models(code_folders, tmp_path):
+    problems = {}
+    for folder in code_folders:
+        ignore_file = _upload_ignore_file(REPO_ROOT / folder)
+        if ignore_file is None:
+            continue
+        nested = {prefix + path for path in MUST_BE_IGNORED for prefix in NESTED_IN}
+        gitignored = _ignored(f"{folder}/{path}" for path in nested)
+        required = set(MUST_NOT_BE_UPLOADED) | {
+            path for path in nested if f"{folder}/{path}" in gitignored
+        }
+        scratch = Path(tempfile.mkdtemp(dir=tmp_path))
+        uploaded = required - _left_out_of_upload(ignore_file, required, scratch)
+        if uploaded:
+            problems[folder] = sorted(uploaded)
+
+    assert problems == {}
+
+
+def test_uploads_keep_every_tracked_file(code_folders, tmp_path):
+    problems = {}
+    for folder in code_folders:
+        ignore_file = _upload_ignore_file(REPO_ROOT / folder)
+        if ignore_file is None:
+            continue
+        names = _git("ls-files", "-z", "--", folder).split("\0")
+        tracked = [name.removeprefix(f"{folder}/") for name in names if name]
+        assert tracked
+        scratch = Path(tempfile.mkdtemp(dir=tmp_path))
+        left_out = _left_out_of_upload(ignore_file, tracked, scratch)
+        if left_out:
+            problems[folder] = sorted(left_out)
+
+    assert problems == {}

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from fraud_detection.features import TransformRefused
-from fraud_detection.ingestion.registration import RegistrationRefused
+from fraud_detection.ingestion.registration import AzureCallFailed, RegistrationRefused
 from fraud_detection.pipelines import driver
 from fraud_detection.pipelines.evaluate import EvaluationRefused, evaluate_frozen
 from fraud_detection.pipelines.graph import GraphRefused
@@ -208,6 +208,11 @@ def main(
     except REFUSALS as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    except AzureCallFailed as error:
+        # Its message names only the step and the SDK error's type, for example
+        # "reading the stored CSV failed (HttpResponseError)".
+        print(f"error: {error}; details are hidden", file=sys.stderr)
+        return 2
     except Exception as error:
         print(f"error: unexpected {type(error).__name__}; details are hidden", file=sys.stderr)
         return 2
