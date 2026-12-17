@@ -614,13 +614,17 @@ def test_a_score_off_by_exactly_the_tolerance_passes_and_one_just_past_it_fails(
 
 
 @pytest.mark.parametrize(
-    ("recorded", "flag", "same_side", "other_side"),
-    [(0.0, True, 0.000005, -0.000005), (-0.000005, False, -0.000001, 0.0)],
+    ("threshold", "recorded", "flag", "same_side", "other_side"),
+    [
+        (0.0, 0.0, True, 0.000005, -0.000005),
+        (0.0, -0.000005, False, -0.000001, 0.0),
+        (1.0, 1.0, True, 1.000005, 0.999995),
+    ],
 )
 def test_a_flag_that_disagrees_with_its_own_score_fails_even_within_the_tolerance(
-    recorded, flag, same_side, other_side
+    threshold, recorded, flag, same_side, other_side
 ):
-    plan = small_plan(threshold=0.0, scores=(recorded, 2.0))
+    plan = small_plan(threshold=threshold, scores=(recorded, 2.0))
     received = answers(plan)
 
     received[0] = (200, ScoreResponse("replay-000", "mlp-seed-1", same_side, flag).to_json())
