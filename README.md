@@ -703,7 +703,8 @@ train_model(
 
 `save_transform` writes `feature_transform.json`, which holds the feature set, its columns, the means and
 scales, and the split ID and row count of the train rows it was fitted on. Two fits on the same rows write the
-same bytes. `.gitignore` keeps the file out of Git, because its numbers come from the data.
+same bytes, whatever the memory layout of the rows' array (C or Fortran order). `.gitignore` keeps the file out
+of Git, because its numbers come from the data.
 
 Its `transform_id` is a SHA-256 of all the other fields, written as compact JSON with sorted keys. It names the
 transform and catches accidental damage. It doesn't prove who made the file: anyone who edits the file can

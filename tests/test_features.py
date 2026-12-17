@@ -271,6 +271,28 @@ def test_only_the_split_reader_makes_a_partition_so_relabelled_rows_are_not_fitt
     assert (transform.split_id, transform.train_rows) == (frozen.split_id, 1200)
 
 
+def test_the_same_train_rows_give_the_same_transform_in_any_memory_layout(tmp_path):
+    values = partition().features
+    c_order, f_order = np.ascontiguousarray(values), np.asfortranarray(values)
+    assert f_order.flags.f_contiguous
+    assert not f_order.flags.c_contiguous
+
+    for feature_set in FEATURE_SETS:
+        saved = []
+        for name, layout in (("c", c_order), ("f", f_order)):
+            transform = fit_feature_transform(feature_set, partition(features=layout))
+            (tmp_path / feature_set / name).mkdir(parents=True)
+            saved.append((transform, save_transform(transform, tmp_path / feature_set / name)))
+
+        (c_fit, c_path), (f_fit, f_path) = saved
+        assert f_fit.transform_id == c_fit.transform_id
+        assert f_path.read_bytes() == c_path.read_bytes()
+        # C-ordered rows still give the numbers they gave before, so old transform IDs hold.
+        engineered = np.ascontiguousarray(features._engineer(feature_set, c_order))
+        assert c_fit.mean == tuple(engineered.mean(axis=0).tolist())
+        assert c_fit.scale == tuple(engineered.std(axis=0).tolist())
+
+
 def test_the_fit_refuses_train_rows_it_cannot_scale():
     constant = [{**r, "Amount": 0.1} for r in TRAIN]
     with pytest.raises(TransformRefused, match="feature log1p_Amount is constant on train"):
