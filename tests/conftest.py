@@ -1,12 +1,17 @@
 """Shared test fixtures. The fake price API answers from a synthetic catalog, so no test needs the
 network or real prices."""
 
+import hashlib
+import json
 import re
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
-from fraud_detection.synthetic import COLUMNS
+from fraud_detection.ingestion.source import ExpectedDataset
+from fraud_detection.splitting.partitions import load_manifest, read_training_partitions
+from fraud_detection.splitting.split import MANIFEST_NAME, ROLES, manifest_digest, split_dataset
+from fraud_detection.synthetic import COLUMNS, make_transactions
 from fraud_detection.workspace.costs import PRICES_URL
 
 _CLAUSE_RE = re.compile(r"(\w+) eq '([^']*)'")
@@ -138,6 +143,73 @@ def kaggle_csv_bytes(rows, columns=COLUMNS, *, newline="\n"):
 @pytest.fixture
 def kaggle_csv():
     return kaggle_csv_bytes
+
+
+ROWS = 2000
+FRAUD = 400
+
+
+class Frozen:
+    def __init__(self, tmp_path, kaggle_csv):
+        self.rows = make_transactions(ROWS, fraud_count=FRAUD, seed=5)
+        for time, row in enumerate(self.rows):
+            row["Time"] = float(time)
+        data = kaggle_csv(self.rows)
+        source = tmp_path / "creditcard.csv"
+        source.write_bytes(data)
+        self.folders = {name: tmp_path / name for name in (*ROLES, "manifest")}
+        result = split_dataset(
+            source,
+            **{f"{name}_out": folder for name, folder in self.folders.items()},
+            expected=ExpectedDataset(rows=ROWS, fraud_rows=FRAUD),
+            pinned_sha256=hashlib.sha256(data).hexdigest(),
+            frozen_split_id=None,
+        )
+        assert result.status == "frozen"
+        self.split_id = result.manifest["split_id"]
+
+    def path(self, role):
+        return self.folders[role] / (MANIFEST_NAME if role == "manifest" else f"{role}.csv")
+
+    def manifest(self, split_id=None):
+        return load_manifest(self.folders["manifest"], split_id=split_id or self.split_id)
+
+    def training(self, manifest=None, **folders):
+        return read_training_partitions(
+            manifest or self.manifest(),
+            **{
+                "train_folder": self.folders["train"],
+                "validation_folder": self.folders["validation"],
+                **folders,
+            },
+        )
+
+    def rewrite_manifest(self, edit, *, new_id=True):
+        """Apply edit to the manifest, give it the ID of its new content, and return that ID."""
+        manifest = json.loads(self.path("manifest").read_text(encoding="utf-8"))
+        edit(manifest)
+        if new_id:
+            manifest["split_id"] = manifest_digest(manifest)
+        self.path("manifest").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return manifest["split_id"]
+
+    def rewrite_partition(self, role, edit):
+        """Apply edit to the partition's lines, and pin the new file in a rewritten manifest."""
+        lines = self.path(role).read_text(encoding="utf-8").splitlines()
+        data = ("\n".join(edit(lines)) + "\n").encode("utf-8")
+        self.path(role).write_bytes(data)
+
+        def pin(manifest):
+            manifest["partitions"][role]["file_sha256"] = hashlib.sha256(data).hexdigest()
+            manifest["partitions"][role]["file_size_bytes"] = len(data)
+
+        return self.rewrite_manifest(pin)
+
+
+@pytest.fixture
+def frozen(tmp_path, kaggle_csv):
+    """A synthetic split of 2000 rows, 400 fraud, frozen in tmp_path: test is rows 1600 to 1999."""
+    return Frozen(tmp_path, kaggle_csv)
 
 
 def _read_component_yaml(path):

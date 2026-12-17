@@ -2,7 +2,8 @@
 
 The files are JSON, which is also valid YAML, so `az ml workspace create --file` and
 `az ml compute create --file` read them as they are. They name private resources, so they are
-written only to Git-ignored paths and never committed.
+written only to Git-ignored paths and never committed. `render_endpoint` does the same for the
+scoring endpoint, its score-only role and the callers' grants, for #28.
 """
 
 from __future__ import annotations
@@ -17,6 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from fraud_detection.workspace.config import (
+    AUDITED_ACTIONS,
+    AUDITED_ASSIGNMENTS,
+    ENDPOINT_AUTH_MODE,
+    SCORE_ACTION,
     ConfigError,
     PrivateConfig,
     RegionChoice,
@@ -28,6 +33,7 @@ from fraud_detection.workspace.costs import plan_lines
 
 WORKSPACE_SCHEMA = "https://azuremlschemas.azureedge.net/latest/workspace.schema.json"
 COMPUTE_SCHEMA = "https://azuremlschemas.azureedge.net/latest/amlCompute.schema.json"
+ENDPOINT_SCHEMA = "https://azuremlschemas.azureedge.net/latest/managedOnlineEndpoint.schema.json"
 
 
 def _spec_bodies(
@@ -67,12 +73,15 @@ def fingerprint(settings: Settings, private: PrivateConfig, region: str) -> str:
     """A short hash of the plan, to match rendered files to the estimate that was approved.
 
     It covers the inputs and what the code makes of them: the spec files `render` writes and the
-    meters `estimate` prices. So a code change to either changes the fingerprint too.
+    meters `estimate` prices. So a code change to either changes the fingerprint too. The endpoint
+    name and callers are left out: they don't change the workspace, and #28 sets them later.
     """
+    workspace_private = asdict(private)
+    del workspace_private["endpoint_name"], workspace_private["approved_callers"]
     return short_hash(
         {
             "settings": asdict(settings),
-            "private": asdict(private),
+            "private": workspace_private,
             "region": region,
             "specs": _spec_bodies(settings, private, region),
             "meters": [asdict(line) for line in plan_lines(settings, region)],
@@ -107,6 +116,95 @@ def render_specs(
         "workspace.yml": header + json.dumps(workspace_spec, indent=2) + "\n",
         "compute.yml": header + json.dumps(compute_spec, indent=2) + "\n",
         "target.json": json.dumps(target, indent=2) + "\n",
+    }
+
+
+def _resource_group_scope(private: PrivateConfig) -> str:
+    subscription = private.subscription_id.lower()
+    return f"/subscriptions/{subscription}/resourceGroups/{private.resource_group}"
+
+
+def endpoint_scope(private: PrivateConfig) -> str:
+    """The Azure resource ID of the scoring endpoint, where the callers' grants go."""
+    if private.endpoint_name is None:
+        raise ConfigError(["the private file sets no endpoint_name"])
+    return (
+        f"{_resource_group_scope(private)}/providers/Microsoft.MachineLearningServices"
+        f"/workspaces/{private.workspace_name}/onlineEndpoints/{private.endpoint_name}"
+    )
+
+
+def render_endpoint(settings: Settings, private: PrivateConfig) -> dict[str, str]:
+    """Return file name to text for endpoint.yml, scorer_role.json and caller_grants.json.
+
+    `endpoint.yml` is the `az ml online-endpoint create --file` spec, with Entra tokens only.
+    `scorer_role.json` is a custom role that can only call the endpoint, in the shape `az role
+    definition create --role-definition` reads. `caller_grants.json` lists one grant of that role
+    per approved caller at the endpoint, and the `access_check` #28 must pass first: no one but the
+    approved callers may hold any of its actions there, through any of its assignment kinds.
+    """
+    problems = []
+    if settings.hosting.auth_mode != ENDPOINT_AUTH_MODE:
+        problems.append(f"endpoint needs auth_mode {ENDPOINT_AUTH_MODE} in [hosting]")
+    if private.endpoint_name is None:
+        problems.append("endpoint needs endpoint_name in the private file")
+    if not private.approved_callers:
+        problems.append(
+            "endpoint needs at least one [[approved_callers]] table in the private file"
+        )
+    if problems:
+        raise ConfigError(problems)
+    role_name = f"Fraud scoring caller ({private.resource_group})"
+    endpoint = {
+        "$schema": ENDPOINT_SCHEMA,
+        "name": private.endpoint_name,
+        "auth_mode": settings.hosting.auth_mode,
+        "description": "Scores one payment for the fraud detection demo (#27);"
+        " #28 deletes it within two hours.",
+        "tags": dict(sorted(settings.workspace.tags.items())),
+    }
+    role = {
+        "Name": role_name,
+        "IsCustom": True,
+        "Description": "Call the fraud scoring endpoint, and nothing else (#27).",
+        "Actions": [SCORE_ACTION],
+        "NotActions": [],
+        "DataActions": [],
+        "NotDataActions": [],
+        "AssignableScopes": [_resource_group_scope(private)],
+    }
+    callers = private.approved_callers
+    grants = {
+        "role": role_name,
+        "scope": endpoint_scope(private),
+        "grants": [
+            {"object_id": caller.object_id, "principal_type": caller.principal_type}
+            for caller in callers
+        ],
+        "access_check": {
+            "auth_mode": settings.hosting.auth_mode,
+            "approved_object_ids": [caller.object_id for caller in callers],
+            "actions": list(AUDITED_ACTIONS),
+            "match": "fraud_detection.workspace.config.role_allows",
+            "assignments": list(AUDITED_ASSIGNMENTS),
+        },
+    }
+    stamp = short_hash(
+        {
+            "settings": asdict(settings),
+            "private": asdict(private),
+            "files": [endpoint, role, grants],
+        }
+    )
+    grants["fingerprint"] = stamp
+    header = (
+        "# Generated by python -m fraud_detection.workspace endpoint"
+        f" (fingerprint {stamp}). Do not commit.\n"
+    )
+    return {
+        "endpoint.yml": header + json.dumps(endpoint, indent=2) + "\n",
+        "scorer_role.json": json.dumps(role, indent=2) + "\n",
+        "caller_grants.json": json.dumps(grants, indent=2) + "\n",
     }
 
 

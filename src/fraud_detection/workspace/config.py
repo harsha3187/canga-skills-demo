@@ -1,9 +1,10 @@
 """Load and check the Azure ML workspace configuration, and choose its region.
 
 The shared settings in `azureml/workspace.toml` are committed. The private file (by default
-`.azureml/private.toml`) names the subscription, resource group and workspace, and records the
-read-only quota and policy checks. It must stay out of Git, so it is refused unless a `.gitignore`
-rule ignores it. Messages about the private file name the field, never its value.
+`.azureml/private.toml`) names the subscription, resource group and workspace, records the
+read-only quota and policy checks, and can name the scoring endpoint and its approved callers. It
+must stay out of Git, so it is refused unless a `.gitignore` rule ignores it. Messages about the
+private file name the field, never its value.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import os
 import re
 import subprocess
 import tomllib
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -46,12 +48,45 @@ ALLOWED_GRANTS = (
 GRANT_TIMES = ("after_workspace_created", "after_registry_created")
 REGISTRY_SKUS = ("Basic", "Standard", "Premium")
 
+# The scoring endpoint takes Entra tokens only (D-47): keys and Azure ML tokens go to anyone who
+# can list or fetch them, so they can't be limited to the approved callers.
+ENDPOINT_AUTH_MODE = "aad_token"
+_ENDPOINTS = "Microsoft.MachineLearningServices/workspaces/onlineEndpoints"
+SCORE_ACTION = f"{_ENDPOINTS}/score/action"
+# Each of these lets its holder call the endpoint, or turn on a way to call it.
+ENDPOINT_ACTIONS = (
+    SCORE_ACTION,
+    f"{_ENDPOINTS}/token/action",
+    f"{_ENDPOINTS}/listKeys/action",
+    f"{_ENDPOINTS}/regenerateKeys/action",
+    f"{_ENDPOINTS}/write",
+    f"{_ENDPOINTS}/deployments/write",
+)
+# A holder of either can turn on the score action for themselves after the audit: by assigning a
+# role, or by editing a custom role they already hold.
+AUDITED_ACTIONS = (
+    *ENDPOINT_ACTIONS,
+    "Microsoft.Authorization/roleAssignments/write",
+    "Microsoft.Authorization/roleDefinitions/write",
+)
+# Eligible (PIM) holders can switch their role on after the audit, so they count as holders.
+AUDITED_ASSIGNMENTS = (
+    "active",
+    "inherited",
+    "group membership",
+    "eligible (PIM)",
+    "eligible group membership (PIM for Groups)",
+)
+PRINCIPAL_TYPES = ("User", "ServicePrincipal")
+MAX_APPROVED_CALLERS = 20
+
 REGION_RE = re.compile(r"[a-z][a-z0-9]{2,30}")
 GUID_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 TARGET_RE = re.compile(r"[0-9a-f]{12}")
 RESOURCE_GROUP_RE = re.compile(r"[A-Za-z0-9_.()\-]{0,89}[A-Za-z0-9_()\-]")
 WORKSPACE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{2,32}")
 COMPUTE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]{0,14}[A-Za-z0-9]")
+ENDPOINT_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9-]{1,30}[A-Za-z0-9]")
 TAG_KEY_RE = re.compile(r"[A-Za-z0-9_.\-]{1,512}")
 _SHOWN_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
 _MISSING = object()
@@ -107,6 +142,7 @@ class Hosting:
     instance_type: str
     instance_count: int
     max_hours: float
+    auth_mode: str
 
     @property
     def cores_per_instance(self) -> int:
@@ -160,12 +196,25 @@ class RegionCheck:
 
 
 @dataclass(frozen=True, repr=False)
+class ApprovedCaller:
+    """An Entra user or service principal allowed to call the scoring endpoint (D-47)."""
+
+    object_id: str
+    principal_type: str
+
+    def __repr__(self) -> str:
+        return "ApprovedCaller(<values hidden>)"
+
+
+@dataclass(frozen=True, repr=False)
 class PrivateConfig:
     subscription_id: str
     resource_group: str
     workspace_name: str
     fallback_regions: tuple[str, ...]
     checks: dict[str, RegionCheck]
+    endpoint_name: str | None = None
+    approved_callers: tuple[ApprovedCaller, ...] = ()
 
     def __repr__(self) -> str:
         return "PrivateConfig(<values hidden>)"
@@ -211,8 +260,15 @@ class _Table:
             return _MISSING
         return self.data[key]
 
-    def text(self, key: str, rule: str, pattern: re.Pattern[str] | None = None) -> str | None:
-        value = self._value(key)
+    def text(
+        self,
+        key: str,
+        rule: str,
+        pattern: re.Pattern[str] | None = None,
+        *,
+        optional: bool = False,
+    ) -> str | None:
+        value = self._value(key, optional)
         if value is _MISSING:
             return None
         if not isinstance(value, str) or not value.strip():
@@ -463,10 +519,13 @@ def _read_hosting(table: _Table | None, problems: list[str]) -> Hosting | None:
         instance_type = None
     count = table.exact("instance_count", 1, "one demo replica, Decision #9")
     hours = table.number("max_hours", 0, MAX_HOSTING_HOURS, above_low=True)
+    auth_mode = table.exact(
+        "auth_mode", ENDPOINT_AUTH_MODE, "Entra tokens only, so only approved callers get in, D-47"
+    )
     table.finish()
-    if None in (instance_type, count, hours):
+    if None in (instance_type, count, hours, auth_mode):
         return None
-    return Hosting(instance_type, count, hours)
+    return Hosting(instance_type, count, hours, auth_mode)
 
 
 def _read_roles(value: Any, problems: list[str]) -> tuple[RoleGrant, ...] | None:
@@ -537,11 +596,104 @@ def load_private(path: Path, settings: Settings) -> PrivateConfig:
         fallbacks = None
     candidates = settings.region_preference + (fallbacks or ())
     checks = _read_checks(root.table("checks", optional=True), candidates, problems)
+    endpoint_name = root.text(
+        "endpoint_name",
+        "3 to 32 letters, digits or '-', starting with a letter and not ending in '-'",
+        ENDPOINT_NAME_RE,
+        optional=True,
+    )
+    callers = _read_callers(root, problems)
     root.finish()
 
     if problems:
         raise ConfigError(problems)
-    return PrivateConfig(subscription_id, resource_group, workspace_name, fallbacks, checks)
+    return PrivateConfig(
+        subscription_id,
+        resource_group,
+        workspace_name,
+        fallbacks,
+        checks,
+        endpoint_name,
+        callers,
+    )
+
+
+def _read_callers(root: _Table, problems: list[str]) -> tuple[ApprovedCaller, ...]:
+    """Read the `[[approved_callers]]` tables: Entra object IDs, never shown in a message."""
+    value = root._value("approved_callers", optional=True)
+    if value is _MISSING:
+        return ()
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_APPROVED_CALLERS:
+        root.fail(
+            "approved_callers", f"must be 1 to {MAX_APPROVED_CALLERS} [[approved_callers]] tables"
+        )
+        return ()
+    callers: list[ApprovedCaller] = []
+    for index, item in enumerate(value):
+        table = _Table(item, f"{root.where}.approved_callers[{index}]", problems, hide_keys=True)
+        object_id = table.text("object_id", "an Entra object ID (a GUID)", GUID_RE)
+        if object_id is not None and not object_id.strip("0-"):
+            table.fail("object_id", "must be a real object ID, not the all-zero GUID")
+            object_id = None
+        kind = table.data.get("principal_type")
+        if isinstance(kind, str) and kind.lower() == "group":
+            table.used.add("principal_type")
+            table.fail(
+                "principal_type",
+                "can't be Group: anyone added to the group later could call the endpoint, so"
+                " approve each User or ServicePrincipal instead",
+            )
+            principal_type = None
+        else:
+            principal_type = table.choice("principal_type", PRINCIPAL_TYPES)
+        table.finish()
+        if object_id is not None and principal_type is not None:
+            callers.append(ApprovedCaller(object_id.lower(), principal_type))
+    if len({caller.object_id for caller in callers}) != len(callers):
+        root.fail("approved_callers", "lists an object ID more than once")
+    return tuple(callers)
+
+
+def role_allows(actions: Sequence[str], not_actions: Sequence[str], action: str) -> bool:
+    """Whether a role with these Actions and NotActions allows `action`, as Azure RBAC decides.
+
+    Some pattern in `actions` must match and none in `not_actions`. A pattern matches when it
+    equals the action ignoring case, each `*` standing for any text, `/` included, so `*/read`
+    matches every read. #28 calls it with a role's Actions and NotActions, and again with its
+    DataActions and NotDataActions.
+    """
+    for name, patterns in (("actions", actions), ("not_actions", not_actions)):
+        if isinstance(patterns, str) or not isinstance(patterns, Sequence):
+            raise TypeError(f"{name} must be a list of action patterns, not one string")
+        if not all(isinstance(pattern, str) for pattern in patterns):
+            raise TypeError(f"{name} must hold only strings")
+    if not isinstance(action, str) or not action or "*" in action:
+        raise ValueError("action must be one action name, without '*'")
+    return any(_matches(pattern, action) for pattern in actions) and not any(
+        _matches(pattern, action) for pattern in not_actions
+    )
+
+
+def _matches(pattern: str, action: str) -> bool:
+    # Greedy wildcard matching with one remembered star: time grows with the product of the two
+    # lengths at worst, where a regular expression of many stars could take exponential time.
+    pattern, action = pattern.lower(), action.lower()
+    p = a = 0
+    star, resume = -1, 0
+    while a < len(action):
+        if p < len(pattern) and pattern[p] == "*":
+            star, resume = p, a
+            p += 1
+        elif p < len(pattern) and pattern[p] == action[a]:
+            p += 1
+            a += 1
+        elif star >= 0:
+            p = star + 1
+            resume += 1
+            a = resume
+        else:
+            return False
+    return all(character == "*" for character in pattern[p:])
 
 
 def _read_checks(

@@ -14,6 +14,10 @@ workspace_name = "<new workspace name>"
 # Optional regions to try after East US 2, in order, if East US 2 lacks capacity.
 # fallback_regions = ["<region>"]
 
+# The scoring endpoint's name (#27), needed only by the endpoint command: 3 to 32 letters, digits
+# or '-', starting with a letter. Keep it here, above every [table], so TOML reads it at the top.
+# endpoint_name = "<endpoint name>"
+
 # Results of the read-only checks in #18, one table per region; see the README. A region with no
 # table, with checks more than 7 days old, or with checks for another target counts as "not
 # checked yet", and no later region is chosen until it is checked. Copy target from the line that
@@ -27,3 +31,10 @@ workspace_name = "<new workspace name>"
 # family_cores_free = 0
 # regional_cores_free = 0
 # hosting_family_cores_free = 0
+
+# Who may call the scoring endpoint (#27), needed only by the endpoint command. Add one table per
+# approved caller, at most 20, each an Entra object ID of a User or a ServicePrincipal. A Group is
+# refused, because anyone added to it later could call the endpoint.
+# [[approved_callers]]
+# object_id = "<Entra object ID>"
+# principal_type = "User"

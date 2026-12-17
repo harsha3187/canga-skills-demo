@@ -44,6 +44,8 @@ training_node_hours = 34
 instance_type = "Standard_DS3_v2"
 instance_count = 1
 max_hours = 2
+# Callers sign in with Entra ID; keys and Azure ML tokens are refused (#27, D-47).
+auth_mode = "aad_token"
 
 # Role assignments for the cluster's managed identity, granted in #18. Only data-plane roles on
 # resources the workspace owns are allowed.

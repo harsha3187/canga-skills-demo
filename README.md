@@ -174,7 +174,8 @@ creates anything; #18 does that after approval.
   nodes), the job limits, the demo endpoint, the role grants and the cost allowances. The tool rejects values
   outside the approved limits. For example, a GPU size fails, because a GPU needs separate approval.
 - `.azureml/private.toml` is ignored by Git. It names the subscription, resource group and workspace, and holds
-  the results of the read-only checks. Start from the template, then replace every `<...>` value:
+  the results of the read-only checks. For the scoring endpoint, it also names the endpoint and the people and
+  apps approved to call it. Start from the template, then replace every `<...>` value:
 
 ```sh
 mkdir -p .azureml && cp azureml/private.example.toml .azureml/private.toml
@@ -186,6 +187,7 @@ The project isn't installed as a package, so the commands add `src` to `PYTHONPA
 PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace validate
 PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace render
 PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace estimate
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace endpoint
 ```
 
 | Command | What it does |
@@ -193,6 +195,7 @@ PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace e
 | `validate` | Checks both files and picks the region. Output says private values are set, never what they are. |
 | `render` | Writes `workspace.yml`, `compute.yml` and `target.json` to `.azureml/rendered/`, for the chosen region only. |
 | `estimate` | Prices the plan with public list prices. `--region westus3 --what-if` prices another region as a what-if. |
+| `endpoint` | Writes `endpoint.yml`, `scorer_role.json` and `caller_grants.json` to `.azureml/rendered/`, for #28. See below. |
 
 The tool refuses a private file or an output folder that Git could commit, such as a copy at the repo root.
 
@@ -295,6 +298,55 @@ again.
 `workspace.yml` sets `allow_roleassignment_on_rg: true`. It's Azure ML's default, written out so it's approved on
 purpose (D-17): the workspace's managed identity gets the Azure AI Administrator role on its own resource group.
 That's one reason the resource group holds this workspace only.
+
+### Who can call the scoring endpoint, for #28
+
+The endpoint takes Microsoft Entra tokens only: `auth_mode = "aad_token"` in `[hosting]`, and the tool refuses
+`key` and `aml_token` (D-47). A key works for anyone who can read it, so it can't be limited to named callers. A
+caller signs in, and Azure checks that it holds the score action,
+`Microsoft.MachineLearningServices/workspaces/onlineEndpoints/score/action`.
+
+Name the endpoint and its callers in the private file. Each caller is an Entra object ID of a `User` or a
+`ServicePrincipal`, at most 20. A `Group` is refused: anyone added to the group later could call the endpoint.
+`endpoint_name` goes with the other top-level keys, above every `[table]`:
+
+```toml
+endpoint_name = "fraud-score-demo"
+
+[[approved_callers]]
+object_id = "<Entra object ID>"
+principal_type = "User"
+```
+
+`endpoint` then writes three files, readable only by you:
+
+| File | What it holds |
+|---|---|
+| `endpoint.yml` | The `az ml online-endpoint create --file` spec, with `auth_mode: aad_token`. |
+| `scorer_role.json` | A custom role, "Fraud scoring caller", whose only action is the score action. |
+| `caller_grants.json` | One grant of that role per approved caller at the endpoint, and the `access_check` #28 must pass first. |
+
+Entra tokens alone don't keep others out. Anyone who holds a broad role at the endpoint or above can also call it.
+For example, Contributor on the subscription allows the score action, and User Access Administrator can't call
+but can grant itself the role. Someone who can write role definitions can add the score action to a custom role
+they already hold. So before #28 grants the role or sends a payment, it lists every role assignment from the
+endpoint up through the workspace, resource group, subscription and management groups:
+
+- active, inherited and group assignments, with each group expanded to all its members;
+- eligible (PIM) assignments, and eligible group memberships (PIM for Groups), since their holders can turn
+  them on later.
+
+For each assignment, #28 reads the role's `Actions` and `NotActions` and checks every action in
+`access_check.actions` with `role_allows(actions, not_actions, action)` from
+`fraud_detection.workspace.config`. It matches the way Azure does: case doesn't matter, and `*` stands for any
+text, `/` included. So `Microsoft.MachineLearningServices/workspaces/*/action` matches the score action. Then
+#28 checks `DataActions` and `NotDataActions` the same way. Every holder must be an approved caller, or the owner
+accepts it in writing. That includes the workspace's own identity (D-17), which holds Azure AI Administrator on
+the resource group. Whoever controls an approved service principal can call as it too: its app owners, the
+Application Administrator and Cloud Application Administrator roles, and anyone who can attach a managed identity.
+
+`validate` always prints the open item "endpoint access beyond the approved callers is unchecked until #28
+audits it", and the number of approved callers, never their IDs.
 
 ### The estimate
 
@@ -576,12 +628,57 @@ recompute it. So `load_transform(folder, expected_id=...)` needs the ID from som
 registered model version (#26). It refuses a file whose ID isn't that one, and a file that isn't small, plain
 JSON of finite numbers.
 
-A scorer gets the 30 raw columns, `Time` first, and applies the transform itself. The endpoint (#27) does the
-same with `transform.apply_payloads(payloads)`. One payload gets exactly the features its row got in a batch,
-bit for bit. A negative `Time` or `Amount`, a missing or extra field, and a result too large for float32 are
-refused. No error repeats a value the caller sent. A missing, extra or non-number field gives only the
+A scorer gets the 30 raw columns, `Time` first, and applies the transform itself. The scoring contract does the
+same: it passes the one payment to `transform.apply_payloads`. One payload gets exactly the features its row got
+in a batch, bit for bit. A negative `Time` or `Amount`, a missing or extra field, and a result too large for
+float32 are refused. No error repeats a value the caller sent. A missing, extra or non-number field gives only the
 payload's position, for example `payload 3`. A negative or non-finite value gives only its raw column, for
 example `raw column Amount`. A result too large for float32 gives neither.
+
+## Score a payment
+
+`fraud_detection.scoring` is the contract the scoring endpoint keeps (decision #12). It needs only NumPy and the
+standard library. #26 registers the model, and #28 deploys the endpoint, checks it and deletes it.
+
+A request is one JSON object of at most 16 KiB with exactly these fields: `transaction_id`, any nonempty string,
+and the 30 raw columns `Time`, `V1` to `V28` and `Amount`, as numbers. For example,
+`{"transaction_id": "tx-1001", "Time": 406, "V1": -2.31, …, "V28": 0.03, "Amount": 0}`, with all 28 `V` columns.
+`handle_request(model, body)` answers with an HTTP status and JSON text:
+
+| Status | Example answer | Meaning |
+|---|---|---|
+| 200 | `{"transaction_id": "tx-1001", "model_version": "…", "score": 0.93, "review_flag": true}` | Scored. `review_flag` is true when the score is at or above the frozen threshold. |
+| 400 | `{"error": "Amount must be 0 or more"}` | Refused. The reason names a field, never a value. |
+| 500 | `{"error": "the payment was not scored"}` | The model failed. The details aren't sent or logged. |
+
+A payment is refused when it holds `Class`, an unknown, missing or repeated field, a value that isn't a finite
+number, or a `Time` or `Amount` below 0. It is also refused when a feature lands more than 1000 train standard
+deviations from the train mean, because the model never saw anything like it (D-45). Any answer other than 200
+means the payment was not scored, so the caller sends it to review (D-44). A score that isn't a number counts
+as the largest score, so it's flagged. A flag only asks for review; nothing here approves or blocks a payment.
+
+For the final evaluation, call `evaluate_with_reference(manifest, test_folder, ranking=..., model=...)` in
+place of `evaluate_held_out_test`. It runs the one held-out test evaluation and records the score it gave each
+test row. Before it reads `test.csv`, it checks that the model holds the winner's frozen threshold and a
+transform fitted on this split. Then `replay_plan(reference)` picks 100 test rows to send to the endpoint
+(D-46):
+
+- both classes, about half fraud;
+- 20 near cases: the 10 rows just below the threshold and the 10 just above it, where there are enough. Rows
+  within 0.00001 of the threshold are left out unless they're needed, because a tiny change could flip their flag.
+
+It scores each row again, alone, through the same code the endpoint runs, and refuses the plan if any answer
+differs. `plan.to_json()` is the text of `replay_plan.json`. `.gitignore` keeps it out of Git, because it holds
+test rows. Keep its `plan_id` somewhere you trust, for example with the registered model version (#26).
+
+#28 reads the plan with `ReplayPlan.from_json(text, expected_id=plan_id)`, sends each case's `body` to the
+endpoint, and passes the `(status, text)` answers, in order, to `compare_replay(plan, answers)`. The report
+passes only when every answer is 200 with the case's ID, model version and flag, and a score within 0.00001 of
+the recorded one. A mismatch names the case and the field, never what came back. For example,
+`case 7 (replay-007): score differs by more than 0.00001`.
+
+The endpoint's sign-in and who may call it are set up in the workspace section, under "Who can call the scoring
+endpoint, for #28".
 
 ## Tune the loop
 
