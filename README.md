@@ -172,7 +172,9 @@ creates anything; #18 does that after approval.
 
 - `azureml/workspace.toml` is committed. It sets the region order, the CPU cluster (0 to 4 `Standard_D8s_v3`
   nodes), the job limits, the demo endpoint, the role grants and the cost allowances. The tool rejects values
-  outside the approved limits. For example, a GPU size fails, because a GPU needs separate approval.
+  outside the approved limits. For example, a GPU size fails, because a GPU needs separate approval, and so do
+  more than 34 planned runs or 34 training node-hours (Decision #9). `training_node_hours` must also equal
+  `planned_runs` × `max_run_minutes` / 60, so the estimate prices all the training the runs can use.
 - `.azureml/private.toml` is ignored by Git. It names the subscription, resource group and workspace, and holds
   the results of the read-only checks. For the scoring endpoint, it also names the endpoint and the people and
   apps approved to call it. Start from the template, then replace every `<...>` value:

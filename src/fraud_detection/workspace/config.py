@@ -37,6 +37,9 @@ MAX_NODES = 4
 IDLE_SECONDS = 300
 MAX_RUN_MINUTES = 60
 MAX_HOSTING_HOURS = 2
+# Decision #9 approves 34 planned training runs and up to 34 training node-hours.
+MAX_PLANNED_RUNS = 34
+MAX_TRAINING_NODE_HOURS = 34
 # Quota and policy change, so recorded checks older than this count as not checked.
 MAX_CHECK_AGE_DAYS = 7
 
@@ -312,7 +315,7 @@ class _Table:
             return None
         return value
 
-    def integer(self, key: str, low: int, high: int) -> int | None:
+    def integer(self, key: str, low: int, high: int, *, why: str | None = None) -> int | None:
         value = self._value(key)
         if value is _MISSING:
             return None
@@ -320,11 +323,19 @@ class _Table:
             self.fail(key, "must be a whole number")
             return None
         if not low <= value <= high:
-            self.fail(key, f"must be from {low} to {high}")
+            self.fail(key, f"must be from {low} to {high}" + (f" ({why})" if why else ""))
             return None
         return value
 
-    def number(self, key: str, low: float, high: float, *, above_low: bool = False) -> float | None:
+    def number(
+        self,
+        key: str,
+        low: float,
+        high: float,
+        *,
+        above_low: bool = False,
+        why: str | None = None,
+    ) -> float | None:
         value = self._value(key)
         if value is _MISSING:
             return None
@@ -338,7 +349,9 @@ class _Table:
         too_low = value <= low if above_low else value < low
         if too_low or value > high:
             lower = "above" if above_low else "at least"
-            self.fail(key, f"must be {lower} {low:g} and at most {high:g}")
+            self.fail(
+                key, f"must be {lower} {low:g} and at most {high:g}" + (f" ({why})" if why else "")
+            )
             return None
         return float(value)
 
@@ -490,8 +503,16 @@ def _read_jobs(table: _Table | None, compute: Compute | None, problems: list[str
     nodes_per_job = table.exact("nodes_per_job", 1, "Decision #9")
     concurrent = table.integer("max_concurrent_jobs", 1, MAX_NODES)
     run_minutes = table.integer("max_run_minutes", 1, MAX_RUN_MINUTES)
-    planned_runs = table.integer("planned_runs", 1, 10_000)
-    node_hours = table.number("training_node_hours", 0, 100_000, above_low=True)
+    planned_runs = table.integer(
+        "planned_runs", 1, MAX_PLANNED_RUNS, why="Decision #9 caps the plan at 34 training runs"
+    )
+    node_hours = table.number(
+        "training_node_hours",
+        0,
+        MAX_TRAINING_NODE_HOURS,
+        above_low=True,
+        why="Decision #9 caps the plan at 34 training node-hours",
+    )
     table.finish()
     values = (nodes_per_job, concurrent, run_minutes, planned_runs, node_hours)
     if any(value is None for value in values):
@@ -502,9 +523,16 @@ def _read_jobs(table: _Table | None, compute: Compute | None, problems: list[str
         and jobs.nodes_per_job * jobs.max_concurrent_jobs > compute.max_instances
     ):
         problems.append("settings.jobs.max_concurrent_jobs needs more nodes than the cluster has")
-    if jobs.training_node_hours > jobs.planned_runs * jobs.max_run_minutes / 60:
+    run_hours = jobs.planned_runs * jobs.max_run_minutes / 60
+    if jobs.training_node_hours > run_hours:
         problems.append(
             "settings.jobs.training_node_hours is more than planned_runs x max_run_minutes allows"
+        )
+    # The value is printed with repr, so copying it into the TOML file gives exactly run_hours.
+    if jobs.training_node_hours < run_hours:
+        problems.append(
+            "settings.jobs.training_node_hours is less than planned_runs x max_run_minutes / 60"
+            f" ({run_hours!r}), so the estimate would price less training than the runs can use"
         )
     return jobs
 
