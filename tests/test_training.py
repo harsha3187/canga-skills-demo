@@ -76,6 +76,57 @@ class _LogitIsFirstColumn(nn.Module):
         return features[:, 0] + 0 * self.unused
 
 
+class _GoesBad(nn.Module):
+    """Wraps a network; from epoch `from_epoch` on, one kind of value stops being finite.
+
+    - "weights": the network's first weight turns NaN before a training batch, as in a blow-up.
+    - "loss": training logits rise by 1e38, so the mean loss overflows float32 to inf while its
+      gradients, the weights and the validation logits stay finite.
+    - "validation logits": validation logits are NaN; training stays finite.
+    - "unused weight": a weight the forward never reads turns NaN during training.
+    - "unused weight while scoring": that weight turns NaN during the validation pass instead.
+
+    Like some models, it refuses to score with weights that are not finite.
+    """
+
+    KINDS = ("weights", "loss", "validation logits", "unused weight", "unused weight while scoring")
+
+    def __init__(self, inner: nn.Module, kind: str, from_epoch: int) -> None:
+        super().__init__()
+        self.inner, self.n_features = inner, inner.n_features
+        self.kind, self.from_epoch, self.epoch = kind, from_epoch, 1
+        # No gradient ever reaches it, so AdamW leaves it alone.
+        self.unused = nn.Parameter(torch.zeros(1))
+        self.bad_batch_reached_backward = False
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        if not self.training and not _all_finite(self):
+            raise RuntimeError("cannot score with weights that are not finite")
+        bad = self.epoch >= self.from_epoch
+        turns_bad = {"weights": True, "unused weight": True, "unused weight while scoring": False}
+        if bad and turns_bad.get(self.kind) == self.training:
+            weight = next(self.inner.parameters()) if self.kind == "weights" else self.unused
+            with torch.no_grad():
+                weight.fill_(math.nan)
+        logits = self.inner(features)
+        if self.training and bad and self.kind == "loss":
+            logits = logits + 1e38
+            logits.register_hook(self._reached_backward)
+        if not self.training:
+            if bad and self.kind == "validation logits":
+                logits = logits * math.nan
+            # Each epoch ends with one validation pass.
+            self.epoch += 1
+        return logits
+
+    def _reached_backward(self, gradient: torch.Tensor) -> None:
+        self.bad_batch_reached_backward = True
+
+
+def _all_finite(model: nn.Module) -> bool:
+    return all(torch.isfinite(p).all() for p in model.parameters())
+
+
 def _same_weights(first: dict[str, torch.Tensor], second: dict[str, torch.Tensor]) -> bool:
     return first.keys() == second.keys() and all(torch.equal(first[k], second[k]) for k in first)
 
@@ -223,6 +274,7 @@ def test_a_run_that_keeps_improving_trains_every_epoch(monkeypatch):
     assert len(result.history) == 3
     assert result.best_epoch == 3
     assert not result.stopped_early
+    assert not result.diverged
 
 
 def test_a_time_budget_stops_before_an_epoch_that_would_overrun_and_keeps_the_best_weights(
@@ -312,6 +364,86 @@ def test_a_time_budget_drops_an_unfinished_epoch_and_refuses_when_no_epoch_finis
     clock.now, model.epoch = 0.0, 0
     with pytest.raises(training.TimeBudgetExhausted, match="before the first epoch finished"):
         train_model(model, config, *args, time_budget_seconds=15.0, clock=clock)
+
+
+@pytest.mark.parametrize("kind", _GoesBad.KINDS)
+def test_a_diverged_run_stops_and_keeps_its_best_finite_epoch(kind, monkeypatch):
+    train_x, train_y = _split(60, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    model = _GoesBad(build_model("mlp", N_FEATURES, dropout=0.0, seed=0), kind, from_epoch=3)
+    script = iter([0.6, 0.5, 0.9, 0.9])
+    weights_at_scoring = []
+
+    def finite_average_precision(labels, scores):
+        assert np.isfinite(scores).all()
+        weights_at_scoring.append(copy.deepcopy(model.state_dict()))
+        return next(script)
+
+    monkeypatch.setattr(training, "average_precision", finite_average_precision)
+
+    # Epoch 1 is the best so far, and epoch 3 goes bad, so the run ends and drops epoch 3.
+    config = TrainingConfig(batch_size=16, max_epochs=10)
+    result = train_model(model, config, train_x, train_y, validation_x, validation_y)
+
+    assert result.diverged
+    assert not result.stopped_early
+    assert not result.stopped_for_time
+    assert [epoch.epoch for epoch in result.history] == [1, 2]
+    assert result.best_epoch == 1
+    assert result.best_validation_average_precision == 0.6
+    assert _same_weights(result.model.state_dict(), weights_at_scoring[0])
+    assert _all_finite(result.model)
+    assert all(parameter.grad is None for parameter in result.model.parameters())
+    assert not result.model.training
+    assert not model.bad_batch_reached_backward
+
+
+@pytest.mark.parametrize("kind", _GoesBad.KINDS)
+def test_a_run_that_diverges_in_its_first_epoch_has_no_best_epoch(kind):
+    train_x, train_y = _split(60, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    model = _GoesBad(build_model("mlp", N_FEATURES, dropout=0.0, seed=0), kind, from_epoch=1)
+
+    with pytest.raises(training.TrainingDiverged, match="no best epoch"):
+        train_model(
+            model, TrainingConfig(batch_size=16), train_x, train_y, validation_x, validation_y
+        )
+
+
+@pytest.mark.parametrize(("kind", "diverged"), [("loss", True), ("unused weight", False)])
+def test_the_time_budget_or_divergence_whichever_comes_first_ends_the_run(
+    kind, diverged, monkeypatch
+):
+    train_x, train_y = _split(64, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    clock = _Clock()
+    goes_bad = _GoesBad(build_model("mlp", N_FEATURES, dropout=0.0, seed=0), kind, from_epoch=2)
+    model = _SlowBatches(goes_bad, clock, [10.0, 30.0])
+    weights_at_scoring = []
+
+    def recording_average_precision(labels, scores):
+        weights_at_scoring.append(copy.deepcopy(model.state_dict()))
+        model.epoch += 1
+        return 0.5
+
+    monkeypatch.setattr(training, "average_precision", recording_average_precision)
+    # As in the test above, the budget passes during epoch 2. Its first batch's loss overflows
+    # before then; a NaN weight is only checked after the epoch, which the budget ends first.
+    result = train_model(
+        model,
+        TrainingConfig(batch_size=16),
+        train_x,
+        train_y,
+        validation_x,
+        validation_y,
+        time_budget_seconds=100.0,
+        clock=clock,
+    )
+
+    assert result.diverged is diverged
+    assert result.stopped_for_time is not diverged
+    assert len(result.history) == 1
+    assert _same_weights(result.model.state_dict(), weights_at_scoring[0])
 
 
 @pytest.mark.parametrize("budget", [0, -1.0, math.nan, math.inf, True, "60"])

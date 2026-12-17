@@ -809,7 +809,7 @@ These limits come from decision #9. The driver and the job files enforce them; n
 | Runs | 34 in all, fixed in `fraud_detection.pipelines.plan`. Settings that ask for more are refused. |
 | Runs at once | At most 4, because the cluster has at most 4 nodes. The driver checks the live cluster's size, node counts and idle time against `azureml/workspace.toml` before training. |
 | Time per job | 60 minutes. Training stops 10 minutes early, so the run can still save and log. |
-| Epochs | At most 50, and a run stops after 5 epochs without a better validation score. |
+| Epochs | At most 50, and a run stops after 5 epochs without a better validation score. A classifier's run also stops when its training loss, weights or validation scores stop being finite, and keeps its best earlier epoch. |
 | Machine | One `Standard_D8s_v3` CPU node per job. |
 
 When the 34 runs are used, the training job is done. If it fails, the driver stops with `limits are exhausted;

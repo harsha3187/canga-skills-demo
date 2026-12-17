@@ -8,6 +8,10 @@ loss only; validation rows are scored as given, at their natural fraud rate.
 Decision #9 caps each Azure ML run at 60 minutes. A caller can pass a time budget: training then
 stops before an epoch that, taking as long as the slowest epoch so far, would end after the budget,
 and still returns the best epoch's weights instead of losing them to a timeout.
+
+A run whose training loss, weights or validation logits stop being finite has diverged: training
+stops there, drops that epoch and returns its best earlier epoch, or raises TrainingDiverged when
+no epoch finished.
 """
 
 import math
@@ -100,7 +104,11 @@ class TrainingResult:
     """The trained model, holding the best epoch's weights and in eval mode, and its history.
 
     `stopped_early` means patience ended training before max_epochs; `stopped_for_time` means the
-    time budget did, so the run did not finish its planned training.
+    time budget did, so the run did not finish its planned training. `diverged` means the training
+    loss, the weights or the validation logits stopped being finite in the epoch after the last one
+    in `history`; that epoch is dropped and the best finished one kept. The time budget and
+    divergence are checked as training goes, and whichever is found first ends the run, so at most
+    one of the three flags is set.
     """
 
     model: nn.Module
@@ -109,10 +117,15 @@ class TrainingResult:
     history: tuple[EpochResult, ...]
     stopped_early: bool
     stopped_for_time: bool = False
+    diverged: bool = False
 
 
 class TimeBudgetExhausted(RuntimeError):
     """The time budget ran out before the first epoch finished, so there are no weights to keep."""
+
+
+class TrainingDiverged(RuntimeError):
+    """Training diverged before the first epoch finished, so there are no weights to keep."""
 
 
 class _EpochTimer:
@@ -190,6 +203,10 @@ def _as_labels(labels: ArrayLike, n_rows: int, name: str) -> np.ndarray:
     return np.require(y, dtype=np.float32, requirements=["C", "W"])
 
 
+def _finite_parameters(model: nn.Module) -> bool:
+    return all(torch.isfinite(parameter).all() for parameter in model.parameters())
+
+
 def predict_logits(model: nn.Module, features: ArrayLike, *, batch_size: int = 4096) -> np.ndarray:
     """Return the model's logit for each row as float64, in eval mode and without gradients."""
     if batch_size < 1:
@@ -233,7 +250,9 @@ def train_model(
 
     The same model weights, config and data give the same result, whatever the caller's global
     random state, which is left unchanged. With time_budget_seconds, training stops before an epoch
-    that would likely end after the budget, measured on clock from this call.
+    that would likely end after the budget, measured on clock from this call. If the training loss,
+    the weights or the validation logits stop being finite, training stops, drops that epoch and
+    keeps the best earlier one; with no earlier epoch it raises TrainingDiverged.
     """
     timer = _EpochTimer(time_budget_seconds, clock)
     train_x = _as_features(train_features, "train_features")
@@ -269,6 +288,8 @@ def train_model(
     best_state: dict[str, torch.Tensor] = {}
     epochs_without_improvement = 0
     stopped_for_time = False
+    # What stopped being finite, once training diverges.
+    diverged: str | None = None
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(config.seed)
         for epoch in range(1, config.max_epochs + 1):
@@ -286,13 +307,29 @@ def train_model(
                 rows = order[start : start + config.batch_size]
                 optimizer.zero_grad()
                 loss = loss_function(model(batch_features[rows]), batch_labels[rows])
+                # Stop before backward, which could turn every weight NaN.
+                if not torch.isfinite(loss):
+                    diverged = "training loss"
+                    break
                 loss.backward()
                 optimizer.step()
                 loss_total += loss.item() * rows.shape[0]
-            if stopped_for_time:
+            if stopped_for_time or diverged:
                 break
 
-            validation_ap = average_precision(validation_y, predict_logits(model, validation_x))
+            # Scoring may fail on weights that are not finite, so check them before it, and again
+            # after it, just before this epoch can become the best one kept.
+            if not _finite_parameters(model):
+                diverged = "weights"
+                break
+            logits = predict_logits(model, validation_x)
+            if not _finite_parameters(model):
+                diverged = "weights"
+                break
+            if not np.isfinite(logits).all():
+                diverged = "validation logits"
+                break
+            validation_ap = average_precision(validation_y, logits)
             history.append(EpochResult(epoch, loss_total / order.shape[0], validation_ap))
             timer.end_epoch()
             if validation_ap > best_average_precision:
@@ -304,13 +341,22 @@ def train_model(
                 if epochs_without_improvement == PATIENCE:
                     break
 
+    if diverged and not history:
+        raise TrainingDiverged(
+            f"training diverged in the first epoch: the {diverged} stopped being finite, "
+            "so there is no best epoch to keep"
+        )
     model.load_state_dict(best_state)
+    if diverged:
+        # The dropped epoch's gradients belong to other weights and may not be finite either.
+        model.zero_grad(set_to_none=True)
     model.eval()
     return TrainingResult(
         model=model,
         best_epoch=best_epoch,
         best_validation_average_precision=best_average_precision,
         history=tuple(history),
-        stopped_early=not stopped_for_time and len(history) < config.max_epochs,
+        stopped_early=not stopped_for_time and not diverged and len(history) < config.max_epochs,
         stopped_for_time=stopped_for_time,
+        diverged=diverged is not None,
     )
