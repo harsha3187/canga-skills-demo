@@ -12,7 +12,7 @@ The checkpoint is the trained `Autoencoder` held in memory; nothing is saved or 
 import copy
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -61,6 +61,11 @@ def _check_reconstruction(reconstruction: torch.Tensor, rows: torch.Tensor) -> N
 
 def _all_finite(tensors: Iterable[torch.Tensor]) -> bool:
     return all(bool(torch.isfinite(tensor).all()) for tensor in tensors)
+
+
+def _optimizer_tensors(optimizer: torch.optim.Optimizer) -> Iterator[torch.Tensor]:
+    for state in optimizer.state.values():
+        yield from (value for value in state.values() if isinstance(value, torch.Tensor))
 
 
 class Autoencoder(nn.Module):
@@ -208,9 +213,9 @@ def pretrain_autoencoder(
     legitimate payments look like. Validation rows keep both classes: after each epoch, the AP of
     their anomaly scores picks the checkpoint, and training stops once it has not improved for
     PATIENCE epochs, or before an epoch that would likely end after time_budget_seconds. A
-    ValueError stops training if the loss, gradients or weights stop being finite. The same model
-    weights, config and data give the same result, whatever the caller's global random state,
-    which is left unchanged.
+    ValueError stops training if the loss, the gradients, the weights or AdamW's state stop being
+    finite. The same model weights, config and data give the same result, whatever the caller's
+    global random state, which is left unchanged.
     """
     if not isinstance(model, Autoencoder):
         raise TypeError(f"pretrain_autoencoder needs an Autoencoder, got {type(model).__name__}")
@@ -271,6 +276,11 @@ def pretrain_autoencoder(
                 optimizer.step()
                 if not _all_finite(model.parameters()):
                     raise ValueError(f"weights are not finite at epoch {epoch}")
+                # AdamW squares each gradient, so one above about 1.8e19 overflows float32 to inf.
+                # That weight then gets no update for the rest of the run while every other check
+                # still passes, so check the optimizer's state too.
+                if not _all_finite(_optimizer_tensors(optimizer)):
+                    raise ValueError(f"optimizer state is not finite at epoch {epoch}")
                 loss_total += loss.item() * rows.shape[0]
             if stopped_for_time:
                 break
