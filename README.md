@@ -243,7 +243,7 @@ az rest --method get --url "https://management.azure.com/subscriptions/${SUBSCRI
 az rest --method get --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID:?}/providers/Microsoft.MachineLearningServices/locations/${REGION:?}/vmSizes?api-version=2025-04-01"
 az policy assignment list --subscription "${SUBSCRIPTION_ID:?}" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, overrides:overrides, selectors:resourceSelectors, notScopes:notScopes}"
 az policy exemption list --subscription "${SUBSCRIPTION_ID:?}" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn, selectors:resourceSelectors}"
-az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
+az rest --method get --url "https://management.azure.com${DEFINITION_ID:?}?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
 ```
 
 | Field | Where it comes from |
@@ -257,9 +257,11 @@ az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-versi
 | `policy_permitted` | No enforced assignment denies the region, the tags the plan sets, or a resource the plan creates, the resource group included. See below. |
 
 To set `policy_permitted`, read each assignment's definition with the last command, setting `DEFINITION_ID` to
-its `definition`. An initiative lists its policies under `policies`; read each of those too. The effect is often a
-parameter, so read the assignment's `parameters` as well, and its `overrides`, which can turn any effect into
-deny. Look for deny effects on:
+its `definition`. `az rest` has no `--subscription`: it signs in for the subscription in the URL, or for the CLI's
+current subscription when the definition sits in a management group. If that lookup fails, run
+`az account set --subscription "${SUBSCRIPTION_ID:?}"` and try again. An initiative lists its policies under
+`policies`; read each of those too. The effect is often a parameter, so read the assignment's `parameters` as
+well, and its `overrides`, which can turn any effect into deny. Look for deny effects on:
 
 - locations. For example, an "Allowed locations" assignment whose list doesn't include `eastus2` blocks East US 2.
   "Allowed locations for resource groups" blocks the group itself the same way.
@@ -300,17 +302,26 @@ not a promise: a region can still run out of nodes, so #18 checks again just bef
 
 After approval, #18 creates the resource group, then applies the rendered files, all with the values from
 `target.json`, so everything goes to the subscription that was checked. The resource group must be new: the block
-stops, creating nothing, if `az group exists` prints anything but `false`, including when it fails. Each step runs
-only if the one before it worked. The group gets no tags.
+stops, creating nothing, unless `az group exists` works and prints `false`. Right after creating the group, it
+stops again unless the group holds no resources (D-82), in case someone else made a group with the same name
+between the check and the create. That lowers the risk but can't remove it: anyone who can write to the
+subscription could still add to the group later. Each step runs only if the one before it worked. The group gets no
+tags. The names go in as `--name=...` so a group name that starts with `-` isn't read as an option.
 
 ```sh
 target_value() { .tools/bin/uv run --no-sync python -I -c 'import json, sys; print(json.load(open(".azureml/rendered/target.json", "rb"))[sys.argv[1]])' "$1"; }
 if SUBSCRIPTION_ID="$(target_value subscription_id)" && RESOURCE_GROUP="$(target_value resource_group)" &&
   WORKSPACE_NAME="$(target_value workspace_name)" && LOCATION="$(target_value location)" &&
-  [ "$(az group exists --name "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --output json)" = false ]; then
-  az group create --name "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" &&
-    az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" &&
-    az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+  GROUP_EXISTS="$(az group exists --name="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --output json)" &&
+  [ "$GROUP_EXISTS" = false ]; then
+  if az group create --name="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" &&
+    GROUP_RESOURCES="$(az resource list --resource-group="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --query "length(@)" --output tsv)" &&
+    [ "$GROUP_RESOURCES" = 0 ]; then
+    az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" &&
+      az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+  else
+    echo "stop: creating the group failed, or it holds resources this run didn't create. The workspace wasn't created; ask the group's owner." >&2
+  fi
 else
   echo "stop: target.json couldn't be read, the resource group exists, or az group exists failed. Nothing was created." >&2
 fi
