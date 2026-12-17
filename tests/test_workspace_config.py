@@ -81,6 +81,18 @@ def _settings_with(tmp_path, old, new):
     return _write(tmp_path / "workspace.toml", text.replace(old, new, 1))
 
 
+def _smaller_cluster(tmp_path):
+    """The committed settings on a 3-node cluster, which runs 3 jobs at once."""
+    text = SETTINGS.read_text(encoding="utf-8")
+    for old, new in [
+        ("max_instances = 4", "max_instances = 3"),
+        ("max_concurrent_jobs = 4", "max_concurrent_jobs = 3"),
+    ]:
+        assert old in text
+        text = text.replace(old, new, 1)
+    return load_settings(_write(tmp_path / "workspace.toml", text))
+
+
 def _assert_private_values_hidden(text):
     for value in PRIVATE_VALUES:
         assert value not in text
@@ -105,7 +117,8 @@ def test_committed_settings_load_with_the_quota_they_need(settings):
         ('tier = "dedicated"', 'tier = "low_priority"', "tier must be"),
         ("min_instances = 0", "min_instances = 1", "min_instances must be 0"),
         ("max_instances = 4", "max_instances = 5", "max_instances must be from 1 to 4"),
-        ("max_instances = 4", "max_instances = 2", "needs more nodes than the cluster has"),
+        ("max_instances = 4", "max_instances = 2", "max_concurrent_jobs is 4, .* \\(2 / 1\\)"),
+        ("max_concurrent_jobs = 4", "max_concurrent_jobs = 2", "is 2, .* \\(4 / 1\\)"),
         ("idle_time_before_scale_down = 300", "idle_time_before_scale_down = 1800", "idle_time"),
         ("ssh_public_access_enabled = false", "ssh_public_access_enabled = true", "no public SSH"),
         ("max_run_minutes = 60", "max_run_minutes = 90", "max_run_minutes must be from 1 to 60"),
@@ -290,9 +303,7 @@ def test_old_or_future_checks_count_as_not_checked(tmp_path, settings, checks, o
 
 def test_checks_for_another_target_count_as_not_checked(tmp_path, settings):
     recorded = _check("eastus2")
-    smaller = load_settings(
-        _settings_with(tmp_path, "max_concurrent_jobs = 4", "max_concurrent_jobs = 3")
-    )
+    smaller = _smaller_cluster(tmp_path)
     cases = [
         (settings, _private(tmp_path / "rg", recorded, head=HEAD.replace(RG, f"{RG}-2"))),
         (settings, _private(tmp_path / "sub", recorded, head=HEAD.replace(SUB, OTHER_SUB))),
@@ -415,13 +426,14 @@ def test_render_is_deterministic_and_matches_the_approved_cluster(tmp_path, sett
 
 def test_fingerprint_changes_with_the_plan(tmp_path, settings, monkeypatch):
     private, _ = _chosen(tmp_path, settings)
-    smaller = load_settings(
-        _settings_with(tmp_path, "max_concurrent_jobs = 4", "max_concurrent_jobs = 3")
+    # Another candidate region changes the settings but not the specs or meters for eastus2.
+    more_regions = load_settings(
+        _settings_with(tmp_path, 'preference = ["eastus2"]', 'preference = ["eastus2", "westus3"]')
     )
     stamp = render.fingerprint(settings, private, "eastus2")
 
     assert stamp == render.fingerprint(load_settings(SETTINGS), private, "eastus2")
-    assert stamp != render.fingerprint(smaller, private, "eastus2")
+    assert stamp != render.fingerprint(more_regions, private, "eastus2")
     assert stamp != render.fingerprint(settings, private, "westus3")
     with monkeypatch.context() as patch:
         patch.setattr(render, "plan_lines", lambda plan, region: costs.plan_lines(plan, region)[1:])

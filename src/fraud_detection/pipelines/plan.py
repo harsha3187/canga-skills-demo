@@ -299,6 +299,11 @@ def check_limits(settings: Any) -> None:
 
     Decision #9 allows no automatic increase, so a setting that would let the runs go further, for
     example `planned_runs = 40`, is refused rather than followed.
+
+    A setting the training job can't enforce is refused too. The job runs as many runs at once as
+    the cluster's `max_instances` allows, so `max_concurrent_jobs` must be `max_instances /
+    nodes_per_job`. For example, `max_concurrent_jobs = 2` with `max_instances = 4` is refused:
+    to run 2 at once, set `max_instances = 2` as well.
     """
     jobs, compute = settings.jobs, settings.compute
     problems = []
@@ -308,8 +313,12 @@ def check_limits(settings: Any) -> None:
         problems.append(f"max_run_minutes is {jobs.max_run_minutes}, not {MAX_RUN_MINUTES}")
     if jobs.nodes_per_job != 1:
         problems.append(f"nodes_per_job is {jobs.nodes_per_job}, not 1")
-    if jobs.max_concurrent_jobs > compute.max_instances:
-        problems.append("max_concurrent_jobs is more than the cluster's max_instances")
+    if jobs.nodes_per_job * jobs.max_concurrent_jobs != compute.max_instances:
+        problems.append(
+            f"max_concurrent_jobs is {jobs.max_concurrent_jobs}, not max_instances / nodes_per_job"
+            f" ({compute.max_instances} / {jobs.nodes_per_job}): only the cluster's node count"
+            " limits how many runs go at once; to run fewer, lower max_instances as well"
+        )
     if compute.size != CLUSTER_SIZE:
         problems.append(f"the cluster's size is {compute.size}, not {CLUSTER_SIZE}")
     needed = PLANNED_RUNS * MAX_RUN_MINUTES / 60

@@ -518,11 +518,18 @@ def _read_jobs(table: _Table | None, compute: Compute | None, problems: list[str
     if any(value is None for value in values):
         return None
     jobs = Jobs(*values)
+    # The training job runs as many runs at once as the cluster has nodes, so a smaller
+    # max_concurrent_jobs would look like a limit but change nothing (#79).
     if (
         compute is not None
-        and jobs.nodes_per_job * jobs.max_concurrent_jobs > compute.max_instances
+        and jobs.nodes_per_job * jobs.max_concurrent_jobs != compute.max_instances
     ):
-        problems.append("settings.jobs.max_concurrent_jobs needs more nodes than the cluster has")
+        problems.append(
+            f"settings.jobs.max_concurrent_jobs is {jobs.max_concurrent_jobs}, but must equal"
+            f" compute.max_instances / nodes_per_job ({compute.max_instances} /"
+            f" {jobs.nodes_per_job}): only the cluster's node count limits how many jobs run at"
+            " once; to run fewer, lower max_instances as well"
+        )
     run_hours = jobs.planned_runs * jobs.max_run_minutes / 60
     if jobs.training_node_hours > run_hours:
         problems.append(
