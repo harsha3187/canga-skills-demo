@@ -475,18 +475,20 @@ def test_predictions_are_batched_and_handle_no_rows():
         predict_logits(model, features, batch_size=0)
 
 
-def test_read_only_arrays_and_a_numpy_seed_are_accepted():
-    # Prepared splits may arrive read-only (for example memory-mapped) with seeds from NumPy.
+def test_read_only_arrays_and_numpy_integer_settings_are_accepted():
+    # Prepared splits may arrive read-only (for example memory-mapped) with settings from NumPy.
     train_x, train_y = _split(60, 6, seed=1)
     validation_x, validation_y = _split(40, 4, seed=2)
     for array in (train_x, train_y, validation_x, validation_y):
         array.setflags(write=False)
     model = build_model("mlp", N_FEATURES, dropout=0.0, seed=0)
-    config = TrainingConfig(seed=np.int64(3), max_epochs=1)
+    config = TrainingConfig(seed=np.int64(3), max_epochs=np.int64(1), batch_size=np.int64(512))
 
     train_model(model, config, train_x, train_y, validation_x, validation_y)
 
     assert predict_logits(model, validation_x).shape == (40,)
+    assert type(config.max_epochs) is int
+    assert type(config.batch_size) is int
 
 
 def _invalid_inputs():
@@ -532,7 +534,13 @@ def test_data_with_a_different_width_from_the_model_is_rejected():
         ({"learning_rate": 0.00005}, "learning_rate"),
         ({"max_epochs": 51}, "max_epochs"),
         ({"max_epochs": 0}, "max_epochs"),
+        ({"max_epochs": 2.0}, "max_epochs"),
+        ({"max_epochs": math.nan}, "max_epochs"),
+        ({"max_epochs": True}, "max_epochs"),
         ({"batch_size": 0}, "batch_size"),
+        ({"batch_size": 2.0}, "batch_size"),
+        ({"batch_size": math.nan}, "batch_size"),
+        ({"batch_size": True}, "batch_size"),
         ({"imbalance": "smote"}, "unknown imbalance option"),
         ({"seed": -1}, "seed"),
         ({"seed": 2**32}, "seed"),

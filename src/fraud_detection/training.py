@@ -37,6 +37,11 @@ MAX_LEARNING_RATE = 3e-3
 MAX_SEED = 2**32 - 1
 
 
+def _is_integer(value: object) -> bool:
+    # True is an Integral too, but a flag is never a count.
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
 @dataclass(frozen=True)
 class TrainingConfig:
     """Settings for one training run, checked against the ranges decision #8 approves."""
@@ -55,11 +60,7 @@ class TrainingConfig:
             raise ValueError(
                 f"unknown imbalance option {self.imbalance!r}; expected one of {IMBALANCE_OPTIONS}"
             )
-        if (
-            isinstance(self.seed, bool)
-            or not isinstance(self.seed, numbers.Integral)
-            or not 0 <= self.seed <= MAX_SEED
-        ):
+        if not (_is_integer(self.seed) and 0 <= self.seed <= MAX_SEED):
             raise ValueError(f"seed must be an integer from 0 to {MAX_SEED}, got {self.seed!r}")
         # PyTorch's generators refuse NumPy integers, so keep a plain int.
         object.__setattr__(self, "seed", int(self.seed))
@@ -68,10 +69,15 @@ class TrainingConfig:
                 f"learning_rate must be from {MIN_LEARNING_RATE} to {MAX_LEARNING_RATE}, "
                 f"got {self.learning_rate}"
             )
-        if not 1 <= self.max_epochs <= MAX_EPOCHS:
-            raise ValueError(f"max_epochs must be from 1 to {MAX_EPOCHS}, got {self.max_epochs}")
-        if self.batch_size < 1:
-            raise ValueError(f"batch_size must be 1 or more, got {self.batch_size}")
+        if not (_is_integer(self.max_epochs) and 1 <= self.max_epochs <= MAX_EPOCHS):
+            raise ValueError(
+                f"max_epochs must be an integer from 1 to {MAX_EPOCHS}, got {self.max_epochs!r}"
+            )
+        if not (_is_integer(self.batch_size) and self.batch_size >= 1):
+            raise ValueError(f"batch_size must be an integer of 1 or more, got {self.batch_size!r}")
+        # Plain ints, like the seed, so a NumPy count reaches loops and records as a Python int.
+        object.__setattr__(self, "max_epochs", int(self.max_epochs))
+        object.__setattr__(self, "batch_size", int(self.batch_size))
         if not (math.isfinite(self.weight_decay) and self.weight_decay >= 0):
             raise ValueError(f"weight_decay must be finite and 0 or more, got {self.weight_decay}")
         if not (math.isfinite(self.focal_gamma) and self.focal_gamma >= 0):
