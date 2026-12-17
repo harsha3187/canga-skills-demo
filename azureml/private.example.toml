@@ -6,7 +6,8 @@
 
 # The subscription to create the workspace in, chosen explicitly (a GUID).
 subscription_id = "<subscription GUID>"
-# A new resource group for this workspace only.
+# A new resource group for this workspace only. #18 creates it, and stops without creating
+# anything if a group with this name already exists (D-79); then choose an unused name.
 resource_group = "<new resource group name>"
 # The new workspace's name: 3 to 33 letters, digits, '-' or '_'.
 workspace_name = "<new workspace name>"

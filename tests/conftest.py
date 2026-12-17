@@ -22,6 +22,8 @@ from fraud_detection.synthetic import COLUMNS, make_transactions
 from fraud_detection.workspace.costs import PRICES_URL
 
 _CLAUSE_RE = re.compile(r"(\w+) eq '([^']*)'")
+# The live API writes its next-page links with the port, so the fake does too.
+NEXT_PAGE_URL = "https://prices.azure.com:443/api/retail/prices"
 
 
 def _item(service, region, product, sku, meter, unit, price, *, arm_sku="", tier=0.0, kind=None):
@@ -99,7 +101,7 @@ class FakePrices:
 
     def __call__(self, url):
         self.urls.append(url)
-        assert url.startswith(PRICES_URL + "?")
+        assert url.startswith((PRICES_URL + "?", NEXT_PAGE_URL + "?"))
         query = {key: values[0] for key, values in parse_qs(urlsplit(url).query).items()}
         assert query["currencyCode"] == "'USD'"
         clauses = _CLAUSE_RE.findall(query["$filter"])
@@ -113,7 +115,7 @@ class FakePrices:
         skip = int(query.get("$skip", "0"))
         next_link = None
         if skip + self.page_size < len(matches):
-            next_link = f"{PRICES_URL}?{urlencode({**query, '$skip': skip + self.page_size})}"
+            next_link = f"{NEXT_PAGE_URL}?{urlencode({**query, '$skip': skip + self.page_size})}"
         return {"Items": matches[skip : skip + self.page_size], "NextPageLink": next_link}
 
 

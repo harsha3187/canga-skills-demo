@@ -109,7 +109,9 @@ def test_committed_settings_load_with_the_quota_they_need(settings):
         ("idle_time_before_scale_down = 300", "idle_time_before_scale_down = 1800", "idle_time"),
         ("ssh_public_access_enabled = false", "ssh_public_access_enabled = true", "no public SSH"),
         ("max_run_minutes = 60", "max_run_minutes = 90", "max_run_minutes must be from 1 to 60"),
-        ("training_node_hours = 34", "training_node_hours = 35", "more than planned_runs"),
+        ("planned_runs = 34", "planned_runs = 35", "from 1 to 34 \\(Decision #9 caps the plan"),
+        ("training_node_hours = 34", "training_node_hours = 35", "at most 34 \\(Decision #9 caps"),
+        ("max_run_minutes = 60", "max_run_minutes = 30", "more than planned_runs"),
         ("training_node_hours = 34", "training_node_hours = nan", "finite number"),
         ("instance_count = 1", "instance_count = 2", "instance_count must be 1"),
         ("max_hours = 2", "max_hours = 3", "max_hours must be above 0 and at most 2"),
@@ -126,6 +128,18 @@ def test_committed_settings_load_with_the_quota_they_need(settings):
 def test_settings_outside_the_approved_limits_are_rejected(tmp_path, old, new, message):
     with pytest.raises(ConfigError, match=message):
         load_settings(_settings_with(tmp_path, old, new))
+
+
+def test_node_hours_below_what_the_runs_can_use_are_rejected(tmp_path):
+    path = _settings_with(tmp_path, "training_node_hours = 34", "training_node_hours = 1")
+
+    with pytest.raises(ConfigError) as info:
+        load_settings(path)
+
+    assert info.value.problems == [
+        "settings.jobs.training_node_hours is less than planned_runs x max_run_minutes / 60 (34.0),"
+        " so the estimate would price less training than the runs can use"
+    ]
 
 
 def test_template_must_be_filled_in(tmp_path, settings):
@@ -227,7 +241,12 @@ def test_rejected_region_is_explained_and_hosting_gaps_are_open_items(tmp_path, 
     assert choice.notes == ("eastus2: skipped, standardDSv3Family has 24 free cores, 32 needed",)
     assert len(choice.open_items) == 2
     assert "standardDSv2Family has 4 free cores in westus3, 8 needed" in choice.open_items[0]
-    assert "40 regional vCPUs are needed" in choice.open_items[1]
+    assert choice.open_items[1] == (
+        "hosting: 40 regional vCPUs are needed for the cluster and the endpoint together, 39 are"
+        " free. The cluster's 32 cores count against quota even at zero nodes, so scaling it down"
+        " frees nothing; request quota, or delete the cluster after training if that is approved,"
+        " then check the usages again (#28)"
+    )
 
 
 CHECKED = dt.date(2026, 1, 31)

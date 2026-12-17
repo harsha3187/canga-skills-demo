@@ -172,7 +172,9 @@ creates anything; #18 does that after approval.
 
 - `azureml/workspace.toml` is committed. It sets the region order, the CPU cluster (0 to 4 `Standard_D8s_v3`
   nodes), the job limits, the demo endpoint, the role grants and the cost allowances. The tool rejects values
-  outside the approved limits. For example, a GPU size fails, because a GPU needs separate approval.
+  outside the approved limits. For example, a GPU size fails, because a GPU needs separate approval, and so do
+  more than 34 planned runs or 34 training node-hours (Decision #9). `training_node_hours` must also equal
+  `planned_runs` × `max_run_minutes` / 60, so the estimate prices all the training the runs can use.
 - `.azureml/private.toml` is ignored by Git. It names the subscription, resource group and workspace, and holds
   the results of the read-only checks. For the scoring endpoint, it also names the endpoint and the people and
   apps approved to call it. Start from the template, then replace every `<...>` value:
@@ -213,24 +215,35 @@ DSv3 cores, it is skipped and the next region is tried.
   the future is also pending.
 - When every region is skipped, the answer is **stop**. Nothing else is tried instead, such as a GPU or a smaller
   size.
-- Gaps for the endpoint (8 DSv2 cores with Azure ML's upgrade reserve, and 40 regional cores while the cluster is
-  full) don't block the choice. They are printed as open items for #28.
+- Gaps for the endpoint (8 DSv2 cores with Azure ML's upgrade reserve, and 40 regional cores for the cluster and
+  the endpoint together) don't block the choice. They are printed as open items for #28. The cluster's 32 cores
+  count against quota even when it has scaled to zero nodes, so scaling down frees nothing. To close a regional
+  gap, request quota, or delete the cluster after training if that is approved, then check the usages again.
 
 ### The read-only checks, for #18
 
-Run these for each candidate region and record the results in `[checks.<region>]`. Free cores are the limit
-minus the current value in the usages output. Each table also records `target`, which `validate` prints for each
-candidate region, such as `checks target for eastus2: 3f2a…`. It changes when the subscription, resource group,
-workspace name or committed settings change. For example, if you rename the resource group after recording the
-checks, the region is pending again until you run the checks again and record the new target.
+Run these for each candidate region, from the repo root, and record the results in `[checks.<region>]`. Set
+`REGION` to the region whose table you are filling in, such as `eastus2`, or `westus3` for a fallback; both URLs
+use it. `SUBSCRIPTION_ID` comes from `.azureml/private.toml`, so the checks run in the subscription that
+`validate` hashed. If it comes out empty, for example because the file is missing, `${SUBSCRIPTION_ID:?}` stops
+each command instead of letting the Azure CLI use its default subscription.
+
+Free cores are the limit minus the current value in the usages output. Each table also records `target`, which
+`validate` prints for each candidate region, such as `checks target for eastus2: 3f2a…`. It changes when the
+subscription, resource group, workspace name or committed settings change. For example, if you rename the
+resource group after recording the checks, the region is pending again until you run the checks again and record
+the new target.
 
 ```sh
-az account show --subscription "$SUBSCRIPTION_ID" --query "{name:name, state:state}"
-az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/usages?api-version=2025-04-01"
-az rest --method get --url "https://management.azure.com/subscriptions/$SUBSCRIPTION_ID/providers/Microsoft.MachineLearningServices/locations/eastus2/vmSizes?api-version=2025-04-01"
-az policy assignment list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, overrides:overrides, selectors:resourceSelectors, notScopes:notScopes}"
-az policy exemption list --subscription "$SUBSCRIPTION_ID" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn, selectors:resourceSelectors}"
-az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
+private_value() { .tools/bin/uv run --no-sync python -I -c 'import sys, tomllib; print(tomllib.load(open(".azureml/private.toml", "rb"))[sys.argv[1]])' "$1"; }
+SUBSCRIPTION_ID="$(private_value subscription_id)"
+REGION=eastus2
+az account show --subscription "${SUBSCRIPTION_ID:?}" --query "{name:name, state:state}"
+az rest --method get --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID:?}/providers/Microsoft.MachineLearningServices/locations/${REGION:?}/usages?api-version=2025-04-01"
+az rest --method get --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID:?}/providers/Microsoft.MachineLearningServices/locations/${REGION:?}/vmSizes?api-version=2025-04-01"
+az policy assignment list --subscription "${SUBSCRIPTION_ID:?}" --disable-scope-strict-match --query "[].{id:id, name:displayName, scope:scope, definition:policyDefinitionId, enforcement:enforcementMode, parameters:parameters, overrides:overrides, selectors:resourceSelectors, notScopes:notScopes}"
+az policy exemption list --subscription "${SUBSCRIPTION_ID:?}" --disable-scope-strict-match --query "[].{id:id, assignment:policyAssignmentId, policies:policyDefinitionReferenceIds, category:exemptionCategory, expires:expiresOn, selectors:resourceSelectors}"
+az rest --method get --url "https://management.azure.com${DEFINITION_ID:?}?api-version=2023-04-01" --query "properties.{name:displayName, rule:policyRule, policies:policyDefinitions, parameters:parameters}"
 ```
 
 | Field | Where it comes from |
@@ -241,18 +254,24 @@ az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-versi
 | `regional_cores_free` | "Total Cluster Dedicated Regional vCPUs" in the usages output |
 | `hosting_family_cores_free` | "Standard DSv2 Family Cluster Dedicated vCPUs" in the usages output |
 | `size_supported` | `Standard_D8s_v3` is listed in the vmSizes output |
-| `policy_permitted` | No enforced assignment denies the region, the tags the plan sets, or a resource the plan creates. See below. |
+| `policy_permitted` | No enforced assignment denies the region, the tags the plan sets, or a resource the plan creates, the resource group included. See below. |
 
 To set `policy_permitted`, read each assignment's definition with the last command, setting `DEFINITION_ID` to
-its `definition`. An initiative lists its policies under `policies`; read each of those too. The effect is often a
-parameter, so read the assignment's `parameters` as well, and its `overrides`, which can turn any effect into
-deny. Look for deny effects on:
+its `definition`. `az rest` has no `--subscription`: it signs in for the subscription in the URL, or for the CLI's
+current subscription when the definition sits in a management group. If that lookup fails, run
+`az account set --subscription "${SUBSCRIPTION_ID:?}"` and try again. An initiative lists its policies under
+`policies`; read each of those too. The effect is often a parameter, so read the assignment's `parameters` as
+well, and its `overrides`, which can turn any effect into deny. Look for deny effects on:
 
 - locations. For example, an "Allowed locations" assignment whose list doesn't include `eastus2` blocks East US 2.
-- tags, such as a required tag the plan doesn't set.
-- the resources the workspace creates: the workspace, its storage account, key vault, container registry,
-  Application Insights and Log Analytics workspace, and the compute cluster.
+  "Allowed locations for resource groups" blocks the group itself the same way.
+- tags, such as a required tag the plan doesn't set. The plan sets no tags on the resource group, so a policy that
+  requires a tag on resource groups blocks it.
+- the resources the plan creates: the resource group itself, the workspace, its storage account, key vault,
+  container registry, Application Insights and Log Analytics workspace, and the compute cluster.
 - the container registry's admin user, which Azure ML may turn on.
+
+A `policy_permitted` recorded before the resource group was on this list doesn't cover the group; check again.
 
 An assignment applies only when its `scope` is the subscription (`/subscriptions/<the subscription>`) or a
 management group above it; `--disable-scope-strict-match` also lists assignments on other resource groups, which
@@ -281,12 +300,34 @@ not a promise: a region can still run out of nodes, so #18 checks again just bef
 
 ### Applying the files, for #18
 
-After approval, #18 applies the rendered files with the values from `target.json`, so they go to the subscription
-that was checked. The workspace name comes from `workspace.yml`:
+After approval, #18 creates the resource group, then applies the rendered files, all with the values from
+`target.json`, so everything goes to the subscription that was checked. The resource group must be new: the block
+stops, creating nothing, unless `az group exists` works and prints `false`. Right after creating the group, it
+stops again unless the group holds no resources (D-82). Each step runs only if the one before it worked. The group
+gets no tags. The names go in as `--name=...` so a group name that starts with `-` isn't read as an option.
+
+The two checks lower the risk of using someone else's group but can't remove it. `az group create` also succeeds
+on a group that already exists, so the block can't tell its own new group from an empty one someone else made a
+moment earlier. So only one person runs the block for a given name, once, and nobody else provisions that name
+meanwhile (D-83). Anyone who can write to the subscription could also add to the group later.
 
 ```sh
-az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP"
-az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+target_value() { .tools/bin/uv run --no-sync python -I -c 'import json, sys; print(json.load(open(".azureml/rendered/target.json", "rb"))[sys.argv[1]])' "$1"; }
+if SUBSCRIPTION_ID="$(target_value subscription_id)" && RESOURCE_GROUP="$(target_value resource_group)" &&
+  WORKSPACE_NAME="$(target_value workspace_name)" && LOCATION="$(target_value location)" &&
+  GROUP_EXISTS="$(az group exists --name="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --output json)" &&
+  [ "$GROUP_EXISTS" = false ]; then
+  if az group create --name="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" &&
+    GROUP_RESOURCES="$(az resource list --resource-group="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --query "length(@)" --output tsv)" &&
+    [ "$GROUP_RESOURCES" = 0 ]; then
+    az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" &&
+      az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+  else
+    echo "stop: creating the group failed, or it holds resources this run didn't create. The workspace wasn't created; ask the group's owner." >&2
+  fi
+else
+  echo "stop: target.json couldn't be read, the resource group exists, or az group exists failed. Nothing was created." >&2
+fi
 ```
 
 Before that, #18 checks that `workspace.yml`, `compute.yml` and `target.json` show the same fingerprint as the
@@ -297,7 +338,11 @@ again.
 
 `workspace.yml` sets `allow_roleassignment_on_rg: true`. It's Azure ML's default, written out so it's approved on
 purpose (D-17): the workspace's managed identity gets the Azure AI Administrator role on its own resource group.
-That's one reason the resource group holds this workspace only.
+That's one reason the resource group holds this workspace only, and why #18 stops if the group already exists
+(D-79): the role would reach whatever else is in it. Choose an unused name in the private file. A new name changes
+the checks' target and the fingerprint, so run the read-only checks, `validate`, `render`, `estimate` and the
+approval again. If the group was left by an earlier attempt that failed, ask its owner before reusing or deleting
+it.
 
 ### Who can call the scoring endpoint, for #28
 

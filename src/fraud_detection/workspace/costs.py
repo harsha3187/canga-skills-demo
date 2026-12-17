@@ -16,11 +16,12 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fraud_detection.workspace.config import Settings
 
 PRICES_URL = "https://prices.azure.com/api/retail/prices"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 MAX_PAGES = 20
 MAX_BYTES = 5_000_000
 TIMEOUT_SECONDS = 30
@@ -116,9 +117,38 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _within_api(url: object) -> bool:
+    """Whether url is PRICES_URL itself, with any query: same scheme, host, port and path.
+
+    The parts are compared after parsing, because the API's next-page links add ":443". A user
+    name, a "#", spaces or control characters are refused too, since urllib could read such a
+    link differently from this check.
+    """
+    if not isinstance(url, str) or not url.isascii() or not url.isprintable():
+        return False
+    if " " in url or "#" in url:
+        return False
+    try:
+        api, link = urlsplit(PRICES_URL), urlsplit(url)
+        api_port, link_port = (
+            _DEFAULT_PORTS.get(part.scheme) if part.port is None else part.port
+            for part in (api, link)
+        )
+    except ValueError:
+        return False
+    return (
+        link.scheme == api.scheme
+        and link.hostname == api.hostname
+        and link.username is None
+        and link.password is None
+        and link_port == api_port
+        and link.path == api.path
+    )
+
+
 def fetch_json(url: str) -> Any:
     """GET one page from the price API, without redirects and with a size cap."""
-    if not url.startswith(PRICES_URL + "?"):
+    if not _within_api(url):
         raise PriceError("refusing a URL outside the Azure Retail Prices API")
     request = urllib.request.Request(
         url, headers={"Accept": "application/json", "User-Agent": "fraud-detection-estimate"}
@@ -141,7 +171,7 @@ def fetch_json(url: str) -> Any:
 
 
 def fetch_items(url: str, fetch: FetchJson) -> list[dict[str, Any]]:
-    """Follow NextPageLink within the price API, up to MAX_PAGES pages."""
+    """Follow NextPageLink within the price API, up to MAX_PAGES pages, until it is null."""
     items: list[dict[str, Any]] = []
     for _ in range(MAX_PAGES):
         page = fetch(url)
@@ -151,9 +181,9 @@ def fetch_items(url: str, fetch: FetchJson) -> list[dict[str, Any]]:
             raise PriceError("the price API returned an item that is not an object")
         items.extend(page["Items"])
         next_url = page.get("NextPageLink")
-        if not next_url:
+        if next_url is None:
             return items
-        if not isinstance(next_url, str) or not next_url.startswith(PRICES_URL + "?"):
+        if not _within_api(next_url):
             raise PriceError("the price API linked to a next page outside itself")
         url = next_url
     raise PriceError(f"the price API returned more than {MAX_PAGES} pages")

@@ -92,13 +92,37 @@ def test_pages_are_followed_within_the_api(settings, catalog, make_prices):
 
     assert unit_price(_line(settings, "Training"), "USD", fake) == 1.0
     assert len(fake.urls) == 4
+    assert [urlsplit(url).netloc for url in fake.urls[1:]] == ["prices.azure.com:443"] * 3
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://example.com/api/retail/prices?x=1",
+        "https://prices.azure.com/api/retail/prices/../other?x=1",
+        "https://prices.azure.com:443/api/retail/prices/../other?x=1",
+        "http://prices.azure.com/api/retail/prices?x=1",
+        "https://prices.azure.com:8443/api/retail/prices?x=1",
+        "https://prices.azure.com:0/api/retail/prices?x=1",
+        "https://prices.azure.com:443:80/api/retail/prices?x=1",
+        "https://prices.azure.com.example.com/api/retail/prices?x=1",
+        "https://user@prices.azure.com/api/retail/prices?x=1",
+        "https://[prices.azure.com]/api/retail/prices?x=1",
+        "https://prices.azure.com/api/retail/prices?x=1#top",
+        "https://prices.azure.com/api/retail/prices?x=1#",
+        "https://prices.azure.com/api/retail/prices?x=1\r\nHost: example.com",
+        "",
+        False,
+    ],
+)
+def test_next_page_links_outside_the_api_are_refused(link):
+    with pytest.raises(PriceError, match="linked to a next page outside itself"):
+        fetch_items(costs.PRICES_URL + "?a=1", lambda url: {"Items": [], "NextPageLink": link})
 
 
 @pytest.mark.parametrize(
     ("page", "message"),
     [
-        ({"Items": [], "NextPageLink": "https://example.com/api/retail/prices?x=1"}, "outside"),
-        ({"Items": [], "NextPageLink": costs.PRICES_URL + "/../other?x=1"}, "outside"),
         ({"Items": {}}, "without an Items list"),
         ({"Items": ["D8s v3"]}, "not an object"),
         (["Items"], "without an Items list"),
