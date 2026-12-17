@@ -1,4 +1,5 @@
-"""Command line: `python -m fraud_detection.workspace validate | render | estimate | endpoint`.
+"""Command line: `python -m fraud_detection.workspace validate | render | estimate | endpoint |
+deployment`.
 
 None of the commands signs in to Azure or changes anything there. `estimate` reads public list
 prices over HTTPS. Output says that private values are set, never what they are.
@@ -30,7 +31,10 @@ from fraud_detection.workspace.config import (
     training_cores_needed,
 )
 from fraud_detection.workspace.render import (
+    DEFAULT_MODEL_PATH,
     fingerprint,
+    read_model,
+    render_deployment,
     render_endpoint,
     render_specs,
     write_specs,
@@ -47,7 +51,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fraud_detection.workspace",
         description="Check, render and price the Azure ML workspace configuration (#17), and"
-        " render the scoring endpoint (#27). Nothing here signs in to Azure or changes it.",
+        " render the scoring endpoint (#27) and its deployment (#81). Nothing here signs in to"
+        " Azure or changes it.",
     )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -94,6 +99,23 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         default=RENDER_DIR,
         help=f"Git-ignored output folder (default {RENDER_DIR})",
+    )
+    deployment = commands.add_parser(
+        "deployment",
+        parents=[common],
+        help="write the online deployment that serves one registered model version",
+    )
+    deployment.add_argument(
+        "--model",
+        type=Path,
+        default=DEFAULT_MODEL_PATH,
+        help=f"Git-ignored output of az ml model show (default {DEFAULT_MODEL_PATH})",
+    )
+    deployment.add_argument(
+        "--out",
+        type=Path,
+        default=RENDER_DIR,
+        help=f"Git-ignored output folder inside this checkout (default {RENDER_DIR})",
     )
     return parser
 
@@ -179,6 +201,30 @@ def _endpoint(args: argparse.Namespace) -> int:
     return 0
 
 
+def _deployment(args: argparse.Namespace) -> int:
+    # Imported here: the driver loads PyTorch, which the other commands don't need.
+    from fraud_detection.pipelines import driver
+
+    settings = load_settings(args.settings)
+    private = load_private(args.private, settings)
+    model = read_model(args.model)
+    try:
+        commit = driver.clean_commit()
+    except driver.DriverRefused as error:
+        raise ConfigError([str(error)]) from None
+    paths = write_specs(render_deployment(settings, private, model, args.out, commit), args.out)
+    names = ", ".join(path.name for path in paths)
+    print(
+        f"rendered {names} for model {model.name} version {model.version}"
+        f" (deployment fraud-v{model.version}, commit {commit[:12]}) in {args.out}"
+    )
+    print(
+        "Create it in #28 from this checkout, right after rendering; the README gives the order"
+        " and the checks."
+    )
+    return 0
+
+
 def _estimate(args: argparse.Namespace, fetch: costs.FetchJson) -> int:
     settings, private, choice = _load(args)
     if args.what_if and args.region is None:
@@ -213,6 +259,8 @@ def main(argv: Sequence[str] | None = None, fetch_json: costs.FetchJson | None =
             return _render(args)
         if args.command == "endpoint":
             return _endpoint(args)
+        if args.command == "deployment":
+            return _deployment(args)
         return _estimate(args, fetch_json or costs.fetch_json)
     except ConfigError as error:
         for problem in error.problems:

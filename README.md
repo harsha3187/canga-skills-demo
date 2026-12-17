@@ -199,6 +199,7 @@ PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace v
 PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace render
 PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace estimate
 PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace endpoint
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace deployment
 ```
 
 | Command | What it does |
@@ -207,6 +208,7 @@ PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace e
 | `render` | Writes `workspace.yml`, `compute.yml` and `target.json` to `.azureml/rendered/`, for the chosen region only. |
 | `estimate` | Prices the plan with public list prices. `--region westus3 --what-if` prices another region as a what-if. |
 | `endpoint` | Writes `endpoint.yml`, `scorer_role.json` and `caller_grants.json` to `.azureml/rendered/`, for #28. See below. |
+| `deployment` | Writes `deployment.yml` to `.azureml/rendered/`: the deployment that serves one registered model version, for #28. See [Render the deployment](#render-the-deployment). |
 
 The tool refuses a private file or an output folder that Git could commit, such as a copy at the repo root.
 
@@ -892,7 +894,8 @@ one version and its SHA-256, and allows wheels only, so a job can't install anyt
 their own environments, `components/data/environment.yml` and `components/split/environment.yml`, so their
 `environment_sha256` tag is the digest of their own file. To change a pin, edit
 `components/train/requirements.in`, run the command at the top of `environment.yml`, and change both files in one
-reviewed pull request.
+reviewed pull request. The endpoint has its own file too, `components/serve/environment.yml`, pinned the same way;
+see [The serving environment](#the-serving-environment).
 
 ## Score a payment
 
@@ -970,20 +973,137 @@ For example, a valid payment sent with a `Content-Length` 32 bytes larger than i
 
 On a managed online endpoint, Azure ML turns every answer other than 200 into 424, and puts the script's status
 in the `ms-azureml-model-error-statuscode` header (D-74). For example, a payment with `Class` gets 424, with
-`ms-azureml-model-error-statuscode: 400`. Any answer other than 200 still means the payment was not scored, so the
-caller's rule stays the same. #28 checks this on the live endpoint, including whether the JSON reason reaches the
-caller. The owner's approval of the 424 is pending on #56.
+`ms-azureml-model-error-statuscode: 400`. The owner approved this (D-94, #56 item 8): callers accept the 424,
+read the script's status from that header, and send every payment that didn't get 200 to review, as before. #28
+checks this on the live endpoint, including whether the JSON reason reaches the caller.
 
-The bundle doesn't name its replay plan, so `init()` only checks that `replay_plan_id` is well formed (D-73).
-#28 calls `check_replay_plan` with the registered tags before it sends any case, so a wrong plan ID stops the
-replay. Whether the endpoint should also check the plan ID when it starts is the owner's choice, pending on #56.
+The bundle doesn't name its replay plan, so `init()` only checks that `replay_plan_id` is well formed (D-73). The
+owner approved this too (D-94, #56 item 7): the endpoint checks the tags' format when it starts, and #28 calls
+`check_replay_plan` with the registered tags before it sends any case, so a wrong plan ID stops the replay.
 
-The endpoint needs its own environment, not `components/train/environment.yml`, because
-`azureml-inference-server-http` 1.6.1 pins `pydantic~=2.12.0` and the training environment pins 2.14.4. It holds
-the inference server, PyTorch and NumPy. #81 renders the deployment and pins that environment. To try the script
-on your machine, install those in a separate virtual environment, set `FRAUD_MODEL_TAGS` and `AML_APP_ROOT=src`,
-and run `azmlinfsrv --entry_script src/score.py --model_dir <folder that holds bundle/> --port 5001`. Then `POST`
-a payment to `http://127.0.0.1:5001/score`.
+### The serving environment
+
+The endpoint can't use `components/train/environment.yml`, because `azureml-inference-server-http` 1.6.1 pins
+`pydantic~=2.12.0` and the training environment pins 2.14.4. So it has its own file,
+`components/serve/environment.yml` (D-97). It holds the inference server, NumPy 2.5.5 and the same CPU PyTorch
+2.15.0 wheel as training, plus every package they need. Each one is pinned to one version and its SHA-256, and
+only wheels are allowed, as in training. It runs on the jobs' image, `graph.JOB_IMAGE`. A test checks that its
+NumPy and PyTorch lines are the same as training's, so the endpoint gives the same scores the test evaluation
+recorded. To change a pin, edit `components/serve/requirements.in`, run the command at the top of
+`environment.yml`, and change both files in one reviewed pull request.
+
+#81 installed these pins and served a synthetic bundle with them on a local machine. That shows the packages work
+together. Building the image in Azure ML and starting the deployment are checked by #28.
+
+### Render the deployment
+
+`deployment` writes `.azureml/rendered/deployment.yml`, the spec for `az ml online-deployment create`. It reads two
+Git-ignored files: the private file, which must name the endpoint, and `.azureml/model.json`, the registered
+version as `az ml model show` reports it (D-96). Save the model file first. This example saves version 3, with
+`SUBSCRIPTION_ID`, `RESOURCE_GROUP` and `WORKSPACE_NAME` set from `target.json` as in
+[Applying the files](#applying-the-files-for-18):
+
+```sh
+(umask 077; az ml model show --name fraud-detection --version 3 --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --query "{id: id, name: name, version: version, tags: tags}" --output json > .azureml/model.json)
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace deployment
+```
+
+For version 3 the deployment is called `fraud-v3`. It runs `src/score.py` on the approved hosting, one
+`Standard_DS3_v2`, and sets `FRAUD_MODEL_TAGS` to the version's 12 tags. `deployment` writes nothing and stops
+with an `error:` line when:
+
+- the model file isn't Git-ignored, is larger than 64 KiB, repeats a key, or isn't a version of `fraud-detection`
+  in the private file's workspace. For example, a file saved from another workspace gives
+  `model file: id is not version 3 of fraud-detection in this workspace`;
+- its tags would stop `init()`, by the same checks listed above for `FRAUD_MODEL_TAGS`. So a spec that renders is
+  one the endpoint can start with, unless a tag differs from the bundle, which only the bundle can tell;
+- `src/` or `components/` differ from the last commit, or `src/` holds a file that Git ignores (D-99). `create`
+  uploads `src/` from your checkout, so this keeps uncommitted code and local files such as keys from going up.
+  The commit goes in the deployment's `code_commit` tag;
+- `--out` is outside this checkout, or inside a Git repository nested in it (D-100). The spec names `src/` and
+  the conda file by paths relative to itself, and Azure ML reads them only inside the spec's own Git repository.
+
+Render right before you create, from the reviewed checkout, and don't change `src/` in between. The commands
+below join each render and its `create` with `&&`, so a refused render never creates from an older spec left in
+the folder.
+
+### Create it, for #28
+
+#28 creates the deployment in two steps, with one replica and no traffic until the checks pass (D-98). The
+examples use version 3, the variables from above, and `ENDPOINT_NAME` set to the private file's `endpoint_name`.
+
+1. The wrong-tag check, alone. Copy the model file with a wrong threshold, render it into its own folder, and
+   create it under a new name for each try, such as `tagcheck-1797541000`. It must fail to start, with the
+   refusal in its log. Then delete it:
+
+   ```sh
+   PROBE_NAME="tagcheck-$(date +%s)"
+   (umask 077; .tools/bin/uv run --no-sync python -I -c 'import json; m = json.load(open(".azureml/model.json")); t = m["tags"]; t["threshold"] = "0.5" if t["threshold"] == "0.25" else "0.25"; json.dump(m, open(".azureml/wrong-tag-model.json", "w"))') &&
+     PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace deployment --model .azureml/wrong-tag-model.json --out .azureml/rendered/wrong-tag &&
+     { az ml online-deployment create --file .azureml/rendered/wrong-tag/deployment.yml --name "$PROBE_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --output none; true; } &&
+     test "$(az ml online-deployment show --name "$PROBE_NAME" --endpoint-name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --query provisioning_state --output tsv)" = Failed &&
+     az ml online-deployment get-logs --name "$PROBE_NAME" --endpoint-name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --lines 200 | grep -F "the bundle differs from its tags: threshold"
+   az ml online-deployment delete --name "$PROBE_NAME" --endpoint-name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --yes
+   ```
+
+   `create` must end with the deployment `Failed`; the `true` lets the check go on, and `test` makes sure it was
+   this try's deployment that failed. `grep` must print the refusal line, and `delete` must succeed. The new
+   name means a retry never reads an older try's log, and `delete` can only remove this try's deployment, never
+   `fraud-v3`. If `deployment` refuses, nothing is created, so `delete` reports it isn't found: fix what
+   `deployment` names and run the block again. If `test` or `grep` fails, stop and find out why before step 2:
+   a deployment that started means the endpoint isn't checking its tags. If `delete` fails, run it again with
+   the same `PROBE_NAME`. Go on to step 2 only after `grep` printed the line and `delete` succeeded.
+2. The real deployment, still with no traffic. Render it and create it:
+
+   ```sh
+   PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.workspace deployment &&
+     az ml online-deployment create --file .azureml/rendered/deployment.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --output none
+   ```
+
+   Then send it one synthetic payment, with every field 0. The `azureml-model-deployment` header sends it to
+   `fraud-v3` even though it has no traffic. The token goes to curl on standard input, so it never appears in a
+   command line or the shell history. Never run curl with `-v`, which prints it:
+
+   ```sh
+   SCORING_URI="$(az ml online-endpoint show --name "$ENDPOINT_NAME" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --query scoring_uri --output tsv)"
+   .tools/bin/uv run --no-sync python -I -c 'import json; print(json.dumps({"transaction_id": "synthetic-1", "Time": 0, **{f"V{i}": 0 for i in range(1, 29)}, "Amount": 0}))' > .azureml/payment.json
+   { printf 'Authorization: Bearer '; az account get-access-token --resource https://ml.azure.com --query accessToken --output tsv; } |
+     curl -sS -D - -H @- -H "Content-Type: application/json" -H "azureml-model-deployment: fraud-v3" --data-binary @.azureml/payment.json "$SCORING_URI"
+   ```
+
+   It must answer 200, with the registered `model_version`. Then send the same payment with `"Class": 0` added.
+   It must answer 424 with `ms-azureml-model-error-statuscode: 400`. Note whether the body still holds
+   `{"error": "Class is not accepted"}`. In #28, record only the statuses, those header values and the refusal
+   lines, never the token, the scoring URI or an ID.
+3. Only then give it the traffic, and run the replay:
+
+   ```sh
+   az ml online-endpoint update --name "$ENDPOINT_NAME" --traffic "fraud-v3=100" --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME" --output none
+   ```
+
+### Try it on your machine
+
+`pytest tests/test_serving.py` runs `src/score.py` on a synthetic bundle, with the inference server faked. It needs
+no server and no network.
+
+To run the real inference server, install `azureml-inference-server-http==1.6.1`, `numpy==2.5.5` and the CPU
+build of `torch==2.15.0` in a separate virtual environment. Be careful where it listens: `azmlinfsrv` 1.6.1
+listens on every network interface (`0.0.0.0`), even though its start-up message says `127.0.0.1` (#86). So other
+machines on your network can send it payments. Serve only a synthetic bundle, never a downloaded registered model,
+and keep the port on your own machine.
+
+The server needs a synthetic bundle that `init()` accepts, and no command makes one yet: the tests train for 2
+epochs to stay fast, and `init()` refuses their bundle with `the bundle is not a valid frozen winner`, because a
+real winner trains for 50. Once you have one, set `MODEL_DIR` to the folder that holds its `bundle/`, and `TAGS`
+to its 12 tags as one JSON object. Then start the same app with gunicorn on `127.0.0.1`:
+
+```sh
+AZUREML_ENTRY_SCRIPT="$PWD/src/score.py" AZUREML_MODEL_DIR="$MODEL_DIR" FRAUD_MODEL_TAGS="$TAGS" \
+  gunicorn -b 127.0.0.1:5001 azureml_inference_server_http.server.entry:app
+```
+
+Or run the server in a container that publishes the port to your machine only, with `-p 127.0.0.1:5001:5001`.
+Then `POST` a payment to `http://127.0.0.1:5001/score`.
 
 ## Tune the loop
 

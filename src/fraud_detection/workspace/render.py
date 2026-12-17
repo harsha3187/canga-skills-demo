@@ -3,7 +3,8 @@
 The files are JSON, which is also valid YAML, so `az ml workspace create --file` and
 `az ml compute create --file` read them as they are. They name private resources, so they are
 written only to Git-ignored paths and never committed. `render_endpoint` does the same for the
-scoring endpoint, its score-only role and the callers' grants, for #28.
+scoring endpoint, its score-only role and the callers' grants, for #28. `render_deployment` writes
+the online deployment that serves one registered model version on that endpoint (#81).
 """
 
 from __future__ import annotations
@@ -11,9 +12,10 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import stat
-from collections.abc import Iterable
-from dataclasses import asdict
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,54 @@ from fraud_detection.workspace.costs import plan_lines
 WORKSPACE_SCHEMA = "https://azuremlschemas.azureedge.net/latest/workspace.schema.json"
 COMPUTE_SCHEMA = "https://azuremlschemas.azureedge.net/latest/amlCompute.schema.json"
 ENDPOINT_SCHEMA = "https://azuremlschemas.azureedge.net/latest/managedOnlineEndpoint.schema.json"
+DEPLOYMENT_SCHEMA = (
+    "https://azuremlschemas.azureedge.net/latest/managedOnlineDeployment.schema.json"
+)
+DEFAULT_MODEL_PATH = Path(".azureml/model.json")
+MAX_MODEL_FILE_BYTES = 65536
+# A registered version is a whole number from 1; the deployment is named after it, as fraud-v3.
+_VERSION_RE = re.compile(r"[1-9][0-9]{0,9}")
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+
+
+@dataclass(frozen=True)
+class RegisteredModel:
+    """One registered version of the model, as `az ml model show` reports it (see `read_model`).
+
+    `resource_id` is its Azure resource ID, for example `/subscriptions/<id>/resourceGroups/<rg>/
+    providers/Microsoft.MachineLearningServices/workspaces/<ws>/models/fraud-detection/versions/3`.
+    """
+
+    resource_id: str
+    name: str
+    version: str
+    tags: dict[str, str]
+
+
+def _names(keys: list[str]) -> str:
+    """Keys for a message, escaped and cut short, so an odd key can't break or flood the output."""
+    shown = [ascii(key)[:40] for key in keys[:5]]
+    return ", ".join(shown) + (f" and {len(keys) - 5} more" if len(keys) > 5 else "")
+
+
+def _checked_tags(tags: Mapping[Any, object]) -> tuple[dict[str, str], list[str]]:
+    """The 12 served tags, and the problems `init()` would refuse them for, naming keys only.
+
+    For example, an extra tag `x` gives `model file: tags other than the 12 served ones: 'x'`.
+    """
+    from fraud_detection.serving import SERVED_TAGS, ServingRefused, served_tags
+
+    extra = sorted((key for key in tags if key not in SERVED_TAGS), key=str)
+    problems = []
+    if extra:
+        problems.append(
+            f"model file: tags other than the {len(SERVED_TAGS)} served ones: {_names(extra)}"
+        )
+    try:
+        checked = served_tags({key: value for key, value in tags.items() if key in SERVED_TAGS})
+    except ServingRefused as error:
+        return {}, [*problems, f"model file: {error}"]
+    return checked, problems
 
 
 def _spec_bodies(
@@ -206,6 +256,174 @@ def render_endpoint(settings: Settings, private: PrivateConfig) -> dict[str, str
         "scorer_role.json": json.dumps(role, indent=2) + "\n",
         "caller_grants.json": json.dumps(grants, indent=2) + "\n",
     }
+
+
+def read_model(path: Path = DEFAULT_MODEL_PATH) -> RegisteredModel:
+    """The registered version that #28 saved with `az ml model show` (see the README).
+
+    The file is one JSON object with the version's `id`, `name`, `version` and `tags`, for example
+    `{"id": "azureml:/subscriptions/…/models/fraud-detection/versions/3", "name": "fraud-detection",
+    "version": "3", "tags": {"threshold": "-0.05", …}}`. The `azureml:` that `az ml` puts before the
+    ID is dropped. Other keys are ignored. It must be Git-ignored, because the ID names the
+    subscription. The tags must pass the same check the endpoint's `init()` runs. A refusal names a
+    key, never a value.
+    """
+    # Imported here: serving loads PyTorch, and the driver imports this module.
+    from fraud_detection.pipelines.driver import MODEL_NAME
+    from fraud_detection.scoring import _loads, _Unreadable
+
+    ensure_git_ignored(path, "model file")
+    try:
+        # Non-blocking, so a FIFO at the path is refused below instead of waiting for a writer.
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(descriptor, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ConfigError([f"model file: {path} is not a regular file"])
+            raw = handle.read(MAX_MODEL_FILE_BYTES + 1)
+    except FileNotFoundError:
+        raise ConfigError(
+            [f"model file: {path} does not exist; save it with az ml model show (see the README)"]
+        ) from None
+    except OSError as error:
+        raise ConfigError([f"model file: {path} could not be read ({error.strerror})"]) from None
+    try:
+        data = _loads(raw, MAX_MODEL_FILE_BYTES, "model file", parse_float=float, parse_int=int)
+    except _Unreadable as error:
+        raise ConfigError([str(error)]) from None
+    if not isinstance(data, dict):
+        raise ConfigError(["model file: must be a JSON object with id, name, version and tags"])
+    problems = []
+    resource_id, name, version, tags = (data.get(key) for key in ("id", "name", "version", "tags"))
+    if isinstance(resource_id, str):
+        resource_id = resource_id.removeprefix("azureml:")
+    if not isinstance(resource_id, str) or not resource_id:
+        problems.append("model file: id must be the version's Azure resource ID")
+    if name != MODEL_NAME:
+        problems.append(f"model file: name must be {MODEL_NAME}")
+    if isinstance(version, int) and not isinstance(version, bool):
+        version = str(version)
+    if not isinstance(version, str) or not _VERSION_RE.fullmatch(version):
+        problems.append('model file: version must be a whole number from 1, such as "3"')
+    if not isinstance(tags, Mapping):
+        problems.append("model file: tags must be an object of the 12 served tags")
+    else:
+        tags, tag_problems = _checked_tags(tags)
+        problems += tag_problems
+    if problems:
+        raise ConfigError(problems)
+    return RegisteredModel(resource_id=resource_id, name=name, version=version, tags=tags)
+
+
+def model_version_id(private: PrivateConfig, version: str) -> str:
+    """The Azure resource ID that version of the model has in the private file's workspace."""
+    from fraud_detection.pipelines.driver import MODEL_NAME
+
+    return (
+        f"{_resource_group_scope(private)}/providers/Microsoft.MachineLearningServices"
+        f"/workspaces/{private.workspace_name}/models/{MODEL_NAME}/versions/{version}"
+    )
+
+
+def render_deployment(
+    settings: Settings,
+    private: PrivateConfig,
+    model: RegisteredModel,
+    out_dir: Path,
+    commit: str,
+) -> dict[str, str]:
+    """Return file name to text for deployment.yml, the `az ml online-deployment create` spec.
+
+    The deployment, `fraud-v<version>` on the private file's endpoint, runs `src/score.py` with the
+    approved hosting, in the jobs' pinned image with `components/serve/environment.yml`. It sets
+    `FRAUD_MODEL_TAGS` to the version's 12 tags as one JSON object, and the text is checked with the
+    same `served_tags` call `init()` makes, so a spec that renders is one the endpoint can start
+    with. `code` and `conda_file` are relative to out_dir, which must be inside this checkout and
+    not in a Git repository nested in it: Azure ML reads local paths only in the spec's own Git
+    repository. commit is the reviewed commit of `src/` (`driver.clean_commit`); it goes in the
+    deployment's `code_commit` tag.
+    """
+    from fraud_detection.pipelines.driver import MODEL_NAME
+    from fraud_detection.pipelines.graph import (
+        JOB_IMAGE,
+        ROOT,
+        SERVE_ENVIRONMENT_FILE,
+        environment_sha256,
+    )
+    from fraud_detection.serving import SERVED_TAGS, TAGS_VARIABLE, ServingRefused, served_tags
+
+    problems = []
+    if private.endpoint_name is None:
+        problems.append("deployment needs endpoint_name in the private file")
+    if model.name != MODEL_NAME or not _VERSION_RE.fullmatch(model.version):
+        problems.append(f"model file: must name a version of {MODEL_NAME}")
+    elif model.resource_id.lower() != model_version_id(private, model.version).lower():
+        problems.append(
+            f"model file: id is not version {model.version} of {MODEL_NAME} in this workspace"
+        )
+    if not _COMMIT_RE.fullmatch(commit):
+        problems.append("deployment needs the 40-character commit of src/")
+    out = Path(out_dir).resolve()
+    if not out.is_relative_to(ROOT):
+        problems.append(
+            "--out must be a folder inside this checkout; Azure ML reads src/ and the conda file"
+            " only from the spec's own Git repository"
+        )
+    elif any(
+        os.path.lexists(folder / ".git")
+        for folder in [out, *out.parents]
+        if folder != ROOT and folder.is_relative_to(ROOT)
+    ):
+        problems.append(
+            "--out must not be inside a Git repository nested in this checkout; Azure ML would"
+            " look for src/ and the conda file in that repository"
+        )
+    checked, tag_problems = _checked_tags(model.tags)
+    problems += tag_problems
+    tags_text = ""
+    if not tag_problems:
+        tags_text = json.dumps({key: checked[key] for key in SERVED_TAGS}, separators=(",", ":"))
+        try:
+            served_tags(tags_text)
+        except ServingRefused as error:
+            problems.append(f"model file: {error}")
+    if problems:
+        raise ConfigError(problems)
+    name = f"fraud-v{model.version}"
+    deployment = {
+        "$schema": DEPLOYMENT_SCHEMA,
+        "name": name,
+        "endpoint_name": private.endpoint_name,
+        "description": f"Serves {MODEL_NAME} version {model.version} with src/score.py (#81);"
+        " #28 deletes it with the endpoint.",
+        "model": f"azureml:{MODEL_NAME}:{model.version}",
+        "code_configuration": {
+            "code": Path(os.path.relpath(ROOT / "src", out)).as_posix(),
+            "scoring_script": "score.py",
+        },
+        "environment": {
+            "image": JOB_IMAGE,
+            "conda_file": Path(os.path.relpath(SERVE_ENVIRONMENT_FILE, out)).as_posix(),
+        },
+        "environment_variables": {TAGS_VARIABLE: tags_text},
+        "instance_type": settings.hosting.instance_type,
+        "instance_count": settings.hosting.instance_count,
+        "tags": dict(sorted({**settings.workspace.tags, "code_commit": commit}.items())),
+    }
+    stamp = short_hash(
+        {
+            "settings": asdict(settings),
+            "private": asdict(private),
+            "model": asdict(model),
+            "commit": commit,
+            "files": [deployment],
+            "environment_sha256": environment_sha256(SERVE_ENVIRONMENT_FILE, JOB_IMAGE),
+        }
+    )
+    header = (
+        "# Generated by python -m fraud_detection.workspace deployment"
+        f" (fingerprint {stamp}). Do not commit.\n"
+    )
+    return {"deployment.yml": header + json.dumps(deployment, indent=2) + "\n"}
 
 
 def write_specs(specs: dict[str, str], out_dir: Path) -> list[Path]:

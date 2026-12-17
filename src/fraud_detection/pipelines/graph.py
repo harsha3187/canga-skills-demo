@@ -51,6 +51,8 @@ COMPONENT_FOLDERS = {
     "evaluate": "evaluate",
 }
 ENVIRONMENT_FILE = COMPONENTS / "train" / "environment.yml"
+# The online deployment's environment (#81): the inference server, and numpy and torch as training.
+SERVE_ENVIRONMENT_FILE = COMPONENTS / "serve" / "environment.yml"
 JOB_IMAGE = "mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:20261209.v2"
 PIPELINE_SCHEMA = "https://azuremlschemas.azureedge.net/latest/pipelineJob.schema.json"
 EXPERIMENT = "fraud-detection"
