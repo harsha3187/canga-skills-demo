@@ -310,6 +310,8 @@ def fit_feature_transform(feature_set: FeatureSetName, train: PartitionData) -> 
 
     Decision #7: the mean and population standard deviation of each output column come from all
     train rows, fraud and legitimate. Validation, test and payloads are standardized with them.
+    train must come from `read_training_partitions`, which is the only way to get a
+    `PartitionData` with role train. The same rows give the same bytes in any memory layout.
     """
     names = feature_names(feature_set)
     if not isinstance(train, PartitionData) or train.role != "train":
@@ -318,7 +320,9 @@ def fit_feature_transform(feature_set: FeatureSetName, train: PartitionData) -> 
         raise TransformRefused("fitting needs at least 2 train rows")
     if np.shape(train.features) != (train.rows, len(RAW_COLUMNS)):
         raise TransformRefused("train features need one row of the 30 raw columns per row ID")
-    engineered = _engineer(feature_set, _check_raw(train.features))
+    # NumPy sums a Fortran-ordered column in another order, so without this the last bits of the
+    # mean and scale, and so the transform_id, would depend on the input's memory layout.
+    engineered = np.ascontiguousarray(_engineer(feature_set, _check_raw(train.features)))
     for index, name in enumerate(names):
         # Comparing values, because a constant column can still get a tiny nonzero std.
         if (engineered[:, index] == engineered[0, index]).all():

@@ -677,7 +677,9 @@ midnight. It doesn't know the weekday or the time zone.
 Each output column is standardized with the mean and population standard deviation of the train partition only,
 fraud and legitimate rows together. Validation, test and endpoint payloads all use those train numbers, so
 nothing learns from rows the model is judged on. `fit_feature_transform` refuses validation, test and plain
-arrays, and a column that is constant on train.
+arrays, and a column that is constant on train. Only the split reader (`read_training_partitions` and
+`evaluate_held_out_test`) makes a partition, so validation rows relabelled as train, for example with
+`dataclasses.replace(validation, role="train")`, and partitions built by hand are refused too.
 
 A training run uses it like this:
 
@@ -701,7 +703,8 @@ train_model(
 
 `save_transform` writes `feature_transform.json`, which holds the feature set, its columns, the means and
 scales, and the split ID and row count of the train rows it was fitted on. Two fits on the same rows write the
-same bytes. `.gitignore` keeps the file out of Git, because its numbers come from the data.
+same bytes, whatever the memory layout of the rows' array (C or Fortran order). `.gitignore` keeps the file out
+of Git, because its numbers come from the data.
 
 Its `transform_id` is a SHA-256 of all the other fields, written as compact JSON with sorted keys. It names the
 transform and catches accidental damage. It doesn't prove who made the file: anyone who edits the file can

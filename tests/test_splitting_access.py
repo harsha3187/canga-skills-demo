@@ -1,7 +1,8 @@
 """Tests for reading the frozen split: the manifest, the training partitions, the test and replay.
 
 Each test freezes a synthetic split of 2000 rows with Time 0 to 1999, so train holds rows 0 to 1199,
-validation rows 1200 to 1599 and test rows 1600 to 1999.
+validation rows 1200 to 1599 and test rows 1600 to 1999. One replay test starts Time later, so its
+first test row falls on a day boundary.
 """
 
 import dataclasses
@@ -16,6 +17,7 @@ import pytest
 
 from fraud_detection.features import (
     FEATURE_SETS,
+    SECONDS_PER_DAY,
     fit_feature_transform,
     load_transform,
     save_transform,
@@ -577,6 +579,7 @@ def test_replay_labels_refuse_a_changed_sample(frozen, tamper):
 
 
 @pytest.mark.parametrize("feature_set", FEATURE_SETS)
+@pytest.mark.parametrize("frozen", [SECONDS_PER_DAY - IDS["test"].start], indirect=True)
 def test_one_replayed_payload_gets_the_features_its_test_row_got_in_the_batch(
     frozen, tmp_path, feature_set
 ):
@@ -598,11 +601,13 @@ def test_one_replayed_payload_gets_the_features_its_test_row_got_in_the_batch(
         ranking=make_ranking(training.validation),
         scorer=Scorer("mlp-seed-1", "logit", score),
     )
-    sample = replay_sample(evaluation, size=20)
+    sample = replay_sample(evaluation, size=len(IDS["test"]))
     one_at_a_time = [transform.apply_payloads([payload])[0] for payload in sample.payloads()]
 
+    assert sample.payloads()[0]["Time"] == SECONDS_PER_DAY
     assert len(batches) == 1
     assert batches[0].shape == (len(IDS["test"]), fitted.n_features)
     position = {row_id: index for index, row_id in enumerate(evaluation.test.row_ids.tolist())}
     in_batch = batches[0][[position[row_id] for row_id in sample.row_ids]]
-    assert np.array(one_at_a_time).tolist() == in_batch.tolist()
+    # Bit patterns, so a value that differs only in the sign of zero still fails.
+    np.testing.assert_array_equal(np.array(one_at_a_time).view(np.uint64), in_batch.view(np.uint64))

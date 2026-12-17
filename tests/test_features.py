@@ -21,6 +21,7 @@ from fraud_detection.features import (
     raw_features,
     save_transform,
 )
+from fraud_detection.splitting import partitions
 from fraud_detection.splitting.partitions import PartitionData
 from fraud_detection.synthetic import FEATURE_COLUMNS, make_transactions
 
@@ -30,15 +31,17 @@ TRAIN = make_transactions(600, fraud_count=60, seed=3)
 DELETE = object()
 
 
-def partition(rows=TRAIN, role="train"):
+def partition(rows=TRAIN, role="train", **changes):
+    """Rows the split reader could not give, so the test borrows its private token."""
     values = [[row[column] for column in FEATURE_COLUMNS] for row in rows]
-    return PartitionData(
-        role=role,
-        split_id=SPLIT_ID,
-        row_ids=np.arange(len(rows)),
-        features=np.array(values, dtype=np.float64).reshape(len(rows), len(FEATURE_COLUMNS)),
-        labels=np.array([row["Class"] for row in rows], dtype=np.uint8),
-    )
+    fields = {
+        "role": role,
+        "split_id": SPLIT_ID,
+        "row_ids": np.arange(len(rows)),
+        "features": np.array(values, dtype=np.float64).reshape(len(rows), len(FEATURE_COLUMNS)),
+        "labels": np.array([row["Class"] for row in rows], dtype=np.uint8),
+    }
+    return PartitionData(**{**fields, **changes}, _issued_by=partitions._ISSUE)
 
 
 def payload(**changes):
@@ -245,6 +248,51 @@ def test_the_fit_takes_its_numbers_from_the_train_rows_only():
     assert logged[:, 28].mean() > 1.0
 
 
+def test_only_the_split_reader_makes_a_partition_so_relabelled_rows_are_not_fitted(frozen):
+    training = frozen.training()
+    validation = training.validation
+    relabelled = {
+        "validation as train": lambda: dataclasses.replace(validation, role="train"),
+        "a copy of train": lambda: dataclasses.replace(training.train),
+        "built by hand": lambda: PartitionData(
+            role="train",
+            split_id=validation.split_id,
+            row_ids=validation.row_ids,
+            features=validation.features,
+            labels=validation.labels,
+        ),
+    }
+    for make in relabelled.values():
+        with pytest.raises(ValueError, match="issued only by read_training_partitions"):
+            fit_feature_transform("log_amount", make())
+
+    transform = fit_feature_transform("log_amount", training.train)
+
+    assert (transform.split_id, transform.train_rows) == (frozen.split_id, 1200)
+
+
+def test_the_same_train_rows_give_the_same_transform_in_any_memory_layout(tmp_path):
+    values = partition().features
+    c_order, f_order = np.ascontiguousarray(values), np.asfortranarray(values)
+    assert f_order.flags.f_contiguous
+    assert not f_order.flags.c_contiguous
+
+    for feature_set in FEATURE_SETS:
+        saved = []
+        for name, layout in (("c", c_order), ("f", f_order)):
+            transform = fit_feature_transform(feature_set, partition(features=layout))
+            (tmp_path / feature_set / name).mkdir(parents=True)
+            saved.append((transform, save_transform(transform, tmp_path / feature_set / name)))
+
+        (c_fit, c_path), (f_fit, f_path) = saved
+        assert f_fit.transform_id == c_fit.transform_id
+        assert f_path.read_bytes() == c_path.read_bytes()
+        # C-ordered rows still give the numbers they gave before, so old transform IDs hold.
+        engineered = np.ascontiguousarray(features._engineer(feature_set, c_order))
+        assert c_fit.mean == tuple(engineered.mean(axis=0).tolist())
+        assert c_fit.scale == tuple(engineered.std(axis=0).tolist())
+
+
 def test_the_fit_refuses_train_rows_it_cannot_scale():
     constant = [{**r, "Amount": 0.1} for r in TRAIN]
     with pytest.raises(TransformRefused, match="feature log1p_Amount is constant on train"):
@@ -252,7 +300,7 @@ def test_the_fit_refuses_train_rows_it_cannot_scale():
     for rows in (TRAIN[:1], []):
         with pytest.raises(TransformRefused, match="at least 2 train rows"):
             fit_feature_transform("log_amount", partition(rows))
-    fewer_ids = dataclasses.replace(partition(), row_ids=np.arange(len(TRAIN) - 1))
+    fewer_ids = partition(row_ids=np.arange(len(TRAIN) - 1))
     with pytest.raises(TransformRefused, match="one row of the 30 raw columns per row ID"):
         fit_feature_transform("log_amount", fewer_ids)
 
@@ -297,7 +345,11 @@ def test_a_saved_transform_gives_the_same_features_after_loading(tmp_path, featu
     assert loaded == transform
     assert json.loads(path.read_text(encoding="utf-8"))["features"] == list(transform.features)
     rows = partition(make_transactions(50, fraud_count=5, seed=9)).features
-    assert loaded.apply(rows).tolist() == transform.apply(rows).tolist()
+    rows[:3, 0] = (0.0, 86400.0, 172800.0)
+    # Bit patterns, so a value that differs only in the sign of zero still fails.
+    np.testing.assert_array_equal(
+        loaded.apply(rows).view(np.uint64), transform.apply(rows).view(np.uint64)
+    )
 
 
 def test_fitting_the_same_train_rows_again_saves_the_same_bytes(tmp_path):

@@ -6,7 +6,8 @@ problems, every cross-partition count 0, and the share and fraud-row limits. Eac
 then checked against the SHA-256 and size that manifest gives it before any row is returned.
 `read_training_partitions` reads train and validation and refuses any folder that holds `test.csv`.
 Test rows are read only inside `evaluate_held_out_test`, after the ranking and scorer are checked,
-and scored once through `selection.evaluate_winner_on_test`.
+and scored once through `selection.evaluate_winner_on_test`. Only these two make a `PartitionData`,
+so rows of another partition can't be relabelled as train and fitted.
 
 These are guard rails against mistakes, not access control: any code that can read the test folder
 can read the file itself. Which folders each Azure ML job mounts keeps honest jobs away from test,
@@ -61,7 +62,8 @@ _INT64_MAX = 2**63 - 1
 _CROSS_PARTITION_COUNTS = frozenset(
     {"shared_times", "duplicate_groups", "conflicting_label_groups"}
 )
-# Only this module holds it, so only load_manifest and evaluate_held_out_test issue their results.
+# Only this module holds it, so only load_manifest, the split reader (`_read_partition`) and
+# evaluate_held_out_test issue their results.
 _ISSUE = object()
 
 
@@ -284,7 +286,14 @@ def _frozen_array(values: array, dtype: str, shape: tuple[int, ...]) -> np.ndarr
 class PartitionData:
     """One partition's rows in file order: IDs, the 30 feature values, and labels (1 for fraud).
 
-    Features are in `synthetic.FEATURE_COLUMNS` order, Time first. All arrays are read-only.
+    Features are in `synthetic.FEATURE_COLUMNS` order, Time first. The arrays the reader returns are
+    read-only.
+
+    Only the split reader issues one, inside `read_training_partitions` and
+    `evaluate_held_out_test`, so validation or test rows relabelled as train, for example with
+    `dataclasses.replace(validation, role="train")`, or rows built by hand, are refused when the
+    object is made. A copy or an unpickled object keeps the role it was read with, though `deepcopy`
+    and pickle give writable arrays.
     """
 
     role: str
@@ -292,6 +301,14 @@ class PartitionData:
     row_ids: np.ndarray
     features: np.ndarray
     labels: np.ndarray
+    _issued_by: InitVar[object] = None
+
+    def __post_init__(self, _issued_by: object) -> None:
+        if _issued_by is not _ISSUE:
+            raise ValueError(
+                "a PartitionData is issued only by read_training_partitions and "
+                "evaluate_held_out_test"
+            )
 
     @property
     def rows(self) -> int:
@@ -354,6 +371,7 @@ def _read_partition(manifest: SplitManifest, role: str, folder: Path) -> Partiti
         row_ids=_frozen_array(ids, "<i8", (len(ids),)),
         features=_frozen_array(values, "<f8", (len(ids), FEATURES)),
         labels=np.frombuffer(bytes(labels), dtype=np.uint8),
+        _issued_by=_ISSUE,
     )
 
 
