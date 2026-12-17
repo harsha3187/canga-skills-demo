@@ -25,7 +25,9 @@ MAX_MESSAGES = 20
 # without line breaks, or one quoted field over many short lines, from being read into memory whole.
 MAX_RECORD_CHARS = 64 * 1024
 _CHUNK_BYTES = 1024 * 1024
-_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", re.ASCII)
+# The dot and the digits after it form one optional group, so a run of digits can be split only one
+# way. With an optional dot alone, refusing a long run of digits then `x` takes quadratic time.
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", re.ASCII)
 _NON_FINITE = frozenset(
     sign + word for sign in ("", "+", "-") for word in ("nan", "inf", "infinity")
 )
