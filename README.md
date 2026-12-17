@@ -254,7 +254,7 @@ az rest --method get --url "https://management.azure.com$DEFINITION_ID?api-versi
 | `regional_cores_free` | "Total Cluster Dedicated Regional vCPUs" in the usages output |
 | `hosting_family_cores_free` | "Standard DSv2 Family Cluster Dedicated vCPUs" in the usages output |
 | `size_supported` | `Standard_D8s_v3` is listed in the vmSizes output |
-| `policy_permitted` | No enforced assignment denies the region, the tags the plan sets, or a resource the plan creates. See below. |
+| `policy_permitted` | No enforced assignment denies the region, the tags the plan sets, or a resource the plan creates, the resource group included. See below. |
 
 To set `policy_permitted`, read each assignment's definition with the last command, setting `DEFINITION_ID` to
 its `definition`. An initiative lists its policies under `policies`; read each of those too. The effect is often a
@@ -262,10 +262,14 @@ parameter, so read the assignment's `parameters` as well, and its `overrides`, w
 deny. Look for deny effects on:
 
 - locations. For example, an "Allowed locations" assignment whose list doesn't include `eastus2` blocks East US 2.
-- tags, such as a required tag the plan doesn't set.
-- the resources the workspace creates: the workspace, its storage account, key vault, container registry,
-  Application Insights and Log Analytics workspace, and the compute cluster.
+  "Allowed locations for resource groups" blocks the group itself the same way.
+- tags, such as a required tag the plan doesn't set. The plan sets no tags on the resource group, so a policy that
+  requires a tag on resource groups blocks it.
+- the resources the plan creates: the resource group itself, the workspace, its storage account, key vault,
+  container registry, Application Insights and Log Analytics workspace, and the compute cluster.
 - the container registry's admin user, which Azure ML may turn on.
+
+A `policy_permitted` recorded before the resource group was on this list doesn't cover the group; check again.
 
 An assignment applies only when its `scope` is the subscription (`/subscriptions/<the subscription>`) or a
 management group above it; `--disable-scope-strict-match` also lists assignments on other resource groups, which
@@ -294,12 +298,22 @@ not a promise: a region can still run out of nodes, so #18 checks again just bef
 
 ### Applying the files, for #18
 
-After approval, #18 applies the rendered files with the values from `target.json`, so they go to the subscription
-that was checked. The workspace name comes from `workspace.yml`:
+After approval, #18 creates the resource group, then applies the rendered files, all with the values from
+`target.json`, so everything goes to the subscription that was checked. The resource group must be new: the block
+stops, creating nothing, if `az group exists` prints anything but `false`, including when it fails. Each step runs
+only if the one before it worked. The group gets no tags.
 
 ```sh
-az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP"
-az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+target_value() { .tools/bin/uv run --no-sync python -I -c 'import json, sys; print(json.load(open(".azureml/rendered/target.json", "rb"))[sys.argv[1]])' "$1"; }
+if SUBSCRIPTION_ID="$(target_value subscription_id)" && RESOURCE_GROUP="$(target_value resource_group)" &&
+  WORKSPACE_NAME="$(target_value workspace_name)" && LOCATION="$(target_value location)" &&
+  [ "$(az group exists --name "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --output json)" = false ]; then
+  az group create --name "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" &&
+    az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" &&
+    az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+else
+  echo "stop: target.json couldn't be read, the resource group exists, or az group exists failed. Nothing was created." >&2
+fi
 ```
 
 Before that, #18 checks that `workspace.yml`, `compute.yml` and `target.json` show the same fingerprint as the
@@ -310,7 +324,11 @@ again.
 
 `workspace.yml` sets `allow_roleassignment_on_rg: true`. It's Azure ML's default, written out so it's approved on
 purpose (D-17): the workspace's managed identity gets the Azure AI Administrator role on its own resource group.
-That's one reason the resource group holds this workspace only.
+That's one reason the resource group holds this workspace only, and why #18 stops if the group already exists
+(D-79): the role would reach whatever else is in it. Choose an unused name in the private file. A new name changes
+the checks' target and the fingerprint, so run the read-only checks, `validate`, `render`, `estimate` and the
+approval again. If the group was left by an earlier attempt that failed, ask its owner before reusing or deleting
+it.
 
 ### Who can call the scoring endpoint, for #28
 
