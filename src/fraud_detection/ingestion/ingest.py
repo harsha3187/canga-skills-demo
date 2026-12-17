@@ -184,7 +184,8 @@ def ingest(
 ) -> IngestResult:
     """Get, check and publish creditcard.csv. Writes the report on a pass and on every failed check,
     including a failed download or staged copy; the CSV only on a pass. An unexpected error, such as
-    an output folder that can't be written, removes every output and is raised."""
+    an output folder that can't be written, writes no fresh report, tries to remove every output,
+    and is raised."""
     if mode not in ("kaggle", "staged"):
         raise ValueError("mode must be kaggle or staged")
     if (mode == "staged") != (staged_csv is not None):
