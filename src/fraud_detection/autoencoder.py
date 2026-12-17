@@ -12,7 +12,7 @@ The checkpoint is the trained `Autoencoder` held in memory; nothing is saved or 
 import copy
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -63,6 +63,11 @@ def _all_finite(tensors: Iterable[torch.Tensor]) -> bool:
     return all(bool(torch.isfinite(tensor).all()) for tensor in tensors)
 
 
+def _optimizer_tensors(optimizer: torch.optim.Optimizer) -> Iterator[torch.Tensor]:
+    for state in optimizer.state.values():
+        yield from (value for value in state.values() if isinstance(value, torch.Tensor))
+
+
 class Autoencoder(nn.Module):
     """Squeeze each row into CODE_WIDTH numbers with the encoder, then rebuild it with the decoder.
 
@@ -108,9 +113,15 @@ def predict_anomaly_scores(
 
     The score is the mean squared difference between the row and the model's reconstruction of it.
     It is zero or more, and larger means more risk. Use it as it is: it is never scaled, clipped or
-    put through a sigmoid. A row so extreme that float32 arithmetic overflows inside the network
-    scores MAX_ANOMALY_SCORE, above every real score, so it is always flagged; no score is ever NaN
-    or infinite.
+    put through a sigmoid. No score is ever NaN or infinite: a row whose reconstruction error comes
+    out NaN or infinite scores MAX_ANOMALY_SCORE, above every real score.
+
+    An overflow inside the network doesn't always get that far. ReLU turns -inf into 0, so a row can
+    overflow in a hidden layer and still get a finite reconstruction; it then scores its real error,
+    which can be low. So this score alone doesn't make sure an extreme row goes to review. Bounding
+    the features before scoring does: the scoring contract refuses a row with a feature beyond
+    `scoring.MAX_STANDARDIZED` before the model sees it, and the caller sends any payment it
+    couldn't score to review (#41).
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be 1 or more, got {batch_size}")
@@ -203,9 +214,9 @@ def pretrain_autoencoder(
     legitimate payments look like. Validation rows keep both classes: after each epoch, the AP of
     their anomaly scores picks the checkpoint, and training stops once it has not improved for
     PATIENCE epochs, or before an epoch that would likely end after time_budget_seconds. A
-    ValueError stops training if the loss, gradients or weights stop being finite. The same model
-    weights, config and data give the same result, whatever the caller's global random state,
-    which is left unchanged.
+    ValueError stops training if the loss, the gradients, the weights or AdamW's state stop being
+    finite. The same model weights, config and data give the same result, whatever the caller's
+    global random state, which is left unchanged.
     """
     if not isinstance(model, Autoencoder):
         raise TypeError(f"pretrain_autoencoder needs an Autoencoder, got {type(model).__name__}")
@@ -266,6 +277,12 @@ def pretrain_autoencoder(
                 optimizer.step()
                 if not _all_finite(model.parameters()):
                     raise ValueError(f"weights are not finite at epoch {epoch}")
+                # AdamW keeps a running average of each squared gradient, and a large enough
+                # gradient overflows it to inf in float32. The gradient part of that weight's update
+                # is then 0 for the rest of the run while every other check still passes, so check
+                # the optimizer's state too.
+                if not _all_finite(_optimizer_tensors(optimizer)):
+                    raise ValueError(f"optimizer state is not finite at epoch {epoch}")
                 loss_total += loss.item() * rows.shape[0]
             if stopped_for_time:
                 break

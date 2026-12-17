@@ -336,10 +336,10 @@ def test_anomaly_scores_ignore_dropout_and_batching_and_handle_no_rows():
         predict_anomaly_scores(build_model("mlp", N_FEATURES, dropout=0.0, seed=0), features)
 
 
-def test_an_overflowing_row_gets_the_maximum_score_never_nan_or_infinity():
+def test_a_nan_or_infinite_reconstruction_error_gets_the_maximum_score():
     model = build_autoencoder(N_FEATURES, dropout=0.0, seed=0)
     ordinary, _ = _split(4, 1, seed=1)
-    # Finite in float32, so it passes input checks, but it overflows inside the network.
+    # Finite in float32, so it passes input checks, but its reconstruction error is not finite.
     extreme = np.full((1, N_FEATURES), 3e38, dtype=np.float32)
 
     scores = predict_anomaly_scores(model, np.concatenate([ordinary[:2], extreme, ordinary[2:]]))
@@ -405,6 +405,22 @@ def test_pretraining_stops_when_a_step_makes_the_weights_non_finite(monkeypatch)
         pretrain_autoencoder(
             build_autoencoder(N_FEATURES, dropout=0.0, seed=0), PretrainingConfig(), *data
         )
+
+
+def test_pretraining_stops_when_adamw_squared_gradients_overflow():
+    # The loss, gradients and weights all stay finite, but gradients this large overflow AdamW's
+    # running average of squared gradients, and their updates to the weights would silently stop.
+    train_x, train_y = _split(60, 6, seed=1)
+    validation_x, validation_y = _split(40, 4, seed=2)
+    data = (train_x * 1e12, train_y, validation_x * 1e12, validation_y)
+    model = build_autoencoder(N_FEATURES, dropout=0.0, seed=0)
+    calls = _record_calls(model)
+
+    with pytest.raises(ValueError, match="optimizer state is not finite at epoch 1"):
+        pretrain_autoencoder(model, PretrainingConfig(batch_size=16), *data)
+
+    # It stops right after the step that overflowed, not at the end of the epoch.
+    assert [is_training for is_training, _ in calls] == [True]
 
 
 def test_pretraining_rejects_a_reconstruction_of_the_wrong_shape():
