@@ -1,4 +1,4 @@
-"""Command line: `python -m fraud_detection.workspace validate | render | estimate`.
+"""Command line: `python -m fraud_detection.workspace validate | render | estimate | endpoint`.
 
 None of the commands signs in to Azure or changes anything there. `estimate` reads public list
 prices over HTTPS. Output says that private values are set, never what they are.
@@ -29,19 +29,25 @@ from fraud_detection.workspace.config import (
     load_settings,
     training_cores_needed,
 )
-from fraud_detection.workspace.render import fingerprint, render_specs, write_specs
+from fraud_detection.workspace.render import (
+    fingerprint,
+    render_endpoint,
+    render_specs,
+    write_specs,
+)
 
 STOP_MESSAGE = (
     "stop: no candidate region has the permitted capacity for the approved cluster."
     " Nothing was substituted; a GPU or another size needs separate approval (Decision #9)."
 )
+AUDIT_ITEM = "endpoint access beyond the approved callers is unchecked until #28 audits it"
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m fraud_detection.workspace",
-        description="Check, render and price the Azure ML workspace configuration (#17)."
-        " Nothing here signs in to Azure or changes it.",
+        description="Check, render and price the Azure ML workspace configuration (#17), and"
+        " render the scoring endpoint (#27). Nothing here signs in to Azure or changes it.",
     )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -78,6 +84,17 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow a region other than the chosen one, labelled as a what-if",
     )
+    endpoint = commands.add_parser(
+        "endpoint",
+        parents=[common],
+        help="write the scoring endpoint spec, its score-only role and the callers' grants",
+    )
+    endpoint.add_argument(
+        "--out",
+        type=Path,
+        default=RENDER_DIR,
+        help=f"Git-ignored output folder (default {RENDER_DIR})",
+    )
     return parser
 
 
@@ -103,6 +120,14 @@ def _validate(args: argparse.Namespace) -> int:
         f" {hosting_cores_needed(settings)} cores of {hosting.quota_family}"
         " with the upgrade reserve"
     )
+    callers = len(private.approved_callers)
+    named = "is set" if private.endpoint_name is not None else "is not set"
+    print(
+        f"endpoint: auth_mode {hosting.auth_mode}; endpoint_name {named};"
+        f" {callers} approved caller(s)"
+    )
+    for item in _endpoint_items(private):
+        print(f"open item: {item}")
     for region in candidate_regions(settings, private):
         print(f"checks target for {region}: {check_target(settings, private, region)}")
     for note in choice.notes:
@@ -130,6 +155,27 @@ def _render(args: argparse.Namespace) -> int:
     print("Apply them in #18 only after approval; see the README.")
     for item in choice.open_items:
         print(f"open item: {item}")
+    return 0
+
+
+def _endpoint_items(private: PrivateConfig) -> list[str]:
+    items = []
+    if private.endpoint_name is None or not private.approved_callers:
+        items.append(
+            "the endpoint command needs endpoint_name and [[approved_callers]] in the private file"
+        )
+    items.append(AUDIT_ITEM)
+    return items
+
+
+def _endpoint(args: argparse.Namespace) -> int:
+    settings = load_settings(args.settings)
+    private = load_private(args.private, settings)
+    paths = write_specs(render_endpoint(settings, private), args.out)
+    names = ", ".join(path.name for path in paths)
+    print(f"rendered {names} for {len(private.approved_callers)} approved caller(s) in {args.out}")
+    print("Apply them in #28 only after its access audit; see the README.")
+    print(f"open item: {AUDIT_ITEM}")
     return 0
 
 
@@ -165,6 +211,8 @@ def main(argv: Sequence[str] | None = None, fetch_json: costs.FetchJson | None =
             return _validate(args)
         if args.command == "render":
             return _render(args)
+        if args.command == "endpoint":
+            return _endpoint(args)
         return _estimate(args, fetch_json or costs.fetch_json)
     except ConfigError as error:
         for problem in error.problems:

@@ -112,6 +112,9 @@ def test_committed_settings_load_with_the_quota_they_need(settings):
         ("training_node_hours = 34", "training_node_hours = nan", "finite number"),
         ("instance_count = 1", "instance_count = 2", "instance_count must be 1"),
         ("max_hours = 2", "max_hours = 3", "max_hours must be above 0 and at most 2"),
+        ('auth_mode = "aad_token"', 'auth_mode = "key"', 'auth_mode must be "aad_token"'),
+        ('auth_mode = "aad_token"', 'auth_mode = "aml_token"', 'auth_mode must be "aad_token"'),
+        ('auth_mode = "aad_token"', "", "auth_mode is missing"),
         ('role = "AcrPull"', 'role = "Owner"', "only data-plane roles"),
         ('when = "after_registry_created"', 'when = "after_workspace_created"', "for AcrPull"),
         ("days = 30", "days = true", "days must be a whole number"),
@@ -621,6 +624,298 @@ def test_cli_hides_unexpected_error_details(tmp_path, capsys):
     _assert_private_values_hidden(out + err)
 
 
+def _guid(number):
+    return f"{number:08x}-aaaa-4bbb-8ccc-{number:012x}"
+
+
+ID_A = _guid(1)
+ID_B = _guid(2)
+ENDPOINT = "fraud-score-synthetic"
+ENDPOINT_VALUES = (ID_A, ID_B, ENDPOINT)
+
+
+def _caller(object_id, kind="User", extra=""):
+    return f'[[approved_callers]]\nobject_id = "{object_id}"\nprincipal_type = "{kind}"\n{extra}'
+
+
+def _with_endpoint(tmp_path, *callers, name=ENDPOINT):
+    head = HEAD + (f'endpoint_name = "{name}"\n' if name else "")
+    return _private(tmp_path, *(_caller(*caller) for caller in callers), head=head)
+
+
+def test_private_endpoint_settings_load_with_object_ids_in_lower_case(tmp_path, settings):
+    private = load_private(
+        _with_endpoint(tmp_path, (ID_A.upper(), "User"), (ID_B, "ServicePrincipal")), settings
+    )
+
+    assert private.endpoint_name == ENDPOINT
+    assert private.approved_callers == (
+        config.ApprovedCaller(ID_A, "User"),
+        config.ApprovedCaller(ID_B, "ServicePrincipal"),
+    )
+    for value in ENDPOINT_VALUES:
+        assert value not in repr(private) + repr(private.approved_callers)
+
+
+@pytest.mark.parametrize(
+    ("name_line", "tables", "message"),
+    [
+        ("", _caller(ID_A[:-1]), r"approved_callers\[0\]\.object_id must be an Entra object ID"),
+        ("", _caller("00000000-0000-0000-0000-000000000000"), "not the all-zero GUID"),
+        ("", _caller(ID_A) + _caller(ID_A.upper(), "ServicePrincipal"), "more than once"),
+        ("", _caller(ID_A, "Group"), "can't be Group: anyone added to the group later"),
+        ("", _caller(ID_A, "group"), "can't be Group"),
+        ("", _caller(ID_A, "ManagedIdentity"), "must be one of 'User', 'ServicePrincipal'"),
+        ("", _caller(ID_A, extra=f'note = "{ID_B}"\n'), r"unknown key \(name not shown\)"),
+        ("", "".join(_caller(_guid(n)) for n in range(1, 22)), "must be 1 to 20"),
+        ("approved_callers = []\n", "", "must be 1 to 20"),
+        ('endpoint_name = "-fraud-score"\n', "", "endpoint_name must be 3 to 32"),
+        ('endpoint_name = "fraud-score-"\n', "", "endpoint_name must be 3 to 32"),
+        (f'endpoint_name = "{"f" * 33}"\n', "", "endpoint_name must be 3 to 32"),
+        ('endpoint_name = "<endpoint name>"\n', "", "template placeholder"),
+    ],
+)
+def test_private_endpoint_problems_never_show_ids_or_names(
+    tmp_path, settings, name_line, tables, message
+):
+    path = _private(tmp_path, tables, head=HEAD + name_line)
+
+    with pytest.raises(ConfigError, match=message) as info:
+        load_private(path, settings)
+
+    _assert_private_values_hidden(str(info.value))
+    for value in (ID_A[:-1], ID_B, "-fraud-score", "fraud-score-", "f" * 33):
+        assert value not in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "callers", "message"),
+    [
+        (None, (config.ApprovedCaller(ID_A, "User"),), "needs endpoint_name"),
+        (ENDPOINT, (), r"needs at least one \[\[approved_callers\]\]"),
+    ],
+)
+def test_render_endpoint_needs_a_name_and_callers(settings, name, callers, message):
+    private = config.PrivateConfig(SUB, RG, WS, (), {}, name, callers)
+
+    with pytest.raises(ConfigError, match=message):
+        render.render_endpoint(settings, private)
+
+
+def test_endpoint_files_grant_only_the_score_action_to_each_caller(tmp_path, settings):
+    path = _with_endpoint(tmp_path, (ID_A, "User"), (ID_B, "ServicePrincipal"))
+    private = load_private(path, settings)
+
+    files = render.render_endpoint(settings, private)
+
+    assert files == render.render_endpoint(settings, private)
+    header, _, body = files["endpoint.yml"].partition("\n")
+    endpoint = json.loads(body)
+    assert (endpoint["$schema"], endpoint["name"]) == (render.ENDPOINT_SCHEMA, ENDPOINT)
+    assert endpoint["auth_mode"] == "aad_token"
+    role = json.loads(files["scorer_role.json"])
+    assert role["Actions"] == [config.SCORE_ACTION]
+    assert role["NotActions"] == role["DataActions"] == role["NotDataActions"] == []
+    assert role["AssignableScopes"] == [f"/subscriptions/{SUB}/resourceGroups/{RG}"]
+    allowed = [
+        action
+        for action in config.AUDITED_ACTIONS
+        if config.role_allows(role["Actions"], role["NotActions"], action)
+    ]
+    assert allowed == [config.SCORE_ACTION]
+    grants = json.loads(files["caller_grants.json"])
+    assert grants["role"] == role["Name"]
+    assert grants["scope"] == (
+        f"/subscriptions/{SUB}/resourceGroups/{RG}/providers/Microsoft.MachineLearningServices"
+        f"/workspaces/{WS}/onlineEndpoints/{ENDPOINT}"
+    )
+    assert grants["grants"] == [
+        {"object_id": ID_A, "principal_type": "User"},
+        {"object_id": ID_B, "principal_type": "ServicePrincipal"},
+    ]
+    check = grants["access_check"]
+    assert check["auth_mode"] == "aad_token"
+    assert check["approved_object_ids"] == [ID_A, ID_B]
+    assert check["actions"] == list(config.AUDITED_ACTIONS)
+    assert check["assignments"] == list(config.AUDITED_ASSIGNMENTS)
+    assert getattr(config, check["match"].rpartition(".")[2]) is config.role_allows
+    assert grants["fingerprint"] in header
+
+
+def test_endpoint_settings_leave_the_workspace_fingerprint_alone(tmp_path, settings):
+    plain = load_private(_private(tmp_path / "plain"), settings)
+    first = load_private(_with_endpoint(tmp_path / "first", (ID_A, "User")), settings)
+    second = load_private(_with_endpoint(tmp_path / "second", (ID_B, "User")), settings)
+
+    stamps = {
+        render.fingerprint(settings, private, "eastus2") for private in (plain, first, second)
+    }
+
+    assert len(stamps) == 1
+    grants = [
+        json.loads(render.render_endpoint(settings, private)["caller_grants.json"])
+        for private in (first, second)
+    ]
+    assert grants[0]["fingerprint"] != grants[1]["fingerprint"]
+
+
+def test_cli_validate_reports_the_endpoint_without_its_values(tmp_path, capsys):
+    named = _cli_paths(_with_endpoint(tmp_path / "named", (ID_A, "User"), (ID_B, "User")))
+    unnamed = _cli_paths(_private(tmp_path / "unnamed"))
+
+    named_code, named_out, _ = _run(capsys, "validate", *named)
+    unnamed_code, unnamed_out, _ = _run(capsys, "validate", *unnamed)
+
+    assert (named_code, unnamed_code) == (0, 0)
+    assert "endpoint: auth_mode aad_token; endpoint_name is set; 2 approved caller(s)" in named_out
+    assert "endpoint_name is not set; 0 approved caller(s)" in unnamed_out
+    assert "the endpoint command needs endpoint_name" in unnamed_out
+    assert "the endpoint command needs" not in named_out
+    for out in (named_out, unnamed_out):
+        assert "open item: endpoint access beyond the approved callers is unchecked" in out
+        _assert_private_values_hidden(out)
+        for value in ENDPOINT_VALUES:
+            assert value not in out
+
+
+def test_cli_endpoint_writes_owner_only_files(tmp_path, capsys):
+    paths = _cli_paths(_with_endpoint(tmp_path, (ID_A, "User"), (ID_B, "ServicePrincipal")))
+    out_dir = tmp_path / "rendered"
+
+    code, out, err = _run(capsys, "endpoint", *paths, "--out", str(out_dir))
+
+    assert (code, err) == (0, "")
+    assert (
+        "rendered caller_grants.json, endpoint.yml, scorer_role.json for 2 approved caller(s)"
+    ) in out
+    assert "#28 only after its access audit" in out
+    assert "open item: endpoint access beyond the approved callers is unchecked" in out
+    for path in out_dir.iterdir():
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    _assert_private_values_hidden(out)
+    for value in ENDPOINT_VALUES:
+        assert value not in out
+
+
+def test_cli_endpoint_refuses_without_a_name_or_callers(tmp_path, capsys):
+    paths = _cli_paths(_private(tmp_path))
+    out_dir = tmp_path / "rendered"
+
+    code, out, err = _run(capsys, "endpoint", *paths, "--out", str(out_dir))
+
+    assert (code, out) == (1, "")
+    assert "endpoint needs endpoint_name" in err
+    assert "endpoint needs at least one [[approved_callers]]" in err
+    assert not out_dir.exists()
+
+
+_ML = "Microsoft.MachineLearningServices/workspaces"
+_ENDPOINTS = f"{_ML}/onlineEndpoints"
+# Published built-in roles, trimmed to the entries for Azure ML and Microsoft.Authorization.
+PUBLISHED_ROLES = {
+    "Owner": (["*"], []),
+    "Contributor": (
+        ["*"],
+        [
+            "Microsoft.Authorization/*/Delete",
+            "Microsoft.Authorization/*/Write",
+            "Microsoft.Authorization/elevateAccess/Action",
+        ],
+    ),
+    "User Access Administrator": (
+        ["*/read", "Microsoft.Authorization/*", "Microsoft.Support/*"],
+        [],
+    ),
+    "Role Based Access Control Administrator": (
+        [
+            "Microsoft.Authorization/roleAssignments/write",
+            "Microsoft.Authorization/roleAssignments/delete",
+            "*/read",
+            "Microsoft.Support/*",
+        ],
+        [],
+    ),
+    "AzureML Data Scientist": (
+        [f"{_ML}/*/read", f"{_ML}/*/action", f"{_ML}/*/delete", f"{_ML}/*/write"],
+        [
+            f"{_ML}/delete",
+            f"{_ML}/write",
+            f"{_ML}/computes/*/write",
+            f"{_ML}/computes/*/delete",
+            f"{_ML}/computes/listKeys/action",
+            f"{_ML}/listKeys/action",
+        ],
+    ),
+    "Azure AI Developer": (
+        [
+            f"{_ML}/*/read",
+            f"{_ML}/*/action",
+            f"{_ML}/*/delete",
+            f"{_ML}/*/write",
+            "Microsoft.Authorization/*/read",
+        ],
+        [f"{_ML}/delete", f"{_ML}/write", f"{_ML}/listKeys/action"],
+    ),
+    "Azure AI Administrator": ([f"{_ML}/*", "Microsoft.Authorization/*/read"], []),
+}
+ENDPOINT_ACTIONS = set(config.ENDPOINT_ACTIONS)
+GRANT_ACTION = "Microsoft.Authorization/roleAssignments/write"
+
+
+@pytest.mark.parametrize(
+    ("role", "expected"),
+    [
+        ("Owner", {*ENDPOINT_ACTIONS, GRANT_ACTION}),
+        ("Contributor", ENDPOINT_ACTIONS),
+        ("User Access Administrator", {GRANT_ACTION}),
+        ("Role Based Access Control Administrator", {GRANT_ACTION}),
+        ("AzureML Data Scientist", ENDPOINT_ACTIONS),
+        ("Azure AI Developer", ENDPOINT_ACTIONS),
+        ("Azure AI Administrator", ENDPOINT_ACTIONS),
+    ],
+)
+def test_role_allows_finds_every_broad_role_the_audit_must_catch(role, expected):
+    actions, not_actions = PUBLISHED_ROLES[role]
+
+    allowed = {
+        action
+        for action in config.AUDITED_ACTIONS
+        if config.role_allows(actions, not_actions, action)
+    }
+
+    assert allowed == expected
+
+
+@pytest.mark.parametrize(
+    ("actions", "not_actions", "action", "expected"),
+    [
+        ([f"{_ENDPOINTS}/score/action"], [], f"{_ENDPOINTS}/score/action", True),
+        ([f"{_ENDPOINTS.upper()}/SCORE/ACTION"], [], f"{_ENDPOINTS}/score/action", True),
+        ([f"{_ENDPOINTS}/*"], [f"{_ENDPOINTS}/score/*"], f"{_ENDPOINTS}/score/action", False),
+        ([f"{_ENDPOINTS}/*/action"], [], f"{_ENDPOINTS}/write", False),
+        ([f"{_ML}/listKeys/action"], [], f"{_ENDPOINTS}/listKeys/action", False),
+        (["*a" * 500 + "b"], [], "a" * 5000, False),
+    ],
+)
+def test_role_allows_matches_patterns_as_azure_does(actions, not_actions, action, expected):
+    assert config.role_allows(actions, not_actions, action) is expected
+
+
+@pytest.mark.parametrize(
+    ("actions", "not_actions", "action", "error"),
+    [
+        ("*", [], config.SCORE_ACTION, TypeError),
+        (["*"], "*/write", config.SCORE_ACTION, TypeError),
+        ([None], [], config.SCORE_ACTION, TypeError),
+        (["*"], [], f"{_ENDPOINTS}/*", ValueError),
+        (["*"], [], "", ValueError),
+    ],
+)
+def test_role_allows_refuses_malformed_input(actions, not_actions, action, error):
+    with pytest.raises(error):
+        config.role_allows(actions, not_actions, action)
+
+
 def test_module_runs_with_the_readme_command():
     env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
 
@@ -634,4 +929,4 @@ def test_module_runs_with_the_readme_command():
     )
 
     assert result.returncode == 0, result.stderr
-    assert "{validate,render,estimate}" in result.stdout
+    assert "{validate,render,estimate,endpoint}" in result.stdout
