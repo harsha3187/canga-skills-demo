@@ -275,12 +275,22 @@ class ScoringModel:
         rows = len(features)
         beyond = np.abs(features) > MAX_STANDARDIZED
         if beyond.any():
-            column = self.transform.features[int(np.argmax(beyond.any(axis=0)))]
-            message = f"{column} is more than 1000 train standard deviations from the train mean"
+            index = int(np.argmax(beyond.any(axis=0)))
+            message = (
+                f"{self.transform.features[index]} is more than 1000 train standard deviations "
+                "from the train mean"
+            )
             if rows > 1:
-                message += f" in {int(beyond.any(axis=1).sum())} of {rows} rows"
+                named, refused = int(beyond[:, index].sum()), int(beyond.any(axis=1).sum())
+                message += f" in {named} of {rows} rows"
+                if refused > named:
+                    message += f"; {refused} rows have a feature that far out"
             raise PaymentRefused(message)
-        scores = np.array(self.score_features(features), dtype=np.float64)
+        try:
+            scores = np.array(self.score_features(features), dtype=np.float64)
+        except PaymentRefused:
+            # Only the contract refuses a payment with a reason; from the model it's a failure.
+            raise RuntimeError("the model failed") from None
         if scores.shape != (rows,):
             raise ValueError(f"the model must return one score per row, got shape {scores.shape}")
         # Fail closed: a score that isn't a number is flagged for review.
@@ -347,8 +357,8 @@ class ReferenceScores:
         scores = np.array(self.scores, dtype=np.float64)
         if scores.shape != (self.evaluation.test.rows,):
             raise ValueError("need one recorded score per test row")
-        scores.setflags(write=False)
-        object.__setattr__(self, "scores", scores)
+        # Backed by immutable bytes, so the recorded scores can't be made writable and edited.
+        object.__setattr__(self, "scores", np.frombuffer(scores.tobytes(), np.float64))
 
 
 def evaluate_with_reference(
@@ -638,7 +648,7 @@ def replay_plan(
         near=near,
     )
     cases = []
-    for number, (position, near_threshold) in enumerate(picks, start=1):
+    for number, (position, near_threshold) in enumerate(picks):
         transaction_id = f"replay-{number:03d}"
         values = (float(value) for value in test.features[position].tolist())
         payment = {"transaction_id": transaction_id, **dict(zip(RAW_COLUMNS, values, strict=True))}
@@ -661,7 +671,7 @@ def replay_plan(
         fraud_cases=int(sum(int(test.labels[position]) for position, _ in picks)),
         cases=tuple(cases),
     )
-    for number, case in enumerate(plan.cases, start=1):
+    for number, case in enumerate(plan.cases):
         answer = model.score_payment(case.body)
         difference = abs(answer.score - case.expected.score)
         if answer.review_flag != case.expected.review_flag or not difference <= REPLAY_TOLERANCE:
@@ -726,7 +736,7 @@ def compare_replay(plan: ReplayPlan, received: Sequence[tuple[int, str | bytes]]
         return ReplayReport(False, total, (message,), math.inf)
     mismatches: list[str] = []
     largest = 0.0
-    for number, (case, pair) in enumerate(zip(plan.cases, answers, strict=True), start=1):
+    for number, (case, pair) in enumerate(zip(plan.cases, answers, strict=True)):
         problems, difference = _compare(case, pair)
         largest = max(largest, difference)
         mismatches.extend(f"case {number} ({case.transaction_id}): {p}" for p in problems)

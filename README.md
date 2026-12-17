@@ -328,8 +328,9 @@ principal_type = "User"
 
 Entra tokens alone don't keep others out. Anyone who holds a broad role at the endpoint or above can also call it.
 For example, Contributor on the subscription allows the score action, and User Access Administrator can't call
-but can grant itself the role. So before #28 grants the role or sends a payment, it lists every role assignment
-from the endpoint up through the workspace, resource group, subscription and management groups:
+but can grant itself the role. Someone who can write role definitions can add the score action to a custom role
+they already hold. So before #28 grants the role or sends a payment, it lists every role assignment from the
+endpoint up through the workspace, resource group, subscription and management groups:
 
 - active, inherited and group assignments, with each group expanded to all its members;
 - eligible (PIM) assignments, and eligible group memberships (PIM for Groups), since their holders can turn
@@ -656,10 +657,11 @@ deviations from the train mean, because the model never saw anything like it (D-
 means the payment was not scored, so the caller sends it to review (D-44). A score that isn't a number counts
 as the largest score, so it's flagged. A flag only asks for review; nothing here approves or blocks a payment.
 
-After the final evaluation, `evaluate_with_reference(manifest, test_folder, ranking=..., model=...)` runs the one
-held-out test evaluation and records the score it gave each test row. Before it reads `test.csv`, it checks that
-the model holds the winner's frozen threshold and a transform fitted on this split. Then `replay_plan(reference)`
-picks 100 test rows to send to the endpoint (D-46):
+For the final evaluation, call `evaluate_with_reference(manifest, test_folder, ranking=..., model=...)` in
+place of `evaluate_held_out_test`. It runs the one held-out test evaluation and records the score it gave each
+test row. Before it reads `test.csv`, it checks that the model holds the winner's frozen threshold and a
+transform fitted on this split. Then `replay_plan(reference)` picks 100 test rows to send to the endpoint
+(D-46):
 
 - both classes, about half fraud;
 - 20 near cases: the 10 rows just below the threshold and the 10 just above it, where there are enough. Rows

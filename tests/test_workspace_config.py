@@ -4,6 +4,7 @@ The private values are synthetic. Every failure message and CLI output is checke
 change that prints a private value fails here.
 """
 
+import dataclasses
 import datetime as dt
 import json
 import os
@@ -702,6 +703,18 @@ def test_render_endpoint_needs_a_name_and_callers(settings, name, callers, messa
         render.render_endpoint(settings, private)
 
 
+def test_render_endpoint_refuses_settings_built_without_entra_tokens(settings):
+    keys = dataclasses.replace(
+        settings, hosting=dataclasses.replace(settings.hosting, auth_mode="key")
+    )
+    private = config.PrivateConfig(
+        SUB, RG, WS, (), {}, ENDPOINT, (config.ApprovedCaller(ID_A, "User"),)
+    )
+
+    with pytest.raises(ConfigError, match="endpoint needs auth_mode aad_token"):
+        render.render_endpoint(keys, private)
+
+
 def test_endpoint_files_grant_only_the_score_action_to_each_caller(tmp_path, settings):
     path = _with_endpoint(tmp_path, (ID_A, "User"), (ID_B, "ServicePrincipal"))
     private = load_private(path, settings)
@@ -859,16 +872,17 @@ PUBLISHED_ROLES = {
     "Azure AI Administrator": ([f"{_ML}/*", "Microsoft.Authorization/*/read"], []),
 }
 ENDPOINT_ACTIONS = set(config.ENDPOINT_ACTIONS)
-GRANT_ACTION = "Microsoft.Authorization/roleAssignments/write"
+ASSIGN_ACTION = "Microsoft.Authorization/roleAssignments/write"
+DEFINE_ACTION = "Microsoft.Authorization/roleDefinitions/write"
 
 
 @pytest.mark.parametrize(
     ("role", "expected"),
     [
-        ("Owner", {*ENDPOINT_ACTIONS, GRANT_ACTION}),
+        ("Owner", {*ENDPOINT_ACTIONS, ASSIGN_ACTION, DEFINE_ACTION}),
         ("Contributor", ENDPOINT_ACTIONS),
-        ("User Access Administrator", {GRANT_ACTION}),
-        ("Role Based Access Control Administrator", {GRANT_ACTION}),
+        ("User Access Administrator", {ASSIGN_ACTION, DEFINE_ACTION}),
+        ("Role Based Access Control Administrator", {ASSIGN_ACTION}),
         ("AzureML Data Scientist", ENDPOINT_ACTIONS),
         ("Azure AI Developer", ENDPOINT_ACTIONS),
         ("Azure AI Administrator", ENDPOINT_ACTIONS),

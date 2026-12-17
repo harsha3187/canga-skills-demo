@@ -190,6 +190,20 @@ def test_a_batch_with_a_row_beyond_the_bound_is_refused_naming_the_feature_and_r
     )
 
 
+def test_a_batch_refusal_counts_rows_for_the_feature_it_names_and_all_refused_rows():
+    raw = np.array([[TRAIN[i][c] for c in FEATURE_COLUMNS] for i in range(5)])
+    raw[1, FEATURE_COLUMNS.index("V1")] = standardized_out("V1", 1001.0)
+    raw[3, FEATURE_COLUMNS.index("V2")] = standardized_out("V2", 1001.0)
+
+    with pytest.raises(PaymentRefused) as refused:
+        make_model().score_raw(raw)
+
+    assert str(refused.value) == (
+        "V1 is more than 1000 train standard deviations from the train mean in 1 of 5 rows; "
+        "2 rows have a feature that far out"
+    )
+
+
 def test_a_score_at_the_threshold_is_flagged_and_one_just_below_it_is_not():
     threshold = 2.5
     below = float(np.nextafter(threshold, -np.inf))
@@ -215,9 +229,13 @@ def fail(features):
     raise RuntimeError("secret 987")
 
 
+def refuse(features):
+    raise PaymentRefused("secret 987")
+
+
 @pytest.mark.parametrize(
     "score",
-    [fail, lambda features: np.zeros((len(features), 2)), lambda features: "secret 987"],
+    [fail, refuse, lambda features: np.zeros((len(features), 2)), lambda features: "secret 987"],
 )
 def test_a_model_that_fails_answers_500_without_its_error(score, caplog):
     status, text = handle_request(make_model(score), body())
@@ -323,6 +341,8 @@ def test_the_reference_scores_are_the_ones_the_held_out_evaluation_used(setup):
     assert reference.evaluation.result.evaluation == direct.result.evaluation
     assert np.array_equal(reference.scores, setup.model().score_raw(test.features))
     assert not reference.scores.flags.writeable
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        reference.scores.setflags(write=True)
     with pytest.raises(ValueError, match="issued only by evaluate_with_reference"):
         ReferenceScores(reference.evaluation, reference.model, reference.scores)
 
@@ -352,7 +372,7 @@ def test_the_plan_holds_100_cases_both_classes_and_the_20_nearest_the_threshold(
     positions = np.searchsorted(test.row_ids, [case.row_id for case in cases])
     near = [p for p, case in zip(positions, cases, strict=True) if case.near_threshold]
     fill = [p for p, case in zip(positions, cases, strict=True) if not case.near_threshold]
-    assert [case.transaction_id for case in cases] == [f"replay-{n:03d}" for n in range(1, 101)]
+    assert [case.transaction_id for case in cases] == [f"replay-{n:03d}" for n in range(100)]
     assert [case.row_id for case in cases] == sorted(case.row_id for case in cases)
     assert set(near) == nearest(scores, threshold, scores < threshold, 10) | nearest(
         scores, threshold, scores >= threshold, 10
@@ -390,7 +410,7 @@ def test_the_endpoint_passes_the_replay_and_a_model_shifted_by_001_fails_it(setu
         0.0,
     )
     assert not shifted.passed
-    assert "case 1 (replay-001): score differs by more than 0.00001" in shifted.mismatches
+    assert "case 0 (replay-000): score differs by more than 0.00001" in shifted.mismatches
 
 
 def pick(scores, labels, *, threshold=0.0, row_ids=None, size, near):
@@ -423,12 +443,12 @@ def small_plan(threshold=1.0, scores=(0.0, 2.0)):
     cases = tuple(
         ReplayCase(
             transaction_id=f"replay-{n:03d}",
-            row_id=n * 10,
+            row_id=(n + 1) * 10,
             near_threshold=False,
             body=body(n, transaction_id=f"replay-{n:03d}"),
             expected=ScoreResponse(f"replay-{n:03d}", "mlp-seed-1", score, score >= threshold),
         )
-        for n, score in enumerate(scores, start=1)
+        for n, score in enumerate(scores)
     )
     return ReplayPlan("cd" * 32, "mlp-seed-1", threshold, 1, cases)
 
@@ -494,12 +514,12 @@ def test_a_score_off_by_exactly_the_tolerance_passes_and_one_just_past_it_fails(
     plan = small_plan()
     received = answers(plan)
 
-    received[0] = (200, ScoreResponse("replay-001", "mlp-seed-1", 1e-5, False).to_json())
+    received[0] = (200, ScoreResponse("replay-000", "mlp-seed-1", 1e-5, False).to_json())
     assert compare_replay(plan, received).passed
     just_past = float(np.nextafter(1e-5, 1.0))
-    received[0] = (200, ScoreResponse("replay-001", "mlp-seed-1", just_past, False).to_json())
+    received[0] = (200, ScoreResponse("replay-000", "mlp-seed-1", just_past, False).to_json())
     assert first_mismatch(plan, received) == (
-        "case 1 (replay-001): score differs by more than 0.00001"
+        "case 0 (replay-000): score differs by more than 0.00001"
     )
 
 
@@ -521,7 +541,7 @@ def test_an_answer_that_differs_is_named_by_case_and_field_without_quoting_it(ch
 
     mismatch = first_mismatch(small_plan(), received)
 
-    assert mismatch.startswith(f"case 1 (replay-001): {message}")
+    assert mismatch.startswith(f"case 0 (replay-000): {message}")
     assert "987" not in mismatch
 
 
@@ -535,7 +555,7 @@ def test_an_answer_that_differs_is_named_by_case_and_field_without_quoting_it(ch
         ((200, "x" * 65_537), "the answer is larger than 65536 bytes"),
         ((200, None), "the answer must be text"),
         (
-            (200, '{"transaction_id": "replay-001"}'),
+            (200, '{"transaction_id": "replay-000"}'),
             "the answer must hold exactly transaction_id, model_version, score, review_flag",
         ),
         ("secret 987", "the answer is not a (status, text) pair"),
@@ -547,7 +567,7 @@ def test_an_answer_that_is_not_a_scored_payment_fails_without_quoting_it(answer,
 
     report = compare_replay(small_plan(), received)
 
-    assert report.mismatches == (f"case 1 (replay-001): {message}",)
+    assert report.mismatches == (f"case 0 (replay-000): {message}",)
     assert report.max_score_difference == math.inf
 
 

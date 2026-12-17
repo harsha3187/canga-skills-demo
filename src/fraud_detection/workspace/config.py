@@ -62,7 +62,13 @@ ENDPOINT_ACTIONS = (
     f"{_ENDPOINTS}/write",
     f"{_ENDPOINTS}/deployments/write",
 )
-AUDITED_ACTIONS = (*ENDPOINT_ACTIONS, "Microsoft.Authorization/roleAssignments/write")
+# A holder of either can turn on the score action for themselves after the audit: by assigning a
+# role, or by editing a custom role they already hold.
+AUDITED_ACTIONS = (
+    *ENDPOINT_ACTIONS,
+    "Microsoft.Authorization/roleAssignments/write",
+    "Microsoft.Authorization/roleDefinitions/write",
+)
 # Eligible (PIM) holders can switch their role on after the audit, so they count as holders.
 AUDITED_ASSIGNMENTS = (
     "active",

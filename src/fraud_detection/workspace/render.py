@@ -20,6 +20,7 @@ from typing import Any
 from fraud_detection.workspace.config import (
     AUDITED_ACTIONS,
     AUDITED_ASSIGNMENTS,
+    ENDPOINT_AUTH_MODE,
     SCORE_ACTION,
     ConfigError,
     PrivateConfig,
@@ -143,6 +144,8 @@ def render_endpoint(settings: Settings, private: PrivateConfig) -> dict[str, str
     approved callers may hold any of its actions there, through any of its assignment kinds.
     """
     problems = []
+    if settings.hosting.auth_mode != ENDPOINT_AUTH_MODE:
+        problems.append(f"endpoint needs auth_mode {ENDPOINT_AUTH_MODE} in [hosting]")
     if private.endpoint_name is None:
         problems.append("endpoint needs endpoint_name in the private file")
     if not private.approved_callers:
