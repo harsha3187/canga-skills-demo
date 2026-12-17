@@ -794,7 +794,8 @@ To load it, pass in the version's tags: `load_scoring_model(bundle, tags)` from
 `fraud_detection.pipelines.evaluate`. It checks every tag against the bundle's files and refuses a bundle that
 differs. For example, a bundle whose threshold was edited after the test is refused with
 `the bundle differs from its tags: fingerprint, threshold`. It checks the checkpoint's digest before PyTorch loads
-the file, so a swapped `model.pt` is refused before any of it is unpickled.
+the file, so a swapped `model.pt` is refused before any of it is unpickled. The endpoint's entry script does this
+when it starts; see [Serve it from Azure ML, for #28](#serve-it-from-azure-ml-for-28).
 
 Running `run evaluate` again reuses that version. A version for the same winner with other tags is refused.
 
@@ -850,7 +851,9 @@ It scores each row again, alone, through the same code the endpoint runs, and re
 differs. `plan.to_json()` is the text of `replay_plan.json`. `.gitignore` keeps it out of Git, because it holds
 test rows. Keep its `plan_id` somewhere you trust, for example with the registered model version (#26).
 
-#28 reads the plan with `ReplayPlan.from_json(text, expected_id=plan_id)`, sends each case's `body` to the
+#28 reads the plan with `check_replay_plan(text, tags)` from `fraud_detection.serving`, passing the registered
+version's tags. It reads the plan with `ReplayPlan.from_json(text, expected_id=tags["replay_plan_id"])`, and
+refuses a plan made for another split, model version or threshold. #28 sends each case's `body` to the
 endpoint, and passes the `(status, text)` answers, in order, to `compare_replay(plan, answers)`. The report
 passes only when every answer is 200 with the case's ID, model version and flag, and a score within 0.00001 of
 the recorded one. A mismatch names the case and the field, never what came back. For example,
@@ -858,6 +861,50 @@ the recorded one. A mismatch names the case and the field, never what came back.
 
 The endpoint's sign-in and who may call it are set up in the workspace section, under "Who can call the scoring
 endpoint, for #28".
+
+### Serve it from Azure ML, for #28
+
+`src/score.py` is the endpoint's entry script. The Azure ML inference server runs it: `init()` once per worker,
+then `run()` for each request. The deployment sets `code` to the repository's `src` folder, the same folder the
+components upload, and `scoring_script: score.py`, so the script and the `fraud_detection` package go up
+together.
+
+The deployment also sets the environment variable `FRAUD_MODEL_TAGS` to the registered version's 12 tags, as one
+JSON object of strings, for example `{"model_version": "repeat-1-seed2-1a8a7239c23b", "threshold": "-0.05", …}`.
+Azure ML mounts the model at `$AZUREML_MODEL_DIR`, and `init()` loads `$AZUREML_MODEL_DIR/bundle` with
+`load_scoring_model` (D-72). It refuses to start, and the server stops before it answers a payment, when:
+
+- a bundle file differs from its tag. For example, a `threshold` tag of `"0.25"` on a bundle frozen at `-0.05`
+  gives `the bundle differs from its tags: threshold`;
+- `FRAUD_MODEL_TAGS` is missing, isn't JSON, lacks a tag or has an extra one, repeats a tag, holds a value that
+  isn't text, or is longer than 8 KiB, or its `replay_plan_id` isn't 64 lowercase hexadecimal characters;
+- `$AZUREML_MODEL_DIR` is missing or holds no `bundle` folder.
+
+The reason names the variable or the tags, never a value, because the server writes it to the deployment's log.
+
+`run()` reads at most 16,385 bytes of the request, so a larger one gets the contract's 400 without the script
+holding it. (The server itself may read up to 1 MiB of a larger body ahead of the script.) It gives
+`handle_request`'s status and JSON as the answer, with `Content-Type: application/json`. A body that ends before
+its `Content-Length`, or that the server fails to read, reaches `handle_request` as an `IncompleteBody` (D-77) and
+gets the contract's 500 "the payment was not scored", so a payment cut off in transit is never scored (D-76).
+For example, a valid payment sent with a `Content-Length` 32 bytes larger than it gets 500, not 200.
+
+On a managed online endpoint, Azure ML turns every answer other than 200 into 424, and puts the script's status
+in the `ms-azureml-model-error-statuscode` header (D-74). For example, a payment with `Class` gets 424, with
+`ms-azureml-model-error-statuscode: 400`. Any answer other than 200 still means the payment was not scored, so the
+caller's rule stays the same. #28 checks this on the live endpoint, including whether the JSON reason reaches the
+caller. The owner's approval of the 424 is pending on #56.
+
+The bundle doesn't name its replay plan, so `init()` only checks that `replay_plan_id` is well formed (D-73).
+#28 calls `check_replay_plan` with the registered tags before it sends any case, so a wrong plan ID stops the
+replay. Whether the endpoint should also check the plan ID when it starts is the owner's choice, pending on #56.
+
+The endpoint needs its own environment, not `components/train/environment.yml`, because
+`azureml-inference-server-http` 1.6.1 pins `pydantic~=2.12.0` and the training environment pins 2.14.4. It holds
+the inference server, PyTorch and NumPy. #81 renders the deployment and pins that environment. To try the script
+on your machine, install those in a separate virtual environment, set `FRAUD_MODEL_TAGS` and `AML_APP_ROOT=src`,
+and run `azmlinfsrv --entry_script src/score.py --model_dir <folder that holds bundle/> --port 5001`. Then `POST`
+a payment to `http://127.0.0.1:5001/score`.
 
 ## Tune the loop
 

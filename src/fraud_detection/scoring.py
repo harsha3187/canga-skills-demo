@@ -73,6 +73,14 @@ class ReplayRefused(ValueError):
     """A replay can't be built, read or trusted."""
 
 
+class IncompleteBody(Exception):
+    """A request body that didn't arrive whole, so there is no payment to score (#69).
+
+    `handle_request` answers it with the fixed 500. Its message is the reason the body is
+    incomplete, never a byte of the body.
+    """
+
+
 class _Unreadable(ValueError):
     pass
 
@@ -321,10 +329,13 @@ def handle_request(model: ScoringModel, body: object) -> tuple[int, str]:
 
     200 holds the `ScoreResponse`, 400 the reason the payment was refused, and 500 says only that
     the payment was not scored; the error's own text isn't sent or logged, as it may quote values.
+    A body the server didn't receive whole comes as an `IncompleteBody` and gets the 500 unscored.
     """
     if not isinstance(model, ScoringModel):
         raise TypeError("handle_request needs a ScoringModel")
     try:
+        if isinstance(body, IncompleteBody):
+            raise body
         answer = model.score_payment(body)
     except PaymentRefused as error:
         return 400, json.dumps({"error": str(error)})
