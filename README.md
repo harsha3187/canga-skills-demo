@@ -661,8 +661,8 @@ does the first real run. CI runs the same jobs on this machine, on synthetic dat
 - `src/.amlignore` also leaves local secrets, data and models out of the upload, at any depth, for an upload made
   some other way. The Azure ML SDK reads only that file, not the repository's `.gitignore`. When you add a rule
   to `.gitignore` that applies at any depth, such as `*.parquet`, copy it to `src/.amlignore` too. Use only
-  letters, digits and `_ . - * [ ] /` in a rule there, so the SDK and Git match it alike; in particular, never
-  start one with `!`. `tests/test_repository_hygiene.py` checks both.
+  letters, digits, `_ . - * /` and `[ ]` sets of letters and digits in a rule there, so the SDK and Git match it
+  alike; in particular, never start one with `!`. `tests/test_repository_hygiene.py` checks both.
 - The checkout stays at that commit until the command ends. Each job uploads the checkout when it is submitted,
   and `run train` submits the test only after training, hours later. So the driver checks again before each
   submission. If you checked out another branch meanwhile, it submits nothing and asks you to check the commit

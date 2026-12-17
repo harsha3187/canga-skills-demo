@@ -106,6 +106,16 @@ class DriverRefused(Exception):
     """The driver stopped before submitting or registering anything more. Safe to show."""
 
 
+class IgnoredFilesInSrc(DriverRefused):
+    """`src/` holds files that Git ignores, which a job's upload could take."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "src/ holds files that Git ignores, which a job could upload; list them with"
+            " `git status --ignored src`, move them out of src/, then run again"
+        )
+
+
 @dataclass(frozen=True)
 class JobInfo:
     status: str
@@ -267,14 +277,18 @@ def clean_commit(root: Path = ROOT) -> str:
     they match the commit. A file that Git ignores isn't a change, but a job could still upload
     it, so one in `src/` is refused too. For example, `src/out/creditcard.csv` or a Vim swap file
     of `src/kaggle.json`. Only `__pycache__` folders are allowed, because the upload always leaves
-    them out.
+    them out. Git quotes paths it can't print as plain ASCII, so any file name can be checked.
     """
     try:
         changed = _git(
             ["status", "--porcelain", "--untracked-files=all", "--", "src", "components"], root
         )
         ignored = _git(
-            ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", "src"], root
+            [
+                *("-c", "core.quotePath=true", "ls-files", "--others", "--ignored"),
+                *("--exclude-standard", "--", "src"),
+            ],
+            root,
         )
         head = _git(["rev-parse", "--verify", "HEAD^{commit}"], root)
     except (OSError, subprocess.TimeoutExpired):
@@ -284,12 +298,9 @@ def clean_commit(root: Path = ROOT) -> str:
     if changed.stdout.strip():
         raise DriverRefused("src/ or components/ has changes; commit them, then run again")
     if any(
-        path and "__pycache__" not in path.split("/")[:-1] for path in ignored.stdout.split("\0")
+        path and "__pycache__" not in path.split("/")[:-1] for path in ignored.stdout.split("\n")
     ):
-        raise DriverRefused(
-            "src/ holds files that Git ignores, which a job could upload; list them with"
-            " `git status --ignored src`, move them out of src/, then run again"
-        )
+        raise IgnoredFilesInSrc
     commit = head.stdout.strip()
     if not _HEX40.fullmatch(commit):
         raise DriverRefused("HEAD is not a SHA-1 commit")
@@ -380,6 +391,8 @@ def _check_checkout(name: str, target: Target, owner: Owner) -> None:
     expected = target.lineage.code_commit
     try:
         unchanged = owner.commit() == expected
+    except IgnoredFilesInSrc as error:
+        raise DriverRefused(f"{name} was not submitted: {error}") from None
     except DriverRefused:
         unchanged = False
     if not unchanged:

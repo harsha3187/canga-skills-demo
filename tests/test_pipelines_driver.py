@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import subprocess
 import sys
 import types
@@ -169,6 +170,8 @@ class Checkout:
         self.change, self.head, self.dirty = change, LINEAGE.code_commit, False
 
     def commit(self):
+        if self.dirty and self.change == "ignored":
+            raise driver.IgnoredFilesInSrc
         if self.dirty:
             raise DriverRefused("src/ or components/ has changes; commit them, then run again")
         return self.head
@@ -202,6 +205,19 @@ def test_a_checkout_that_changes_during_training_submits_no_test(owner, change):
     driver.train(jobs, owner.target, moving)
     with pytest.raises(DriverRefused, match=f"{NAMES['evaluation']} {NOT_SUBMITTED}"):
         driver.evaluate(jobs, owner.target, moving)
+    assert jobs.submitted == [NAMES["training"]]
+
+
+def test_a_file_git_ignores_in_src_during_training_submits_no_test_and_says_so(owner):
+    checkout = Checkout("ignored")
+    moving = Owner(connect=None, commit=checkout.commit, sleep=checkout.sleep, out=owner.owner.out)
+    jobs = FakeJobs(split=[COMPLETED])
+    driver.train(jobs, owner.target, moving)
+    with pytest.raises(DriverRefused) as refused:
+        driver.evaluate(jobs, owner.target, moving)
+    assert str(refused.value).startswith(
+        f"{NAMES['evaluation']} was not submitted: src/ holds files that Git ignores"
+    )
     assert jobs.submitted == [NAMES["training"]]
 
 
@@ -475,6 +491,25 @@ def test_clean_commit_refuses_files_in_src_that_git_ignores(tmp_path):
             clean_commit(repo)
         (repo / "src" / name).unlink()
     assert clean_commit(repo)
+
+
+def test_clean_commit_reads_file_names_that_are_not_utf8(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.csv\n__pycache__/\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    (repo / "src" / "__pycache__").mkdir()
+    try:
+        (repo / "src" / "__pycache__" / os.fsdecode(b"\xff.pyc")).write_bytes(b"\0")
+    except OSError:
+        pytest.skip("this file system needs UTF-8 file names")
+    assert clean_commit(repo)
+    (repo / "src" / os.fsdecode(b"\xff.csv")).write_text("Time\n", encoding="utf-8")
+    with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):
+        clean_commit(repo)
 
 
 @pytest.fixture

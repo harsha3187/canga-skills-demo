@@ -6,9 +6,10 @@
 # __pycache__, so these rules matter most for an upload made some other way.
 #
 # Every .gitignore rule that applies at any depth is copied here. Rules use only letters, digits
-# and _ . - * [ ] /, where the SDK and Git match alike, so no rule starts with "!". The SDK matches
-# case-sensitively, so *.csv doesn't cover DATA.CSV. tests/test_repository_hygiene.py checks this
-# file.
+# and _ . - * / plus [ ] sets of letters and digits, which the SDK and Git match alike, so no rule
+# starts with "!". The SDK matches case-sensitively, so *.csv doesn't cover DATA.CSV; Git may not, on
+# a checkout that ignores case, but the driver refuses such a file before it uploads.
+# tests/test_repository_hygiene.py checks this file.
 
 # OS and editors. An editor's swap file holds a copy of the file being edited, such as
 # .kaggle.json.swp.
@@ -17,6 +18,9 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+# A Git folder made inside src/, by `git init` there or by a submodule. Git never lists one, so the
+# driver can't see what it holds.
+.git
 
 # Secrets and credentials
 .env
