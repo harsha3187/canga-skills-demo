@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import time
 
 import pytest
 
@@ -127,6 +128,14 @@ def test_wrong_row_and_fraud_counts_fail(rows, kaggle_csv):
         ("Infinity", "non-finite value"),
         ("1e999", "non-finite value"),
         ("12abc", "not a number"),
+        (".", "not a number"),
+        ("e5", "not a number"),
+        ("1e", "not a number"),
+        ("1e+", "not a number"),
+        ("+", "not a number"),
+        ("1.2.3", "not a number"),
+        ("0x1A", "not a number"),
+        ("inf", "non-finite value"),
         ("\u0663", "not a number"),
         ("\uff11", "not a number"),
         ("1_0", "not a number"),
@@ -141,6 +150,47 @@ def test_a_bad_feature_cell_fails_without_echoing_the_value(rows, kaggle_csv, va
     assert report.problems == (f"row 3, column V5: {message}",)
     if value.strip():
         assert all(value not in problem for problem in report.problems)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "0",
+        "42",
+        "-7",
+        "+3",
+        "1.",
+        "1.5",
+        ".5",
+        "-.5",
+        "+0.25",
+        "1e5",
+        "1E-5",
+        "2.5e+10",
+        "-.5e3",
+        "7.E2",
+    ],
+)
+def test_plain_decimal_numbers_pass(rows, kaggle_csv, value):
+    report = check(replace_cell(kaggle_csv(rows), 3, "V5", value))
+
+    assert report.problems == ()
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1" * 60_000 + "x", "1" * 30_000 + "." + "1" * 30_000 + "x", "-" + "1" * 60_000 + ".e5x"],
+)
+def test_a_long_cell_that_is_not_a_number_is_refused_in_linear_time(rows, kaggle_csv, value):
+    data = replace_cell(kaggle_csv(rows), 3, "V5", value)
+
+    start = time.perf_counter()
+    report = check(data)
+    elapsed = time.perf_counter() - start
+
+    assert report.problems == ("row 3, column V5: not a number",)
+    # The quadratic pattern took about a minute here; the linear one takes a few milliseconds.
+    assert elapsed < 1.0
 
 
 @pytest.mark.parametrize("value", ['"2"', '"0.5"', "-1"])

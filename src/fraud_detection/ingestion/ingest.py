@@ -99,7 +99,15 @@ def _obtain(
         problems.append("staged: the staged input is not a regular file")
         return None
     local = temp / FILE_NAME
-    shutil.copyfile(staged_csv, local)
+    try:
+        shutil.copyfile(staged_csv, local)
+    except OSError as error:
+        # Free a partial copy first, so a full disk can still take the report. Only the kind of
+        # failure is shown; the text could quote a mount path.
+        with contextlib.suppress(OSError):
+            local.unlink(missing_ok=True)
+        problems.append(f"staged: could not copy the staged file ({type(error).__name__})")
+        return None
     return local
 
 
@@ -174,7 +182,10 @@ def ingest(
     fetch: Fetch = kaggle_fetch,
     workdir: Path | None = None,
 ) -> IngestResult:
-    """Get, check and publish creditcard.csv. Always writes the report; the CSV only on a pass."""
+    """Get, check and publish creditcard.csv. Writes the report on a pass and on every failed check,
+    including a failed download or staged copy; the CSV only on a pass. An unexpected error, such as
+    an output folder that can't be written, writes no fresh report, tries to remove every output,
+    and is raised."""
     if mode not in ("kaggle", "staged"):
         raise ValueError("mode must be kaggle or staged")
     if (mode == "staged") != (staged_csv is not None):
