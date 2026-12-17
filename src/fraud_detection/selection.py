@@ -355,6 +355,8 @@ class FinalistSummary:
                 raise ValueError("a finalist's runs must share their params; only the seed differs")
             if run.versions["input"] != first.versions["input"]:
                 raise ValueError("a finalist's runs must share the input data version")
+            if run.versions.get("code") != first.versions.get("code"):
+                raise ValueError("a finalist's runs must share the code version")
         object.__setattr__(self, "runs", runs)
 
     @property
@@ -409,6 +411,8 @@ class FinalistRanking:
         _one_validation_record(finalist.median_run.validation_rows for finalist in finalists)
         if len({finalist.seeds for finalist in finalists}) != 1:
             raise ValueError("all finalists must use the same seeds")
+        if len({finalist.median_run.versions.get("code") for finalist in finalists}) != 1:
+            raise ValueError("all finalists must come from the same code version")
         keys = [ranking_key(finalist.median_run) for finalist in finalists]
         if keys != sorted(keys):
             raise ValueError("finalists must be in ranking order of their median runs")

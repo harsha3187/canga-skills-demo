@@ -1,7 +1,9 @@
 """Shared test fixtures. The fake price API answers from a synthetic catalog, so no test needs the
 network or real prices."""
 
+import functools
 import hashlib
+import itertools
 import json
 import re
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -9,6 +11,11 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import pytest
 
 from fraud_detection.ingestion.source import ExpectedDataset
+from fraud_detection.pipelines import runs
+from fraud_detection.pipelines.plan import planned, stage_runs
+from fraud_detection.pipelines.runs import Lineage, train_run
+from fraud_detection.pipelines.select import STAGE_NEEDS, STEP_STAGE, STEPS, choices_for, run_step
+from fraud_detection.pipelines.tracking import job_run
 from fraud_detection.splitting.partitions import load_manifest, read_training_partitions
 from fraud_detection.splitting.split import MANIFEST_NAME, ROLES, manifest_digest, split_dataset
 from fraud_detection.synthetic import COLUMNS, make_transactions
@@ -256,3 +263,169 @@ def _read_component_yaml(path):
 @pytest.fixture(scope="session")
 def read_component_yaml():
     return _read_component_yaml
+
+
+class _Info:
+    def __init__(self, run_id):
+        self.run_id = run_id
+
+
+class _ActiveRun:
+    def __init__(self, mlflow, run_id):
+        self._mlflow, self.info = mlflow, _Info(run_id)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, error, traceback):
+        self._mlflow.end_run(status="FINISHED" if kind is None else "FAILED")
+        return False
+
+
+class FakeMlflow:
+    """The few `mlflow` functions the jobs use, over an in-memory tree of runs.
+
+    Like MLflow, a second run needs `nested=True`, and every call logs into the innermost run.
+    """
+
+    def __init__(self):
+        self.runs, self.stack = {}, []
+
+    def active_run(self):
+        return _ActiveRun(self, self.stack[-1]) if self.stack else None
+
+    def start_run(self, run_name=None, nested=False):
+        if self.stack and not nested:
+            raise RuntimeError("a run is already active; start a nested one")
+        run_id = f"run{len(self.runs):04d}"
+        self.runs[run_id] = {
+            "name": run_name,
+            "parent": self.stack[-1] if self.stack else None,
+            "status": "RUNNING",
+            "params": {},
+            "metrics": {},
+            "tags": {},
+            "artifacts": {},
+        }
+        self.stack.append(run_id)
+        return _ActiveRun(self, run_id)
+
+    def end_run(self, status="FINISHED"):
+        self.runs[self.stack.pop()]["status"] = status
+
+    def _top(self):
+        return self.runs[self.stack[-1]]
+
+    def log_params(self, params):
+        top = self._top()["params"]
+        assert not set(params) & set(top), "MLflow refuses a param logged twice"
+        top.update({key: str(value) for key, value in params.items()})
+
+    def log_metrics(self, metrics):
+        self._top()["metrics"].update(metrics)
+
+    def set_tags(self, tags):
+        self._top()["tags"].update(tags)
+
+    def log_dict(self, dictionary, artifact_file):
+        self._top()["artifacts"][artifact_file] = json.loads(json.dumps(dictionary))
+
+    def named(self, name):
+        """The one run called name."""
+        (run,) = (run for run in self.runs.values() if run["name"] == name)
+        return run
+
+    def children(self, run_id):
+        return [key for key, run in self.runs.items() if run["parent"] == run_id]
+
+
+@pytest.fixture
+def fake_mlflow():
+    return FakeMlflow()
+
+
+WALK_EPOCHS = 2
+
+
+class Walk:
+    """All 34 planned runs and the four selection steps, on a synthetic frozen split.
+
+    Each run trains for `WALK_EPOCHS` epochs. Tests share one walk, so they must copy a folder
+    before changing it.
+    """
+
+    def __init__(self, root, frozen):
+        self.root, self.frozen = root, frozen
+        self.lineage = Lineage("a" * 40, "b" * 64, "c" * 64, frozen.split_id)
+        self.mlflow = FakeMlflow()
+        self.runs, self.steps = {}, {}
+
+    @property
+    def data(self):
+        return {
+            "manifest_folder": self.frozen.folders["manifest"],
+            "train_folder": self.frozen.folders["train"],
+            "validation_folder": self.frozen.folders["validation"],
+        }
+
+    def train(self, run_id):
+        stage = planned(run_id).stage
+        selection = self.steps[STAGE_NEEDS[stage]] if stage in STAGE_NEEDS else None
+        folder = self.root / "runs" / run_id
+        with job_run(self.mlflow, self.lineage.to_json()) as payloads:
+            train_run(
+                run_id,
+                choices=choices_for(run_id, selection, self.lineage),
+                lineage=self.lineage,
+                **self.data,
+                pretrained_folder=self.runs.get("compare-autoencoder"),
+                out_folder=folder,
+                payloads=payloads,
+                started=0.0,
+                clock=lambda: 0.0,
+            )
+        self.runs[run_id] = folder
+
+    def run_folders(self, step):
+        return [self.runs[run.run_id] for run in stage_runs(STEP_STAGE[step])]
+
+    def select(self, step, *, out=None, previous=None, run_folders=None, **keywords):
+        if previous is None and step != "setup":
+            previous = self.steps[STEPS[STEPS.index(step) - 1]]
+        # Each timed scoring call takes one tick, so ties between runs break the same way each time.
+        keywords.setdefault("clock", functools.partial(next, itertools.count()))
+        with job_run(self.mlflow, self.lineage.to_json()) as payloads:
+            return run_step(
+                step,
+                lineage=self.lineage,
+                run_folders=self.run_folders(step) if run_folders is None else run_folders,
+                previous_folder=previous,
+                **self.data,
+                out_folder=out or self.root / "select" / step,
+                payloads=payloads,
+                **keywords,
+            )
+
+    def walk(self):
+        for step, stage in STEP_STAGE.items():
+            for run in stage_runs(stage):
+                self.train(run.run_id)
+            self.select(step)
+            self.steps[step] = self.root / "select" / step
+
+
+@pytest.fixture(scope="session")
+def walked(tmp_path_factory):
+    root = tmp_path_factory.mktemp("walk")
+    walk = Walk(root, Frozen(root, kaggle_csv_bytes))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runs, "EPOCHS", WALK_EPOCHS)
+        walk.walk()
+    return walk
+
+
+@pytest.fixture
+def walk(walked, monkeypatch):
+    """The shared walk, with runs checked against its epochs."""
+    monkeypatch.setattr(runs, "EPOCHS", WALK_EPOCHS)
+    return walked

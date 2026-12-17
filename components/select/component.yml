@@ -1,0 +1,132 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: fraud_select
+display_name: Choose from one training stage
+version: "1"
+is_deterministic: false
+description: >-
+  Runs one of the four selection steps: setup (12 screens give the feature set and imbalance option),
+  finalists (the best 2 of 5 approaches), configs (each finalist's best search trial) or freeze (each
+  finalist's median seed; the better median is the winner). It checks every run folder against the plan and
+  the lineage, scores each model again on validation, and writes selection.json, or frozen.json with copies
+  of the six repeat runs. A run that stopped for time, or any missing or changed run, stops the workflow.
+  It never mounts the test partition.
+inputs:
+  step:
+    type: string
+    enum: [setup, finalists, configs, freeze]
+    description: The selection step.
+  code_commit:
+    type: string
+    description: The Git commit the driver submitted, 40 hexadecimal characters.
+  environment_sha256:
+    type: string
+    description: The SHA-256 of this job environment, from the driver.
+  manifest:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's manifest.json.
+  train:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's train.csv.
+  validation:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's validation.csv.
+  previous:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: The earlier step's output. Every step but setup needs it.
+  run_01:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 1 of the step's stage, in plan order.
+  run_02:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 2 of the step's stage, in plan order.
+  run_03:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 3 of the step's stage, in plan order.
+  run_04:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 4 of the step's stage, in plan order.
+  run_05:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 5 of the step's stage, in plan order.
+  run_06:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 6 of the step's stage, in plan order.
+  run_07:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 7 of the step's stage, in plan order.
+  run_08:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 8 of the step's stage, in plan order.
+  run_09:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 9 of the step's stage, in plan order.
+  run_10:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 10 of the step's stage, in plan order.
+  run_11:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 11 of the step's stage, in plan order.
+  run_12:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: Run folder 12 of the step's stage, in plan order.
+outputs:
+  selection:
+    type: uri_folder
+    mode: upload
+    description: Holds selection.json, or frozen.json and the six repeat runs after freeze.
+code: ../../src
+environment:
+  image: mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:20261209.v2
+  conda_file: ../train/environment.yml
+command: >-
+  python -m fraud_detection.pipelines select
+  --step ${{inputs.step}}
+  --code-commit ${{inputs.code_commit}}
+  --environment-sha256 ${{inputs.environment_sha256}}
+  --manifest ${{inputs.manifest}}
+  --train ${{inputs.train}}
+  --validation ${{inputs.validation}}
+  $[[--previous ${{inputs.previous}}]]
+  $[[--run ${{inputs.run_01}}]]
+  $[[--run ${{inputs.run_02}}]]
+  $[[--run ${{inputs.run_03}}]]
+  $[[--run ${{inputs.run_04}}]]
+  $[[--run ${{inputs.run_05}}]]
+  $[[--run ${{inputs.run_06}}]]
+  $[[--run ${{inputs.run_07}}]]
+  $[[--run ${{inputs.run_08}}]]
+  $[[--run ${{inputs.run_09}}]]
+  $[[--run ${{inputs.run_10}}]]
+  $[[--run ${{inputs.run_11}}]]
+  $[[--run ${{inputs.run_12}}]]
+  --out ${{outputs.selection}}

@@ -1,0 +1,65 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: fraud_train
+display_name: Train one planned run
+version: "1"
+is_deterministic: false
+description: >-
+  Trains one of the 34 planned runs, for example search-1-03, on the train partition of the pinned split
+  and scores it once on validation. Everything but the run ID comes from the run plan in code and from the
+  earlier selection step's output, so no node can choose its own settings. Training stops at an epoch
+  boundary before 50 minutes and keeps its best epoch; a run cut short this way stops the workflow at the
+  next selection step. It writes model.pt, feature_transform.json and, last, run.json, and logs the
+  validation result in its own MLflow run. It never mounts the test partition.
+inputs:
+  run_id:
+    type: string
+    description: A run ID from fraud_detection.pipelines.plan, for example screen-log_amount-focal.
+  code_commit:
+    type: string
+    description: The Git commit the driver submitted, 40 hexadecimal characters.
+  environment_sha256:
+    type: string
+    description: The SHA-256 of this job environment, from the driver.
+  manifest:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's manifest.json.
+  train:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's train.csv.
+  validation:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's validation.csv.
+  selection:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: The earlier selection step's output. Every stage but screening needs it.
+  pretrained:
+    type: uri_folder
+    optional: true
+    mode: ro_mount
+    description: The compare-autoencoder run folder, for an encoder classifier's encoder.
+outputs:
+  run:
+    type: uri_folder
+    mode: upload
+    description: Holds model.pt, feature_transform.json and run.json.
+code: ../../src
+environment:
+  image: mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:20261209.v2
+  conda_file: environment.yml
+command: >-
+  python -m fraud_detection.pipelines train
+  --run-id ${{inputs.run_id}}
+  --code-commit ${{inputs.code_commit}}
+  --environment-sha256 ${{inputs.environment_sha256}}
+  --manifest ${{inputs.manifest}}
+  --train ${{inputs.train}}
+  --validation ${{inputs.validation}}
+  $[[--selection ${{inputs.selection}}]]
+  $[[--pretrained ${{inputs.pretrained}}]]
+  --run-out ${{outputs.run}}

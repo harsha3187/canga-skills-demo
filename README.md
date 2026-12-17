@@ -635,6 +635,170 @@ float32 are refused. No error repeats a value the caller sent. A missing, extra 
 payload's position, for example `payload 3`. A negative or non-finite value gives only its raw column, for
 example `raw column Amount`. A result too large for float32 gives neither.
 
+## Train, tune and test in Azure ML
+
+`python -m fraud_detection.pipelines` (#25) turns the plan into Azure ML jobs and runs them in three steps:
+prepare the data, train and choose a model, then test it once. Nothing runs in Azure until #18 is approved. #26
+does the first real run. CI runs the same jobs on this machine, on synthetic data, and never calls Azure.
+
+### Before you start
+
+- The workspace and the CPU cluster exist (#18), `.azureml/private.toml` names them, and you have signed in with
+  `az login`.
+- `KAGGLE_V3_SHA256` and `FROZEN_SPLIT_ID` are both pinned. See [Pin the digest first](#pin-the-digest-first)
+  and [Pin the split ID second](#pin-the-split-id-second). Until then, every command refuses.
+- `src/` and `components/` are committed. The jobs upload those folders from your checkout and record the commit,
+  so the driver refuses to start while they have changes. Other files, such as this README, don't matter.
+- The checkout stays at that commit until the command ends. Each job uploads the checkout when it is submitted,
+  and `run train` submits the test only after training, hours later. So the driver checks again before each
+  submission. If you checked out another branch meanwhile, it submits nothing and asks you to check the commit
+  out again. Use a second worktree to look at other branches while a command runs.
+
+### The commands
+
+`render` writes the four job files and submits nothing. It needs no Azure packages:
+
+```sh
+PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.pipelines render
+```
+
+The `run` commands talk to the workspace, so they add the Azure ML packages:
+
+```sh
+AZURE="--with azure-ai-ml==1.36.0 --with azure-identity==1.27.1"
+PYTHONPATH=src .tools/bin/uv run --no-sync $AZURE python -m fraud_detection.pipelines run prepare
+PYTHONPATH=src .tools/bin/uv run --no-sync $AZURE python -m fraud_detection.pipelines run train
+```
+
+| Command | What it does |
+|---|---|
+| `render` | Writes `ingest.yml`, `split.yml`, `training.yml` and `evaluation.yml` to `.azureml/rendered/pipelines/`, and prints each job's name. |
+| `run prepare` | Runs the ingest job, registers its checked file as `creditcardfraud` version 1, then runs the split job. |
+| `run train` | Checks the live cluster against `azureml/workspace.toml`, runs the training job, then does `run evaluate`. |
+| `run evaluate` | Runs the one test of the chosen model, then registers it as model `fraud-detection`. |
+
+Each `run` command writes the job files again first, so you never submit stale ones. Both take `--settings` and
+`--private` if your files aren't in the usual places. `--help` lists every option.
+
+### Job names, and running a command again
+
+Every job has a fixed name made from the pins. For example, if the data digest starts `3f2a91c07b4e` and the split
+ID starts `9c1e5d27a8b0`:
+
+| Job | Name |
+|---|---|
+| ingest | `fraud-ingest-3f2a91c07b4e` |
+| split | `fraud-split-9c1e5d27a8b0` |
+| training | `fraud-train-9c1e5d27a8b0` |
+| evaluation | `fraud-test-9c1e5d27a8b0` |
+
+So running a command again never starts a second copy. The driver looks the job up by its name first:
+
+- If the job doesn't exist yet, it submits it.
+- If it's still running, it waits for it.
+- If it completed, it goes on to the next step.
+- If it failed or was cancelled, it stops and doesn't submit it again. Ask the owner.
+
+For example, if your laptop sleeps during `run train`, run it again. It prints
+`fraud-train-9c1e5d27a8b0: already submitted, so it is not submitted again` and carries on waiting. The driver
+checks once a minute and prints only job names, step names and statuses, never logs, links or resource IDs. It
+also hides the Azure SDK's own log lines and notices while it runs, because some of them hold links.
+
+If the training job was submitted from another commit, the driver names that commit and asks you to check it out,
+because one split gets one training job. The ingest and split jobs give the same result from any commit, so a
+finished one is reused.
+
+### The training job
+
+`fraud-train-…` is one pipeline of 38 steps: the 34 planned runs, and 4 selection steps that read their results.
+
+| Stage | Runs | Then |
+|---|---|---|
+| screen | 12: the MLP on each of the 3 feature sets with each of the 4 imbalance options | `select_setup` picks the feature set and imbalance option. |
+| compare | 4: the residual MLP, the Transformer, the autoencoder and the encoder classifier | `select_finalists` picks the 2 best approaches. |
+| search | 12: 6 learning rate and dropout trials for each finalist | `select_configs` picks each finalist's best trial. |
+| repeat | 6: each best trial again with seeds 1, 2 and 3 | `select_freeze` freezes the winner and its threshold. |
+
+Each stage waits for the selection step before it. Every encoder classifier starts from the compare stage's
+autoencoder. Each run logs its settings and scores to MLflow under its run ID, for example
+`screen-raw_amount-weighted`. The model files stay in the job's output folder.
+
+Every job, step and MLflow run is tagged with what it was built from: `code_commit`, `environment_sha256`,
+`data_sha256` and `split_id`. So an MLflow run such as `screen-raw_amount-weighted` names its commit and split,
+even when you find it on its own. A run's own code can't change those tags; a run that tries fails.
+
+### The limits
+
+These limits come from decision #9. The driver and the job files enforce them; nothing raises them automatically.
+
+| Limit | Value |
+|---|---|
+| Runs | 34 in all, fixed in `fraud_detection.pipelines.plan`. Settings that ask for more are refused. |
+| Runs at once | At most 4, because the cluster has at most 4 nodes. The driver checks the live cluster's size, node counts and idle time against `azureml/workspace.toml` before training. |
+| Time per job | 60 minutes. Training stops 10 minutes early, so the run can still save and log. |
+| Epochs | At most 50, and a run stops after 5 epochs without a better validation score. |
+| Machine | One `Standard_D8s_v3` CPU node per job. |
+
+When the 34 runs are used, the training job is done. If it fails, the driver stops with `limits are exhausted;
+ask the owner (decision #9)`, and lists the steps that didn't complete, for example `select_setup: Failed`.
+
+### What each job can read
+
+| Job | Reads | Writes |
+|---|---|---|
+| training | `manifest`, `train` and `validation` of the pinned split | the frozen winner |
+| evaluation | the frozen winner, the split, and `test` (read-only) | a claim, the test report, the model bundle |
+
+The training job never gets `test` or the raw `creditcardfraud` file. `render` checks every job file before it
+writes it, and refuses one that binds anything else. For example, a training file that names the test folder is
+never written.
+
+### Testing once
+
+The evaluation job writes a claim to `test-claims/<split ID>/` before it opens `test.csv`. If the job is retried:
+
+- and the first try finished testing, the retry reuses the stored result and never opens `test.csv` again. It
+  prints `tested: model …, from the stored result; test was not read again`.
+- and the first try stopped part way, the retry refuses, because the test rows may have been read. Ask the owner.
+
+### The registered model
+
+After the test, the driver downloads the evaluation and checks it, then loads the downloaded bundle as the
+endpoint will. Then it uploads that checked copy as a new version of model `fraud-detection`. It never registers
+the folder in the store, because that folder could change after the check. The copy holds only the bundle's four
+files: `model.pt`, `feature_transform.json`, `run.json` and `frozen.json`. Anything else in the output, such as a
+`.amlignore` file that would make the upload skip `model.pt`, is left behind. The version's tags say exactly what
+it is:
+
+- the commit, environment, data digest and split ID it was built from;
+- `run_id` and `model_version` of the winner, for example `repeat-1-seed2` and `repeat-1-seed2-1a8a7239c23b`;
+- `model_sha256`, the checkpoint's digest, and `transform_id`, `score_kind` and `threshold`;
+- `fingerprint`, which names the frozen winner, and `replay_plan_id`, for checking the endpoint's answers.
+
+To load it, pass in the version's tags: `load_scoring_model(bundle, tags)` from
+`fraud_detection.pipelines.evaluate`. It checks every tag against the bundle's files and refuses a bundle that
+differs. For example, a bundle whose threshold was edited after the test is refused with
+`the bundle differs from its tags: fingerprint, threshold`. It checks the checkpoint's digest before PyTorch loads
+the file, so a swapped `model.pt` is refused before any of it is unpickled.
+
+Running `run evaluate` again reuses that version. A version for the same winner with other tags is refused.
+
+### When the ingest job fails
+
+The ingest job uses KaggleHub without a sign-in. If Kaggle starts asking for one, the job fails and its report
+says why. The driver stops with `its report says why; a job name is used once, so ask the owner`. The staged
+route in [The two routes](#the-two-routes) needs the owner to upload the file, so it isn't automatic.
+
+### The job environment
+
+The train, select and evaluate components share `components/train/environment.yml`. It pins every package to
+one version and its SHA-256, and allows wheels only, so a job can't install anything else. Every run records
+`environment_sha256`, a digest of the image name and that file, beside the commit. The ingest and split jobs run in
+their own environments, `components/data/environment.yml` and `components/split/environment.yml`, so their
+`environment_sha256` tag is the digest of their own file. To change a pin, edit
+`components/train/requirements.in`, run the command at the top of `environment.yml`, and change both files in one
+reviewed pull request.
+
 ## Score a payment
 
 `fraud_detection.scoring` is the contract the scoring endpoint keeps (decision #12). It needs only NumPy and the

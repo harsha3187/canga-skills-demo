@@ -1,0 +1,651 @@
+import json
+import logging
+import subprocess
+import sys
+import types
+import warnings
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from fraud_detection.pipelines import driver
+from fraud_detection.pipelines.__main__ import main
+from fraud_detection.pipelines.driver import (
+    COMPLETED,
+    MODEL_NAME,
+    POLL_SECONDS,
+    AzureMLJobs,
+    Cluster,
+    DriverRefused,
+    JobInfo,
+    Owner,
+    check_cluster,
+    clean_commit,
+    register_model,
+)
+from fraud_detection.pipelines.evaluate import BUNDLE_FILES
+from fraud_detection.pipelines.graph import Target, job_names, render, store_paths
+from fraud_detection.pipelines.runs import Lineage
+from fraud_detection.workspace.config import load_settings
+
+ROOT = Path(__file__).resolve().parents[1]
+SETTINGS = ROOT / "azureml" / "workspace.toml"
+LINEAGE = Lineage("a" * 40, "b" * 64, "c" * 64, "d" * 64)
+NAMES = job_names(LINEAGE)
+PRIVATE = (
+    'subscription_id = "11111111-2222-3333-4444-555555555555"\n'
+    'resource_group = "rg-synthetic-fraud-demo"\n'
+    'workspace_name = "mlw-synthetic-fraud-demo"\n'
+)
+
+
+class FakeJobs:
+    """A workspace whose jobs step through the statuses a test gives them, one per poll."""
+
+    def __init__(self, settings=None, **existing):
+        self.statuses, self.tags = {}, {}
+        self.submitted, self.registered, self.downloads, self.uploads = [], [], [], []
+        self.after_submit = {}
+        self.node_statuses = {}
+        self.outputs = {}
+        self.model_versions = []
+        compute = (settings or load_settings(SETTINGS)).compute
+        self.live = Cluster(
+            compute.size,
+            compute.min_instances,
+            compute.max_instances,
+            compute.idle_time_before_scale_down,
+        )
+        for name, statuses in existing.items():
+            self.add(NAMES[name], *statuses)
+
+    def add(self, name, *statuses, tags=None):
+        self.statuses[name] = list(statuses)
+        self.tags[name] = LINEAGE.to_json() if tags is None else tags
+
+    def get(self, name):
+        if name not in self.statuses:
+            return None
+        queue = self.statuses[name]
+        status = queue.pop(0) if len(queue) > 1 else queue[0]
+        return JobInfo(status, dict(self.tags[name]))
+
+    def submit(self, document, name):
+        header, _, body = Path(document).read_text(encoding="utf-8").partition("\n")
+        assert header.startswith("# Generated")
+        spec = json.loads(body)
+        assert spec["name"] == name
+        self.submitted.append(name)
+        self.add(name, *self.after_submit.get(name, ("Running", COMPLETED)), tags=spec["tags"])
+
+    def nodes(self, name):
+        return list(self.node_statuses.get(name, ()))
+
+    def download(self, name, output, destination):
+        self.downloads.append((name, output))
+        folder = destination / "named-outputs" / output
+        folder.mkdir(parents=True)
+        for file_name, text in self.outputs.get((name, output), {}).items():
+            (folder / file_name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / file_name).write_text(text, encoding="utf-8")
+        return folder
+
+    def cluster(self, name):
+        return self.live
+
+    def models(self, name):
+        assert name == MODEL_NAME
+        return list(self.model_versions)
+
+    def register_model(self, name, path, tags, description):
+        self.registered.append((name, path, tags))
+        # What Azure ML would upload: the folder's files as they are now.
+        self.uploads.append(
+            {file.name: file.read_text(encoding="utf-8") for file in Path(path).glob("*")}
+        )
+        version = str(len(self.model_versions) + 1)
+        self.model_versions.append((version, dict(tags)))
+        return version
+
+    def data_assets(self):
+        return "data assets"
+
+
+@pytest.fixture
+def owner(tmp_path):
+    sleeps = []
+    out = tmp_path / "rendered"
+    out.mkdir()
+    for name, text in render(Target(LINEAGE, "cpu-d8s-v3", "../components")).items():
+        (out / name).write_text(text, encoding="utf-8")
+    made = Owner(connect=None, commit=lambda: LINEAGE.code_commit, sleep=sleeps.append, out=out)
+    return SimpleNamespace(owner=made, sleeps=sleeps, target=Target(LINEAGE, "cpu-d8s-v3", ""))
+
+
+@pytest.fixture
+def registered(monkeypatch):
+    calls = []
+
+    def register(assets, report, uri):
+        calls.append((assets, report, uri))
+        return SimpleNamespace(action="created")
+
+    monkeypatch.setattr(driver, "register_validated_csv", register)
+    return calls
+
+
+def test_prepare_ingests_registers_the_checked_csv_then_splits(owner, registered, capsys):
+    jobs = FakeJobs()
+    jobs.outputs[(NAMES["ingest"], "report")] = {"report.json": '{"checked": true}'}
+    driver.prepare(jobs, owner.target, owner.owner)
+    assert jobs.submitted == [NAMES["ingest"], NAMES["split"]]
+    assert registered == [
+        ("data assets", {"checked": True}, store_paths(LINEAGE)["ingest_data"] + "creditcard.csv")
+    ]
+    assert owner.sleeps == [POLL_SECONDS, POLL_SECONDS]
+    out = capsys.readouterr().out
+    assert f"{NAMES['ingest']}: submitted\n{NAMES['ingest']}: Running\n" in out
+    assert "creditcardfraud version 1: created" in out
+
+
+def test_prepare_again_reuses_finished_jobs_from_any_commit(owner, registered, capsys):
+    jobs = FakeJobs()
+    other_commit = {**LINEAGE.to_json(), "code_commit": "e" * 40}
+    jobs.add(NAMES["ingest"], COMPLETED, tags=other_commit)
+    jobs.add(NAMES["split"], COMPLETED, tags=other_commit)
+    jobs.outputs[(NAMES["ingest"], "report")] = {"report.json": "{}"}
+    driver.prepare(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+    assert len(registered) == 1
+    assert capsys.readouterr().out.count("already submitted, so it is not submitted again") == 2
+
+
+class Checkout:
+    """A checkout that moves to another commit, or gets changes, while a job runs."""
+
+    def __init__(self, change):
+        self.change, self.head, self.dirty = change, LINEAGE.code_commit, False
+
+    def commit(self):
+        if self.dirty:
+            raise DriverRefused("src/ or components/ has changes; commit them, then run again")
+        return self.head
+
+    def sleep(self, seconds):
+        if self.change == "moved":
+            self.head = "e" * 40
+        else:
+            self.dirty = True
+
+
+NOT_SUBMITTED = f"was not submitted: .* no longer commit {LINEAGE.code_commit}; check it out"
+
+
+@pytest.mark.parametrize("change", ["moved", "dirty"])
+def test_a_checkout_that_changes_during_ingest_submits_no_split(owner, registered, change):
+    checkout = Checkout(change)
+    moving = Owner(connect=None, commit=checkout.commit, sleep=checkout.sleep, out=owner.owner.out)
+    jobs = FakeJobs()
+    jobs.outputs[(NAMES["ingest"], "report")] = {"report.json": "{}"}
+    with pytest.raises(DriverRefused, match=f"{NAMES['split']} {NOT_SUBMITTED}"):
+        driver.prepare(jobs, owner.target, moving)
+    assert jobs.submitted == [NAMES["ingest"]]
+
+
+@pytest.mark.parametrize("change", ["moved", "dirty"])
+def test_a_checkout_that_changes_during_training_submits_no_test(owner, change):
+    checkout = Checkout(change)
+    moving = Owner(connect=None, commit=checkout.commit, sleep=checkout.sleep, out=owner.owner.out)
+    jobs = FakeJobs(split=[COMPLETED])
+    driver.train(jobs, owner.target, moving)
+    with pytest.raises(DriverRefused, match=f"{NAMES['evaluation']} {NOT_SUBMITTED}"):
+        driver.evaluate(jobs, owner.target, moving)
+    assert jobs.submitted == [NAMES["training"]]
+
+
+def test_a_failed_preparation_job_is_not_submitted_again(owner, registered):
+    jobs = FakeJobs(ingest=["Failed"])
+    with pytest.raises(DriverRefused, match="ended Failed: its report says why"):
+        driver.prepare(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+    assert registered == []
+
+
+@pytest.mark.parametrize("split", [None, ["Running"], ["Failed"]])
+def test_train_refuses_until_the_split_completed(owner, split):
+    jobs = FakeJobs(**({} if split is None else {"split": split}))
+    with pytest.raises(DriverRefused, match="has not completed; run prepare first"):
+        driver.train(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+
+
+def test_train_refuses_a_split_of_other_data(owner):
+    jobs = FakeJobs()
+    jobs.add(NAMES["split"], COMPLETED, tags={**LINEAGE.to_json(), "data_sha256": "f" * 64})
+    with pytest.raises(DriverRefused, match="has another data_sha256 than this checkout"):
+        driver.train(jobs, owner.target, owner.owner)
+
+
+def test_train_submits_the_one_training_job_and_waits_for_it(owner, capsys):
+    jobs = FakeJobs(split=[COMPLETED])
+    jobs.after_submit[NAMES["training"]] = ("Queued", "Running", "Running", COMPLETED)
+    driver.train(jobs, owner.target, owner.owner)
+    assert jobs.submitted == [NAMES["training"]]
+    assert owner.sleeps == [POLL_SECONDS] * 3
+    lines = capsys.readouterr().out.splitlines()
+    assert lines == [
+        f"{NAMES['training']}: {s}" for s in ("submitted", "Queued", "Running", COMPLETED)
+    ]
+
+
+def test_train_again_waits_for_the_running_job_instead_of_submitting(owner, capsys):
+    jobs = FakeJobs(split=[COMPLETED], training=["Running", COMPLETED])
+    driver.train(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+    assert "already submitted, so it is not submitted again" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("ending", ["Failed", "Canceled", "NotResponding"])
+def test_a_training_job_that_did_not_complete_is_never_submitted_again(owner, capsys, ending):
+    jobs = FakeJobs(split=[COMPLETED], training=[ending])
+    jobs.node_statuses[NAMES["training"]] = [
+        ("screen_mlp", COMPLETED),
+        ("select_setup", ending),
+        ("compare_autoencoder", "Canceled"),
+        ("see https://example.invalid/secret", "Failed"),
+        ("search_1_01", "Failed: https://example.invalid"),
+    ]
+    with pytest.raises(DriverRefused, match=r"limits are exhausted; ask the owner \(decision #9\)"):
+        driver.train(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+    out = capsys.readouterr().out
+    assert f"  select_setup: {ending}\n  compare_autoencoder: Canceled\n" in out
+    assert "  search_1_01: unknown\n" in out
+    assert "screen_mlp" not in out
+    assert "example.invalid" not in out
+
+
+def test_a_training_job_from_another_commit_names_the_commit_to_check_out(owner):
+    jobs = FakeJobs(split=[COMPLETED])
+    jobs.add(NAMES["training"], "Running", tags={**LINEAGE.to_json(), "code_commit": "e" * 40})
+    with pytest.raises(DriverRefused, match=f"submitted from commit {'e' * 40}; check it out"):
+        driver.train(jobs, owner.target, owner.owner)
+    jobs.add(NAMES["training"], "Running", tags={**LINEAGE.to_json(), "code_commit": "x"})
+    with pytest.raises(DriverRefused, match="has another code_commit than this checkout") as error:
+        driver.train(jobs, owner.target, owner.owner)
+    assert "x" not in str(error.value).split("another")[0]
+    jobs.add(NAMES["training"], "Running", tags={**LINEAGE.to_json(), "environment_sha256": "0"})
+    with pytest.raises(DriverRefused, match="has another environment_sha256"):
+        driver.train(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+
+
+def test_a_job_that_disappears_or_shows_an_odd_status_is_handled_safely(owner, capsys):
+    jobs = FakeJobs(split=[COMPLETED])
+    jobs.after_submit[NAMES["training"]] = ("Running",)
+    sleep = owner.owner.sleep
+
+    def vanish(seconds):
+        sleep(seconds)
+        del jobs.statuses[NAMES["training"]]
+
+    moving = Owner(connect=None, commit=owner.owner.commit, sleep=vanish, out=owner.owner.out)
+    with pytest.raises(DriverRefused, match="is no longer in the workspace; ask the owner"):
+        driver.train(jobs, owner.target, moving)
+    jobs = FakeJobs(split=[COMPLETED], training=["Failed: see https://example.invalid"])
+    with pytest.raises(DriverRefused, match="ended an unknown status"):
+        driver.train(jobs, owner.target, owner.owner)
+    out = capsys.readouterr().out
+    assert "an unknown status" in out
+    assert "example.invalid" not in out
+
+
+def test_the_live_cluster_must_match_the_settings():
+    settings = load_settings(SETTINGS)
+    compute = settings.compute
+    live = Cluster(
+        compute.size.upper(),
+        compute.min_instances,
+        compute.max_instances,
+        compute.idle_time_before_scale_down,
+    )
+    check_cluster(live, settings)
+    wrong = Cluster("Standard_NC6s_v3", compute.min_instances, compute.max_instances + 1, 0)
+    with pytest.raises(DriverRefused) as error:
+        check_cluster(wrong, settings)
+    message = str(error.value)
+    assert f"cluster {compute.name} differs from the settings" in message
+    assert "its size is not Standard_D8s_v3" in message
+    assert f"its max_instances is not {compute.max_instances}" in message
+    assert "its idle_time_before_scale_down is not" in message
+    assert "min_instances" not in message
+
+
+TAGS = {
+    **LINEAGE.to_json(),
+    "fingerprint": "1" * 64,
+    "run_id": "repeat-1",
+    "model_version": "repeat-1-" + "2" * 12,
+    "model_sha256": "2" * 64,
+    "transform_id": "3" * 64,
+    "score_kind": "logit",
+    "threshold": "0.5",
+    "replay_plan_id": "4" * 64,
+}
+
+
+def test_evaluate_runs_the_one_test_and_registers_the_winner(owner, monkeypatch, capsys):
+    read = []
+
+    def tags(folder, lineage):
+        read.append(((folder / "evaluation.json").read_text(encoding="utf-8"), lineage))
+        return dict(TAGS)
+
+    monkeypatch.setattr(driver, "model_tags", tags)
+    jobs = FakeJobs(training=[COMPLETED])
+    bundle = {f"bundle/{name}": f"checked {name}" for name in BUNDLE_FILES}
+    jobs.outputs[(NAMES["evaluation"], "evaluation")] = {
+        "evaluation.json": "{}",
+        **bundle,
+        "bundle/.amlignore": "model.pt\n",
+        "bundle/notes.txt": "not part of the model",
+    }
+    driver.evaluate(jobs, owner.target, owner.owner)
+    assert jobs.submitted == [NAMES["evaluation"]]
+    assert read == [("{}", LINEAGE)]
+    ((name, path, tags),) = jobs.registered
+    assert (name, path.parts[-2:], tags) == (MODEL_NAME, ("checked", "bundle"), TAGS)
+    assert jobs.uploads == [{name: f"checked {name}" for name in BUNDLE_FILES}], (
+        "only the checked bundle files are uploaded, with no ignore file to drop any"
+    )
+    assert not path.exists(), "the downloaded copy is removed afterwards"
+    assert f"model {MODEL_NAME} version 1: created" in capsys.readouterr().out
+    driver.evaluate(jobs, owner.target, owner.owner)
+    assert jobs.submitted == [NAMES["evaluation"]]
+    assert len(jobs.registered) == 1
+    assert f"model {MODEL_NAME} version 1: reused" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("training", [None, ["Running"], ["Failed"]])
+def test_evaluate_refuses_until_training_completed(owner, training):
+    jobs = FakeJobs(**({} if training is None else {"training": training}))
+    with pytest.raises(DriverRefused, match="has not completed; run train first"):
+        driver.evaluate(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+
+
+def test_evaluate_refuses_an_output_without_its_bundle_files(owner, monkeypatch):
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: pytest.fail("not checked"))
+    jobs = FakeJobs(training=[COMPLETED])
+    jobs.outputs[(NAMES["evaluation"], "evaluation")] = {
+        "evaluation.json": "{}",
+        **{f"bundle/{name}": "x" for name in BUNDLE_FILES[1:]},
+    }
+    with pytest.raises(DriverRefused, match="does not hold its bundle's files; ask the owner"):
+        driver.evaluate(jobs, owner.target, owner.owner)
+    assert jobs.registered == []
+
+
+def test_a_failed_test_is_never_run_again(owner, monkeypatch):
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: pytest.fail("no download"))
+    jobs = FakeJobs(training=[COMPLETED], evaluation=["Failed"])
+    with pytest.raises(DriverRefused, match="the test rows may have been read, so it is never run"):
+        driver.evaluate(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+    assert jobs.downloads == []
+    assert jobs.registered == []
+
+
+def test_register_model_keeps_one_version_per_winner(capsys, tmp_path):
+    jobs = FakeJobs()
+    jobs.model_versions = [("1", {**TAGS, "fingerprint": "9" * 64})]
+    assert register_model(jobs, TAGS, tmp_path) == "2"
+    assert register_model(jobs, TAGS, tmp_path) == "2"
+    assert len(jobs.registered) == 1
+    name, path, tags = jobs.registered[0]
+    assert (name, path, tags) == (MODEL_NAME, tmp_path, TAGS)
+    out = capsys.readouterr().out
+    assert "version 2: created" in out
+    assert "version 2: reused" in out
+    jobs.model_versions = [("7", {**TAGS, "threshold": "0.25"})]
+    with pytest.raises(DriverRefused, match="has a version for this winner with other tags"):
+        register_model(jobs, TAGS, tmp_path)
+
+
+def _git(repo, *args):
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_clean_commit_needs_src_and_components_to_match_head(tmp_path):
+    repo = tmp_path / "repo"
+    for folder in ("src", "components", "docs"):
+        (repo / folder).mkdir(parents=True)
+        (repo / folder / "a.txt").write_text("one\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    with pytest.raises(DriverRefused, match="Git could not report the commit"):
+        clean_commit(repo)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert clean_commit(repo) == head
+    (repo / "docs" / "a.txt").write_text("two\n", encoding="utf-8")
+    assert clean_commit(repo) == head
+    (repo / "components" / "new.yml").write_text("x\n", encoding="utf-8")
+    with pytest.raises(DriverRefused, match="src/ or components/ has changes"):
+        clean_commit(repo)
+    (repo / "components" / "new.yml").unlink()
+    (repo / "src" / "a.txt").write_text("two\n", encoding="utf-8")
+    with pytest.raises(DriverRefused, match="src/ or components/ has changes"):
+        clean_commit(repo)
+
+
+@pytest.fixture
+def pinned(monkeypatch):
+    """Pin this file's data digest and split ID, as #26 will pin the real ones."""
+    from fraud_detection.ingestion import source
+    from fraud_detection.splitting import split
+
+    monkeypatch.setattr(source, "KAGGLE_V3_SHA256", LINEAGE.data_sha256)
+    monkeypatch.setattr(split, "FROZEN_SPLIT_ID", LINEAGE.split_id)
+    return job_names(Lineage(LINEAGE.code_commit, driver.environment_sha256(), "c" * 64, "d" * 64))
+
+
+def test_render_writes_the_documents_for_this_commit(tmp_path, capsys, pinned):
+    out = tmp_path / "rendered"
+    made = Owner(connect=None, commit=lambda: LINEAGE.code_commit, sleep=None, out=out)
+    assert main(["render", "--settings", str(SETTINGS)], owner=made) == 0
+    assert sorted(path.name for path in out.iterdir()) == [
+        "evaluation.yml",
+        "ingest.yml",
+        "split.yml",
+        "training.yml",
+    ]
+    training = json.loads((out / "training.yml").read_text(encoding="utf-8").partition("\n")[2])
+    assert training["tags"]["code_commit"] == LINEAGE.code_commit
+    out_text = capsys.readouterr().out
+    assert f"for commit {LINEAGE.code_commit}" in out_text
+    assert f"training: job {training['name']}\n" in out_text
+
+
+def test_render_refuses_a_dirty_tree_without_writing(tmp_path, capsys):
+    def dirty():
+        raise DriverRefused("src/ or components/ has changes; commit them, then run again")
+
+    out = tmp_path / "rendered"
+    made = Owner(connect=None, commit=dirty, sleep=None, out=out)
+    assert main(["render", "--settings", str(SETTINGS)], owner=made) == 1
+    assert not out.exists()
+    assert "commit them, then run again" in capsys.readouterr().err
+
+
+def test_run_train_checks_the_cluster_then_trains_and_tests(
+    tmp_path, monkeypatch, capsys, caplog, pinned
+):
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: {**TAGS, **lineage.to_json()})
+    private = tmp_path / "private.toml"
+    private.write_text(PRIVATE, encoding="utf-8")
+    connected = []
+    jobs = FakeJobs()
+    jobs.outputs[(pinned["evaluation"], "evaluation")] = {
+        "evaluation.json": "{}",
+        **{f"bundle/{name}": name for name in BUNDLE_FILES},
+    }
+
+    def connect(config):
+        connected.append(config.workspace_name)
+        # What the Azure SDK does while it connects and downloads; neither may reach the screen.
+        logging.getLogger("azure.ai.ml").warning("Downloading artifact https://example.invalid/x")
+        warnings.warn("see https://example.invalid/y", UserWarning, stacklevel=1)
+        return jobs
+
+    made = Owner(
+        connect=connect,
+        commit=lambda: LINEAGE.code_commit,
+        sleep=lambda seconds: None,
+        out=tmp_path / "rendered",
+    )
+    argv = ["run", "train", "--settings", str(SETTINGS), "--private", str(private)]
+    assert main(argv, owner=made) == 1
+    assert "has not completed; run prepare first" in capsys.readouterr().err
+    assert connected == ["mlw-synthetic-fraud-demo"]
+    jobs.add(pinned["split"], COMPLETED)
+    jobs.live = Cluster("Standard_D8s_v3", 0, 99, 0)
+    assert main(argv, owner=made) == 1
+    assert "differs from the settings" in capsys.readouterr().err
+    assert jobs.submitted == []
+    jobs.live = FakeJobs().live
+    assert main(argv, owner=made) == 0
+    assert jobs.submitted == [pinned["training"], pinned["evaluation"]]
+    assert len(jobs.registered) == 1
+    captured = capsys.readouterr()
+    assert "subscription" not in captured.out
+    assert "11111111" not in captured.out
+    assert "example.invalid" not in captured.out + captured.err + caplog.text
+
+
+# The real adapter, with fake azure-ai-ml modules in place of the SDK.
+
+
+class NotFound(Exception):
+    pass
+
+
+@pytest.fixture
+def sdk(monkeypatch):
+    state = SimpleNamespace(loaded=None, models=[], missing=False)
+
+    def load_job(source):
+        state.loaded = source
+        return SimpleNamespace(name=Path(source).stem)
+
+    class Model:
+        def __init__(self, **fields):
+            self.__dict__.update(fields)
+
+    modules = {
+        "azure": {},
+        "azure.ai": {},
+        "azure.ai.ml": {"load_job": load_job},
+        "azure.ai.ml.constants": {"AssetTypes": SimpleNamespace(CUSTOM_MODEL="custom_model")},
+        "azure.ai.ml.entities": {"Model": Model},
+        "azure.core": {},
+        "azure.core.exceptions": {"ResourceNotFoundError": NotFound},
+    }
+    for name, attributes in modules.items():
+        module = types.ModuleType(name)
+        module.__dict__.update(attributes)
+        monkeypatch.setitem(sys.modules, name, module)
+    return state
+
+
+class FakeJobOps:
+    def __init__(self):
+        self.created, self.downloaded = [], []
+        self.rename = None
+
+    def get(self, name):
+        if name == "missing":
+            raise NotFound
+        if name == "broken":
+            raise RuntimeError("service unavailable")
+        return SimpleNamespace(status="Running", tags=None)
+
+    def create_or_update(self, job):
+        self.created.append(job.name)
+        _print_as_the_sdk_does()
+        return SimpleNamespace(name=self.rename or job.name)
+
+    def list(self, parent_job_name):
+        return [SimpleNamespace(display_name="select_setup", status="Failed")]
+
+    def download(self, name, output_name, download_path):
+        self.downloaded.append((name, output_name, download_path))
+        _print_as_the_sdk_does()
+
+
+def _print_as_the_sdk_does():
+    """azure-ai-ml 1.36.0's uploader prints a colour reset to stderr, even with progress off."""
+    print("\x1b[39m\n", file=sys.stderr)
+    print("https://example.invalid/progress")
+
+
+class FakeModelOps:
+    def __init__(self, missing=False):
+        self.missing = missing
+        self.created = []
+
+    def list(self, name):
+        if self.missing:
+            raise NotFound
+        return [SimpleNamespace(version=3, tags={"fingerprint": "1"})]
+
+    def create_or_update(self, model):
+        self.created.append(model)
+        _print_as_the_sdk_does()
+        return SimpleNamespace(version=4)
+
+
+def test_the_adapter_reads_jobs_and_treats_only_not_found_as_absent(sdk, tmp_path, capsys):
+    client = SimpleNamespace(jobs=FakeJobOps(), models=FakeModelOps())
+    jobs = AzureMLJobs(client, credential=None)
+    assert jobs.get("missing") is None
+    assert jobs.get("fraud-train-x") == JobInfo("Running", {})
+    with pytest.raises(RuntimeError):
+        jobs.get("broken")
+    assert jobs.nodes("fraud-train-x") == [("select_setup", "Failed")]
+    assert jobs.download("fraud-test-x", "evaluation", tmp_path) == (
+        tmp_path / "named-outputs" / "evaluation"
+    )
+    assert client.jobs.downloaded == [("fraud-test-x", "evaluation", str(tmp_path))]
+    assert jobs.models(MODEL_NAME) == [("3", {"fingerprint": "1"})]
+    assert AzureMLJobs(SimpleNamespace(models=FakeModelOps(missing=True)), None).models("m") == []
+    assert jobs.register_model(MODEL_NAME, tmp_path / "bundle", {"a": "b"}, "words") == "4"
+    model = client.models.created[0]
+    assert (model.name, model.path, model.type, model.tags) == (
+        MODEL_NAME,
+        str(tmp_path / "bundle"),
+        "custom_model",
+        {"a": "b"},
+    )
+    assert capsys.readouterr() == ("", ""), "what the SDK prints itself never reaches the screen"
+
+
+def test_the_adapter_submits_only_the_named_document(sdk, tmp_path, capsys):
+    client = SimpleNamespace(jobs=FakeJobOps())
+    jobs = AzureMLJobs(client, credential=None)
+    jobs.submit(tmp_path / "fraud-train-x.yml", "fraud-train-x")
+    assert client.jobs.created == ["fraud-train-x"]
+    assert capsys.readouterr() == ("", "")
+    with pytest.raises(DriverRefused, match="the rendered document is not job other"):
+        jobs.submit(tmp_path / "fraud-train-x.yml", "other")
+    client.jobs.rename = "fraud-train-x-renamed"
+    with pytest.raises(DriverRefused, match="named the job differently"):
+        jobs.submit(tmp_path / "fraud-train-x.yml", "fraud-train-x")

@@ -222,6 +222,16 @@ def test_a_finalist_is_three_seeds_of_one_approach_with_the_same_params():
         summarize_finalist([make_run("mlp", 0), make_run("mlp", 1), make_run("cnn", 2)])
     with pytest.raises(ValueError, match="exactly three"):
         summarize_finalist([make_run("mlp", 0), make_run("mlp", 1)])
+    with pytest.raises(ValueError, match="code version"):
+        summarize_finalist(
+            [
+                make_run("mlp", 0),
+                make_run("mlp", 1),
+                dataclasses.replace(
+                    make_run("mlp", 2), versions={"input": "manifest-1", "code": "def456"}
+                ),
+            ]
+        )
 
 
 def test_a_ranking_needs_one_seed_set_distinct_approaches_and_ranking_order(ranking):
@@ -233,6 +243,12 @@ def test_a_ranking_needs_one_seed_set_distinct_approaches_and_ranking_order(rank
         rank_finalists([ranking.winner, ranking.winner])
     with pytest.raises(ValueError, match="ranking order"):
         FinalistRanking(tuple(reversed(ranking.finalists)))
+    other_code = summarize_finalist(
+        dataclasses.replace(run, versions={"input": "manifest-1", "code": "def456"})
+        for run in make_finalist("cnn", (70, 70, 50)).runs
+    )
+    with pytest.raises(ValueError, match="same code version"):
+        rank_finalists([make_finalist("mlp", (90, 60, 60)), other_code])
 
 
 def test_the_winner_is_scored_once_on_test_at_its_frozen_threshold_and_a_miss_is_reported(ranking):
