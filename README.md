@@ -435,6 +435,11 @@ trust the report alone. It reads the stored CSV again, checks it fully, and requ
 Only URIs of the form `azureml://datastores/workspaceblobstore/paths/<path>.csv` are accepted. The driver's
 token is sent only to the workspace's own storage account.
 
+If an Azure call fails, registration stops with `AzureCallFailed`. Its message names only the step and the type
+of Azure's error, for example `reading the stored CSV failed (HttpResponseError)`. Azure's own text often names
+the subscription, resource group and workspace, so it's dropped, from a printed traceback too. The driver prints
+`error: reading the stored CSV failed (HttpResponseError); details are hidden` and exits 2.
+
 Azure ML can give a job output's URI in a long form that names the workspace, such as
 `azureml://subscriptions/<id>/resourcegroups/<group>/workspaces/<name>/datastores/workspaceblobstore/paths/<path>`.
 Pass it through `AzureMLDataAssets.short_uri` first. It shortens a URI only when it names the client's own
@@ -649,6 +654,16 @@ does the first real run. CI runs the same jobs on this machine, on synthetic dat
   and [Pin the split ID second](#pin-the-split-id-second). Until then, every command refuses.
 - `src/` and `components/` are committed. The jobs upload those folders from your checkout and record the commit,
   so the driver refuses to start while they have changes. Other files, such as this README, don't matter.
+- `src/` holds no files that Git ignores, other than `__pycache__` folders. They aren't changes, but the upload
+  could still take them, so the driver refuses those too. For example, `src/out/creditcard.csv` or
+  `src/.kaggle.json.swp`, a Vim swap file holding a copy of your Kaggle token. Run `git status --ignored src` to
+  list them, then move them out of `src/`.
+- `src/.amlignore` also leaves local secrets, data and models out of the upload, at any depth, for an upload made
+  some other way. The Azure ML SDK reads only that file, not the repository's `.gitignore`. When you add a rule
+  to `.gitignore` that applies at any depth, such as `*.parquet` or `**/secrets/token.json`, copy it to
+  `src/.amlignore` too. A rule there may use only letters, digits, `_ . - /`, a `*` on its own or a `**` that is
+  a whole part of the path, and `[ ]` sets of letters and digits, so the SDK and Git match it alike; in
+  particular, never start one with `!`. `tests/test_repository_hygiene.py` checks both.
 - The checkout stays at that commit until the command ends. Each job uploads the checkout when it is submitted,
   and `run train` submits the test only after training, hours later. So the driver checks again before each
   submission. If you checked out another branch meanwhile, it submits nothing and asks you to check the commit

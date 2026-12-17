@@ -7,7 +7,9 @@ refused, because a new version needs the owner's approval and a reviewed code ch
 
 Azure is reached only through the injected `DataAssets`. `AzureMLDataAssets` is the real adapter.
 It imports the Azure SDK inside its methods, so CI never needs it. Messages name the asset, the
-step and checksums only, never a storage account, a URI or an exception's text.
+step and checksums only, never a storage account, a URI or an exception's text. An Azure SDK error
+inside the adapter becomes `AzureCallFailed`, which names only the step and the error's type, for
+example `reading the stored CSV failed (HttpResponseError)`.
 """
 
 import io
@@ -49,6 +51,42 @@ class RegistrationRefused(Exception):
 
 class AssetConflict(Exception):
     """Azure ML refused to create the version: it already exists, or its path cannot change."""
+
+
+class AzureCallFailed(Exception):
+    """An Azure SDK call failed. The message names only the step and the error's type."""
+
+
+_SAFE_ERRORS = (RegistrationRefused, AssetConflict, AzureCallFailed)
+_READING = "reading the stored CSV"
+
+
+@contextmanager
+def _azure_step(step: str) -> Iterator[None]:
+    """Replace an Azure SDK error with an AzureCallFailed that names only the step and its type.
+
+    Azure's error text often names the subscription, resource group and workspace, for example in
+    the scope of a missing role. It is raised `from None`, so a printed traceback leaves it out too.
+    This module's own errors already have safe messages and pass through.
+    """
+    try:
+        yield
+    except _SAFE_ERRORS:
+        raise
+    except Exception as error:
+        raise AzureCallFailed(f"{step} failed ({type(error).__name__})") from None
+
+
+@contextmanager
+def _entered(client: Any, step: str) -> Iterator[Any]:
+    """Use an SDK client as a context manager, with _azure_step around its entry and its exit."""
+    with _azure_step(step):
+        entered = client.__enter__()
+    try:
+        yield entered
+    finally:
+        with _azure_step(step):
+            client.__exit__(None, None, None)
 
 
 @dataclass(frozen=True)
@@ -220,10 +258,14 @@ def register_validated_csv(
 
 
 class _ChunkReader(io.RawIOBase):
-    """A read-only stream over an iterator of byte chunks, such as a blob download's chunks()."""
+    """A read-only stream over an iterator of byte chunks, such as a blob download's chunks().
 
-    def __init__(self, chunks: Iterator[bytes]) -> None:
+    Each chunk read is an Azure call, so an error while reading becomes an AzureCallFailed.
+    """
+
+    def __init__(self, chunks: Iterator[bytes], step: str) -> None:
         self._chunks = chunks
+        self._step = step
         self._chunk = b""
         self._offset = 0
 
@@ -232,7 +274,8 @@ class _ChunkReader(io.RawIOBase):
 
     def readinto(self, buffer: memoryview) -> int:
         while self._offset >= len(self._chunk):
-            chunk = next(self._chunks, None)
+            with _azure_step(self._step):
+                chunk = next(self._chunks, None)
             if chunk is None:
                 return 0
             self._chunk, self._offset = chunk, 0
@@ -243,7 +286,11 @@ class _ChunkReader(io.RawIOBase):
 
 
 class AzureMLDataAssets:
-    """`DataAssets` over an azure.ai.ml MLClient, and the credential the client was built with."""
+    """`DataAssets` over an azure.ai.ml MLClient, and the credential the client was built with.
+
+    An Azure SDK error in any of its calls reaches the caller as an AzureCallFailed, never with the
+    SDK's own text.
+    """
 
     def __init__(self, ml_client: Any, credential: Any) -> None:
         self._client = ml_client
@@ -284,10 +331,11 @@ class AzureMLDataAssets:
     def get(self, name: str, version: str) -> AssetRecord | None:
         from azure.core.exceptions import ResourceNotFoundError
 
-        try:
-            data = self._client.data.get(name=name, version=version)
-        except ResourceNotFoundError:
-            return None
+        with _azure_step(f"looking up {name} version {version}"):
+            try:
+                data = self._client.data.get(name=name, version=version)
+            except ResourceNotFoundError:
+                return None
         return self._record(data)
 
     def create(self, record: AssetRecord, description: str) -> AssetRecord:
@@ -295,19 +343,21 @@ class AzureMLDataAssets:
         from azure.ai.ml.exceptions import AssetPathException
         from azure.core.exceptions import ResourceExistsError
 
-        entity = Data(
-            name=record.name,
-            version=record.version,
-            type=record.asset_type,
-            path=record.path,
-            description=description,
-            tags=dict(record.tags),
-            properties=dict(record.properties),
-        )
-        try:
-            created = self._client.data.create_or_update(entity)
-        except (ResourceExistsError, AssetPathException):
-            raise AssetConflict(f"{record.name} version {record.version} already exists") from None
+        label = f"{record.name} version {record.version}"
+        with _azure_step(f"creating {label}"):
+            entity = Data(
+                name=record.name,
+                version=record.version,
+                type=record.asset_type,
+                path=record.path,
+                description=description,
+                tags=dict(record.tags),
+                properties=dict(record.properties),
+            )
+            try:
+                created = self._client.data.create_or_update(entity)
+            except (ResourceExistsError, AssetPathException):
+                raise AssetConflict(f"{label} already exists") from None
         return self._record(created)
 
     @contextmanager
@@ -316,8 +366,9 @@ class AzureMLDataAssets:
         from azure.ai.ml.entities import AzureBlobDatastore
         from azure.storage.blob import BlobClient
 
-        datastore = self._client.datastores.get(DATASTORE)
-        workspace = self._client.workspaces.get(self._client.workspace_name)
+        with _azure_step(f"looking up {DATASTORE}"):
+            datastore = self._client.datastores.get(DATASTORE)
+            workspace = self._client.workspaces.get(self._client.workspace_name)
         account = str(workspace.storage_account or "").rsplit("/", 1)[-1].lower()
         if (
             not isinstance(datastore, AzureBlobDatastore)
@@ -329,12 +380,15 @@ class AzureMLDataAssets:
             raise RegistrationRefused(
                 f"{DATASTORE} is not an https blob datastore on the workspace's own storage account"
             )
-        with BlobClient(
-            account_url=f"https://{account}.blob.{STORAGE_SUFFIX}",
-            container_name=datastore.container_name,
-            blob_name=path,
-            credential=self._credential,
-        ) as client:
-            downloader = client.download_blob()
-            with io.BufferedReader(_ChunkReader(downloader.chunks()), _READ_BUFFER) as stream:
+        with _azure_step(_READING):
+            blob = BlobClient(
+                account_url=f"https://{account}.blob.{STORAGE_SUFFIX}",
+                container_name=datastore.container_name,
+                blob_name=path,
+                credential=self._credential,
+            )
+        with _entered(blob, _READING) as client:
+            with _azure_step(_READING):
+                chunks = client.download_blob().chunks()
+            with io.BufferedReader(_ChunkReader(chunks, _READING), _READ_BUFFER) as stream:
                 yield stream

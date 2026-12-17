@@ -7,6 +7,7 @@ adapter's imports, so nothing contacts Azure.
 import hashlib
 import io
 import sys
+import traceback
 import types
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from fraud_detection.ingestion.ingest import ingest
 from fraud_detection.ingestion.registration import (
     AssetConflict,
     AssetRecord,
+    AzureCallFailed,
     AzureMLDataAssets,
     RegistrationRefused,
     register_validated_csv,
@@ -334,26 +336,73 @@ class PathChanged(Exception):
     pass
 
 
+# Made up, in the form of Azure's error for a missing role. The GUID is the synthetic one that
+# tests/test_repository_hygiene.py allows.
+PRIVATE_NAMES = ("11111111-2222-3333-4444-555555555555", "rg-private-7f3a", "ws-private-7f3a")
+PRIVATE_TEXT = (
+    "The client 'someone' with object id 'someone' does not have authorization to perform action"
+    " 'Microsoft.MachineLearningServices/workspaces/data/read' over scope '/subscriptions/{}"
+    "/resourceGroups/{}/providers/Microsoft.MachineLearningServices/workspaces/{}'"
+).format(*PRIVATE_NAMES)
+
+
+class HttpResponseError(Exception):
+    """Stands in for azure.core's error of the same name."""
+
+
+def sdk_error(*args, **kwargs):
+    raise HttpResponseError(PRIVATE_TEXT)
+
+
+def assert_hidden(error, message):
+    """The error says only message, and nothing printed about it names a private resource."""
+    assert type(error) is AzureCallFailed
+    assert str(error) == message
+    assert error.__cause__ is None
+    assert error.__suppress_context__
+    printed = "".join(traceback.format_exception(error)) + repr(error)
+    assert [name for name in PRIVATE_NAMES if name in printed] == []
+
+
 @pytest.fixture
 def azure(monkeypatch):
-    """Place fake Azure SDK modules in sys.modules, and return what they record."""
-    state = SimpleNamespace(built=[], closed=0, blobs={})
+    """Place fake Azure SDK modules in sys.modules, and return what they record.
+
+    Set `failing` to a step of the blob client, such as "download", to make that step raise
+    `HttpResponseError` with private-looking text.
+    """
+    state = SimpleNamespace(built=[], closed=0, blobs={}, failing=None)
+
+    def step(name):
+        if state.failing == name:
+            raise HttpResponseError(PRIVATE_TEXT)
 
     class FakeBlobClient:
         def __init__(self, *, account_url, container_name, blob_name, credential):
+            step("build")
             state.built.append((account_url, container_name, blob_name, credential))
             self.blob_name = blob_name
 
         def __enter__(self):
+            step("enter")
             return self
 
         def __exit__(self, *exc_info):
             state.closed += 1
+            step("exit")
 
         def download_blob(self):
+            step("download")
             content = state.blobs[self.blob_name]
             chunks = [content[i : i + 7] for i in range(0, len(content), 7)]
-            return SimpleNamespace(chunks=lambda: iter(chunks))
+
+            def read():
+                for index, chunk in enumerate(chunks):
+                    if index == 1:
+                        step("chunk")
+                    yield chunk
+
+            return SimpleNamespace(chunks=read)
 
     modules = {
         "azure": {},
@@ -531,3 +580,76 @@ def test_the_adapter_reports_a_create_conflict(azure, error):
 
     assert raised.value.__cause__ is None
     assert raised.value.__suppress_context__
+
+
+def test_the_adapter_hides_the_text_of_an_sdk_error_in_a_lookup(azure):
+    client = FakeMLClient()
+    client.data.get = sdk_error
+
+    with pytest.raises(AzureCallFailed) as raised:
+        AzureMLDataAssets(client, None).get("creditcardfraud", "1")
+
+    assert_hidden(raised.value, "looking up creditcardfraud version 1 failed (HttpResponseError)")
+
+
+def test_the_adapter_hides_the_text_of_an_sdk_error_in_a_create(azure):
+    client = FakeMLClient(data=FakeDataOps(error=HttpResponseError(PRIVATE_TEXT)))
+
+    with pytest.raises(AzureCallFailed) as raised:
+        AzureMLDataAssets(client, None).create(asset(URI, "a" * 64), "description")
+
+    assert_hidden(raised.value, "creating creditcardfraud version 1 failed (HttpResponseError)")
+
+
+@pytest.mark.parametrize("operations", ["datastores", "workspaces"])
+def test_the_adapter_hides_the_text_of_an_sdk_error_finding_the_datastore(azure, operations):
+    client = FakeMLClient()
+    setattr(client, operations, SimpleNamespace(get=sdk_error))
+
+    with pytest.raises(AzureCallFailed) as raised, AzureMLDataAssets(client, None).open(URI):
+        pass
+
+    assert_hidden(raised.value, "looking up workspaceblobstore failed (HttpResponseError)")
+    assert azure.built == []
+
+
+@pytest.mark.parametrize(
+    ("step", "closed"),
+    [("build", 0), ("enter", 0), ("download", 1), ("chunk", 1), ("exit", 1)],
+)
+def test_the_adapter_hides_the_text_of_an_sdk_error_reading_the_blob(azure, data, step, closed):
+    azure.blobs["azureml/job-2/data/creditcard.csv"] = data
+    azure.failing = step
+
+    with (
+        pytest.raises(AzureCallFailed) as raised,
+        AzureMLDataAssets(FakeMLClient(), None).open(URI) as stream,
+    ):
+        stream.read()
+
+    assert_hidden(raised.value, "reading the stored CSV failed (HttpResponseError)")
+    assert azure.closed == closed
+
+
+def test_the_adapter_leaves_an_error_from_the_reader_alone(azure, data):
+    azure.blobs["azureml/job-2/data/creditcard.csv"] = data
+
+    with (
+        pytest.raises(ValueError, match="the reader's own"),
+        AzureMLDataAssets(FakeMLClient(), None).open(URI),
+    ):
+        raise ValueError("the reader's own")
+
+    assert azure.closed == 1
+
+
+def test_registration_stops_with_only_the_step_when_a_read_fails(azure, data, pin, report):
+    azure.blobs["azureml/job-2/data/creditcard.csv"] = data
+    azure.failing = "chunk"
+    client = FakeMLClient()
+
+    with pytest.raises(AzureCallFailed) as raised:
+        register(AzureMLDataAssets(client, None), report, pin)
+
+    assert_hidden(raised.value, "reading the stored CSV failed (HttpResponseError)")
+    assert client.data.sent == []

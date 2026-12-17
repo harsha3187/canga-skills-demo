@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import subprocess
 import sys
 import types
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fraud_detection.ingestion.registration import AzureCallFailed
 from fraud_detection.pipelines import driver
 from fraud_detection.pipelines.__main__ import main
 from fraud_detection.pipelines.driver import (
@@ -168,6 +170,8 @@ class Checkout:
         self.change, self.head, self.dirty = change, LINEAGE.code_commit, False
 
     def commit(self):
+        if self.dirty and self.change == "ignored":
+            raise driver.IgnoredFilesInSrc
         if self.dirty:
             raise DriverRefused("src/ or components/ has changes; commit them, then run again")
         return self.head
@@ -201,6 +205,19 @@ def test_a_checkout_that_changes_during_training_submits_no_test(owner, change):
     driver.train(jobs, owner.target, moving)
     with pytest.raises(DriverRefused, match=f"{NAMES['evaluation']} {NOT_SUBMITTED}"):
         driver.evaluate(jobs, owner.target, moving)
+    assert jobs.submitted == [NAMES["training"]]
+
+
+def test_a_file_git_ignores_in_src_during_training_submits_no_test_and_says_so(owner):
+    checkout = Checkout("ignored")
+    moving = Owner(connect=None, commit=checkout.commit, sleep=checkout.sleep, out=owner.owner.out)
+    jobs = FakeJobs(split=[COMPLETED])
+    driver.train(jobs, owner.target, moving)
+    with pytest.raises(DriverRefused) as refused:
+        driver.evaluate(jobs, owner.target, moving)
+    assert str(refused.value).startswith(
+        f"{NAMES['evaluation']} was not submitted: src/ holds files that Git ignores"
+    )
     assert jobs.submitted == [NAMES["training"]]
 
 
@@ -447,6 +464,52 @@ def test_clean_commit_needs_src_and_components_to_match_head(tmp_path):
         clean_commit(repo)
 
 
+def test_clean_commit_refuses_files_in_src_that_git_ignores(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.csv\n*.swp\n__pycache__/\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    (repo / "src" / "__pycache__").mkdir()
+    (repo / "src" / "__pycache__" / "a.cpython-312.pyc").write_bytes(b"\0")
+    (repo / "out").mkdir()
+    (repo / "out" / "creditcard.csv").write_text("Time\n", encoding="utf-8")
+    assert clean_commit(repo)
+    for name, exclude in [
+        ("out/creditcard.csv", None),
+        (".kaggle.json.swp", None),
+        ("notes.txt", "notes.txt"),
+    ]:
+        (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / "src" / name).write_text("synthetic\n", encoding="utf-8")
+        if exclude:
+            (repo / ".git" / "info").mkdir(exist_ok=True)
+            (repo / ".git" / "info" / "exclude").write_text(exclude + "\n", encoding="utf-8")
+        with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):
+            clean_commit(repo)
+        (repo / "src" / name).unlink()
+    assert clean_commit(repo)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux allows file names not in UTF-8")
+def test_clean_commit_reads_file_names_that_are_not_utf8(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.csv\n__pycache__/\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    (repo / "src" / "__pycache__").mkdir()
+    (repo / "src" / "__pycache__" / os.fsdecode(b"\xff.pyc")).write_bytes(b"\0")
+    assert clean_commit(repo)
+    (repo / "src" / os.fsdecode(b"\xff.csv")).write_text("Time\n", encoding="utf-8")
+    with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):
+        clean_commit(repo)
+
+
 @pytest.fixture
 def pinned(monkeypatch):
     """Pin this file's data digest and split ID, as #26 will pin the real ones."""
@@ -484,6 +547,19 @@ def test_render_refuses_a_dirty_tree_without_writing(tmp_path, capsys):
     assert main(["render", "--settings", str(SETTINGS)], owner=made) == 1
     assert not out.exists()
     assert "commit them, then run again" in capsys.readouterr().err
+
+
+def test_a_failed_azure_call_exits_2_naming_only_its_step(monkeypatch, capsys):
+    def fail(workflow, settings, private, owner):
+        raise AzureCallFailed("reading the stored CSV failed (HttpResponseError)")
+
+    monkeypatch.setattr(driver, "run_command", fail)
+    made = Owner(connect=None, commit=None, sleep=None, out=None)
+    argv = ["run", "prepare", "--settings", str(SETTINGS)]
+    assert main(argv, owner=made) == 2
+    assert capsys.readouterr().err == (
+        "error: reading the stored CSV failed (HttpResponseError); details are hidden\n"
+    )
 
 
 def test_run_train_checks_the_cluster_then_trains_and_tests(

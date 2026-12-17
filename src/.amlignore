@@ -1,0 +1,85 @@
+# Every component uploads src/ as its code (`code: ../../src`). The Azure ML SDK reads only an ignore
+# file at the top of that folder, .amlignore before .gitignore, so the repository's .gitignore
+# doesn't apply to the upload. These rules keep local secrets, data and models out of it, at any
+# depth. For example, `--data-out src/out` leaves src/out/creditcard.csv, which *.csv keeps out.
+# The workflow driver also refuses to submit while src/ holds any file Git ignores, outside
+# __pycache__, so these rules matter most for an upload made some other way.
+#
+# Every .gitignore rule that applies at any depth is copied here. Rules use only letters, digits,
+# _ . - and /, a * on its own or a ** that is a whole part of the path, and [ ] sets of letters and
+# digits, which the SDK and Git match alike, so no rule starts with "!". The SDK matches
+# case-sensitively, so *.csv doesn't cover DATA.CSV; Git may not, on a checkout that ignores case,
+# but the driver refuses such a file before it uploads. tests/test_repository_hygiene.py checks this
+# file.
+
+# OS and editors. An editor's swap file holds a copy of the file being edited, such as
+# .kaggle.json.swp.
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+# A Git folder made inside src/, by `git init` there or by a submodule. Git never lists one, so the
+# driver can't see what it holds.
+.git
+
+# Secrets and credentials
+.env
+.env.*
+.azure/
+.azureml/
+config.json
+.kaggle/
+kaggle.json
+access_token
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.venv/
+.tools/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
+
+# Data
+*.csv
+*.parquet
+*.zip
+*.npy
+*.npz
+
+# Experiment runs and trained models
+mlruns/
+mlartifacts/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+outputs/
+artifacts/
+named-outputs/
+hd-artifacts/
+checkpoints/
+*.pt
+*.pt2
+*.pth
+*.bin
+*.h5
+*.ckpt
+*.onnx
+*.safetensors
+*.pkl
+*.pickle
+*.joblib
+feature_transform.json
+.*.partial
+replay_plan.json
