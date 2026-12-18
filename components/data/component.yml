@@ -30,7 +30,9 @@ outputs:
   report:
     type: uri_folder
     mode: upload
-    description: Holds report.json, written on pass and on failure.
+    description: >-
+      Holds report.json, written on a pass and on a failed check, but not on an unexpected error
+      (exit 2).
 code: ../../src
 environment:
   image: mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:20261209.v2

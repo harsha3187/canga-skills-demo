@@ -438,11 +438,17 @@ The data component, `components/data/component.yml` (#19), gets `creditcard.csv`
 `mlg-ulb/creditcardfraud`, version 3. It checks the file and writes two outputs:
 
 - `data` holds the checked `creditcard.csv`, only when every check passed;
-- `report` holds `report.json`, always, so a failed run still says why. A failed download, or a staged file
-  that can't be copied, is a problem in the report like any failed check. The one exception is an unexpected
-  error in the job's own work, such as an output or work folder it can't write, a full disk while it writes
-  the outputs, or a bug. Then the job writes no fresh report, tries to remove both outputs, and exits 2. A CSV
-  appears under its final name only once it is complete, so a half-written one is never published.
+- `report` holds `report.json` on a pass and on every failed check, so a failed run still says why. A failed
+  download, or a staged file the system can't copy (an `OSError`, such as a permission error), is a problem in
+  the report like any failed check. The one exception is an unexpected error in the job's own work, such as an
+  output or work folder it can't write, a full disk while it writes the outputs, or a bug. Then the job exits 2
+  and writes no fresh report. It tries to remove both outputs, but it stops at the first one it can't delete.
+  For example, if the data folder is read-only, the old CSV can't be deleted, so the old CSV and the old report
+  both stay, and that report may say `"passed": true`. So after exit 2, don't read any `report.json` as this
+  run's result. In Azure ML each job starts with empty output folders, so the job itself finds nothing old to
+  delete. But #25's pipeline uploads them to a datastore folder named by the file's digest, and that folder may
+  still hold a report from an earlier attempt. A CSV appears under its final name only once it is complete, so
+  a half-written one is never published.
 
 Nothing here submits a job. #25's workflow runs the component, and nothing runs in Azure before #18 is approved.
 CI tests use synthetic files only, and the real data never goes in Git.
@@ -485,7 +491,7 @@ PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.ingestion -
 ```
 
 It exits with 0 when every check passed, 1 when a check failed (the report says which), and 2 for a bad command
-line or an unexpected error. A passing run prints lines like these:
+line or an unexpected error. Exit 2 writes no fresh report. A passing run prints lines like these:
 
 ```text
 source: kaggle (mlg-ulb/creditcardfraud/versions/3)

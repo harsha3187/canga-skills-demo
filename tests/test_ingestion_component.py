@@ -448,6 +448,38 @@ def test_a_staged_file_that_cannot_be_copied_is_reported_and_exits_1(
     assert list(workdir.iterdir()) == []
 
 
+def test_a_bug_in_the_staged_copy_exits_2_and_leaves_nothing(
+    data, outs, workdir, tmp_path, capsys, monkeypatch
+):
+    # D-85: only an OSError from the copy is a report problem; a bug exits 2, not 1.
+    staged = tmp_path / f"{MARKER}.csv"
+    staged.write_bytes(data)
+    copies = []
+
+    def broken_copy(source, destination):
+        copies.append((Path(source), Path(destination)))
+        Path(destination).write_bytes(b"half a file")
+        raise RuntimeError(f"bug while copying {source}: {MARKER}")
+
+    monkeypatch.setattr(ingest_module.shutil, "copyfile", broken_copy)
+    monkeypatch.setattr(ingest_module.tempfile, "tempdir", str(workdir))
+
+    code = run_cli(
+        cli_args(outs, "--source", "staged", "--staged-csv", str(staged)),
+        pinned=hashlib.sha256(data).hexdigest(),
+    )
+
+    out, err = capsys.readouterr()
+    [(source, destination)] = copies
+    assert source == staged
+    assert destination.is_relative_to(workdir)
+    assert code == 2
+    assert (out, err) == ("", "error: unexpected RuntimeError; details are hidden\n")
+    assert list(outs["data_out"].iterdir()) == []
+    assert list(outs["report_out"].iterdir()) == []
+    assert list(workdir.iterdir()) == []
+
+
 def test_an_unwritable_report_folder_exits_2_and_leaves_no_csv(data, outs, workdir, capsys):
     assert run("kaggle", outs, workdir, fetch=FakeFetch(data)).passed
     (outs["data_out"] / ".creditcard.csv.partial").write_bytes(b"stale")
