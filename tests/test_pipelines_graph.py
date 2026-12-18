@@ -32,7 +32,7 @@ from fraud_detection.pipelines.tracking import JOB_ENVIRONMENT
 from fraud_detection.workspace.config import RENDER_DIR
 
 ROOT = Path(__file__).resolve().parents[1]
-JOB_COMPONENTS = ("train", "select", "evaluate")
+JOB_COMPONENTS = ("train", "select", "evaluate", "publish")
 SPLIT_ID = "d" * 64
 LINEAGE = Lineage("a" * 40, "b" * 64, "c" * 64, SPLIT_ID)
 TARGET = Target(LINEAGE, "cpu-d8s-v3", "../../../components")
@@ -101,6 +101,9 @@ def test_only_the_evaluate_component_takes_test_and_mounts_it_read_only(read_com
     evaluate = _component(read_component_yaml, "evaluate")
     assert evaluate["inputs"]["test"]["mode"] == "ro_mount"
     assert evaluate["outputs"]["claims"]["mode"] == "rw_mount"
+    publish = _component(read_component_yaml, "publish")
+    assert publish["inputs"]["claims"]["mode"] == "ro_mount"
+    assert set(publish["outputs"]) == {"evaluation"}
 
 
 def _pip_lines(path):
@@ -218,6 +221,52 @@ def test_only_the_evaluation_document_binds_the_test_folder(docs):
     }
 
 
+def _ro(path):
+    return {"type": "uri_folder", "path": path, "mode": "ro_mount"}
+
+
+def test_the_publication_reads_the_stored_result_but_no_test_and_writes_its_own_folder(docs):
+    publication = docs["publication"]
+    splits = split_paths(SPLIT_ID)
+    assert publication["inputs"] == {
+        "frozen": _ro(f"{STORE}/frozen/{SPLIT_ID}/"),
+        "manifest": _ro(splits["manifest"]),
+        "train": _ro(splits["train"]),
+        "validation": _ro(splits["validation"]),
+        "claims": _ro(f"{STORE}/test-claims/{SPLIT_ID}/"),
+    }
+    assert publication["outputs"] == {
+        "evaluation": {
+            "type": "uri_folder",
+            "path": f"{STORE}/publication/{SPLIT_ID}/1/",
+            "mode": "upload",
+        }
+    }
+    node = publication["jobs"]["publish"]
+    assert node["component"] == "file:../../../components/publish/component.yml"
+    assert node["inputs"]["claims"] == "${{parent.inputs.claims}}"
+    assert node["outputs"] == {"evaluation": "${{parent.outputs.evaluation}}"}
+    assert node["environment_variables"] == JOB_ENVIRONMENT
+
+
+def test_each_publication_attempt_has_its_own_job_and_folder(docs):
+    second = Target(LINEAGE, "cpu-d8s-v3", "../../../components", attempt=2)
+    publication = documents(second)["publication"]
+    assert publication["name"] == "fraud-publish-dddddddddddd-2"
+    assert publication["outputs"]["evaluation"]["path"] == f"{STORE}/publication/{SPLIT_ID}/2/"
+    assert f"{STORE}/publication/{SPLIT_ID}/1/" not in _strings(publication)
+    with pytest.raises(GraphRefused, match="binds azureml://"):
+        check_isolation("publication", publication, TARGET)
+    for kind in ("ingest", "split", "training", "evaluation"):
+        assert documents(second)[kind] == docs[kind]
+
+
+@pytest.mark.parametrize("attempt", [0, -1, True, 1.0, "2"])
+def test_a_publication_attempt_is_a_whole_number_from_1(attempt):
+    with pytest.raises(GraphRefused, match="whole number from 1"):
+        Target(LINEAGE, "cpu-d8s-v3", "../../../components", attempt=attempt)
+
+
 @pytest.mark.parametrize(
     ("kind", "change", "message"),
     [
@@ -270,6 +319,42 @@ def test_only_the_evaluation_document_binds_the_test_folder(docs):
             "binds azureml://",
         ),
         (
+            "publication",
+            lambda d: d["inputs"].__setitem__("test", _ro(TEST_PATH)),
+            "publication declares a test input",
+        ),
+        (
+            "publication",
+            lambda d: d["inputs"]["claims"].__setitem__("mode", "rw_mount"),
+            "publication must mount the claims folder read-only, as an input",
+        ),
+        (
+            "publication",
+            lambda d: d["outputs"].__setitem__("claims", d["inputs"].pop("claims")),
+            "publication must mount the claims folder read-only, as an input",
+        ),
+        (
+            "publication",
+            lambda d: d["jobs"]["publish"].__setitem__(
+                "outputs", {"claims": {**d["inputs"]["claims"], "mode": "rw_mount"}}
+            ),
+            "publication binds the claims folder more than once",
+        ),
+        (
+            "evaluation",
+            lambda d: d["jobs"]["evaluate"]["inputs"].__setitem__(
+                "test", {**d["inputs"]["test"], "mode": "rw_mount"}
+            ),
+            "evaluation binds the test folder more than once",
+        ),
+        (
+            "publication",
+            lambda d: d["outputs"]["evaluation"].__setitem__(
+                "path", f"{STORE}/evaluation/{SPLIT_ID}/"
+            ),
+            "binds azureml://",
+        ),
+        (
             "ingest",
             lambda d: d["jobs"]["ingest"].__setitem__("compute", "azureml:gpu-cluster"),
             "binds azureml:gpu-cluster",
@@ -311,6 +396,7 @@ def test_every_document_has_its_fixed_name_and_lineage_tags(docs):
         "split": "fraud-split-dddddddddddd",
         "training": "fraud-train-dddddddddddd",
         "evaluation": "fraud-test-dddddddddddd",
+        "publication": "fraud-publish-dddddddddddd-1",
     }
     for kind, document in docs.items():
         assert document["name"] == names[kind]
@@ -319,7 +405,7 @@ def test_every_document_has_its_fixed_name_and_lineage_tags(docs):
         for node in document["jobs"].values():
             assert node["limits"] == {"timeout": 3600}
             assert node["tags"] == document["tags"]
-    for kind in ("training", "evaluation"):
+    for kind in ("training", "evaluation", "publication"):
         assert docs[kind]["tags"] == LINEAGE.to_json()
 
 
@@ -366,7 +452,13 @@ def test_each_stage_waits_for_its_selection_and_shares_one_pretrained_encoder(do
 
 def test_rendered_files_are_json_and_hold_no_private_values():
     files = render(TARGET)
-    assert sorted(files) == ["evaluation.yml", "ingest.yml", "split.yml", "training.yml"]
+    assert sorted(files) == [
+        "evaluation.yml",
+        "ingest.yml",
+        "publication.yml",
+        "split.yml",
+        "training.yml",
+    ]
     for text in files.values():
         header, _, body = text.partition("\n")
         assert header.startswith("# Generated by python -m fraud_detection.pipelines render")
@@ -413,6 +505,9 @@ def test_rendered_documents_load_with_the_azure_ml_sdk(tmp_path, monkeypatch):
     evaluation = ml.load_job(source=out / "evaluation.yml")
     assert evaluation.inputs["test"].mode == "ro_mount"
     assert evaluation.outputs["claims"].mode == "rw_mount"
+    publication = ml.load_job(source=out / "publication.yml")
+    assert publication.inputs["claims"].mode == "ro_mount"
+    assert "test" not in publication.inputs
 
 
 _LOAD = """

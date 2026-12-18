@@ -1,4 +1,4 @@
-"""The rendered training and evaluation documents, run node by node on this machine (#25).
+"""The rendered training, evaluation and publication documents, run node by node here (#25, #78).
 
 Each node's command comes from its component, with Azure ML's placeholders filled the way the
 service fills them, and runs through `python -m fraud_detection.pipelines` in this process. Storage
@@ -14,10 +14,11 @@ import shutil
 import pytest
 
 from fraud_detection.ingestion import source
+from fraud_detection.pipelines import evaluate as evaluation
 from fraud_detection.pipelines import runs
 from fraud_detection.pipelines.__main__ import main
 from fraud_detection.pipelines.driver import DriverRefused, model_tags
-from fraud_detection.pipelines.evaluate import EvaluationRefused
+from fraud_detection.pipelines.evaluate import EVALUATION_NAME, REPORT_NAME, EvaluationRefused
 from fraud_detection.pipelines.graph import (
     Target,
     components_from,
@@ -42,7 +43,7 @@ class Workspace:
         self.folder, self.read, self.mlflow, self.patch = folder, read_component_yaml, mlflow, patch
         self.order = []
 
-    def run(self, kind, store):
+    def run(self, kind, store, code=0):
         text = (self.folder / f"{kind}.yml").read_text(encoding="utf-8")
         document = json.loads(text.partition("\n")[2])
         parent = {
@@ -56,7 +57,7 @@ class Workspace:
             ready = [name for name, node in pending.items() if self._needs(node) <= set(made)]
             assert ready, f"{kind} has a cycle or a binding to a missing node"
             for name in ready:
-                made[name] = self._node(kind, name, pending.pop(name), parent, made)
+                made[name] = self._node(kind, name, pending.pop(name), parent, made, code)
 
     @staticmethod
     def _needs(node):
@@ -66,7 +67,7 @@ class Workspace:
             if (match := _BINDING.fullmatch(str(value))) and match.group(1) == "jobs"
         }
 
-    def _node(self, kind, name, node, parent, made):
+    def _node(self, kind, name, node, parent, made, code):
         component = self.read((self.folder / node["component"].removeprefix("file:")).resolve())
         values = {}
         for key in component["inputs"]:
@@ -96,7 +97,7 @@ class Workspace:
             self.patch.setenv(variable, value)
         argv = shlex.split(_fill(component["command"], values))
         assert argv[:3] == ["python", "-m", "fraud_detection.pipelines"]
-        assert main(argv[3:], load=lambda: self.mlflow) == 0, f"{kind} node {name} failed"
+        assert main(argv[3:], load=lambda: self.mlflow) == code, f"{kind} node {name} exited"
         self.order.append(name)
         return outputs
 
@@ -140,6 +141,7 @@ def graph_walk(walked, read_component_yaml, tmp_path_factory):
         workspace.run("evaluation", store)
         workspace.retried = model_tags(store[stored["evaluation"]], lineage)
     workspace.store, workspace.root, workspace.lineage = root / "store", root, lineage
+    workspace.frozen = frozen
     return workspace
 
 
@@ -167,6 +169,55 @@ def test_a_retried_test_reuses_the_first_result_without_test_rows(graph_walk):
     again = json.loads((graph_walk.store / "evaluation-retry" / "evaluation.json").read_text())
     assert (first["reused"], again["reused"]) == (False, True)
     assert graph_walk.retried == graph_walk.tags
+
+
+def test_the_rendered_publication_publishes_a_stored_result_without_test_rows(
+    graph_walk, read_component_yaml, monkeypatch, tmp_path
+):
+    """The evaluation job stores its result, then MLflow fails; the publication job publishes it."""
+    lineage = graph_walk.lineage
+    monkeypatch.setattr(source, "KAGGLE_V3_SHA256", lineage.data_sha256)
+    monkeypatch.setattr(split, "FROZEN_SPLIT_ID", lineage.split_id)
+    monkeypatch.setattr(runs, "EPOCHS", WALK_EPOCHS)
+    tested = []
+    real = evaluation.evaluate_with_reference
+
+    def counted(*args, **kwargs):
+        tested.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation, "evaluate_with_reference", counted)
+    mlflow, failed = type(graph_walk.mlflow)(), []
+    log_dict = mlflow.log_dict
+
+    def flaky(dictionary, artifact_file):
+        if artifact_file == REPORT_NAME and not failed:
+            failed.append(artifact_file)
+            raise ConnectionError("MLflow is unavailable")
+        log_dict(dictionary, artifact_file)
+
+    monkeypatch.setattr(mlflow, "log_dict", flaky)
+    workspace = Workspace(graph_walk.folder, read_component_yaml, mlflow, monkeypatch)
+    folders, stored = split_paths(lineage.split_id), store_paths(lineage)
+    store = {folders[role]: graph_walk.frozen.folders[role] for role in graph_walk.frozen.folders}
+    store[stored["frozen"]] = graph_walk.store / "frozen"
+    for key in ("claims", "evaluation", "publication"):
+        store[stored[key]] = tmp_path / key
+    workspace.run("evaluation", store, code=2)
+    assert len(tested) == 1
+    assert not (tmp_path / "evaluation" / EVALUATION_NAME).exists()
+    claims = {path.name: path.read_bytes() for path in (tmp_path / "claims").iterdir()}
+    del store[folders["test"]]
+    workspace.run("publication", store)
+    assert len(tested) == 1
+    assert {path.name: path.read_bytes() for path in (tmp_path / "claims").iterdir()} == claims
+    assert model_tags(tmp_path / "publication", lineage) == graph_walk.tags
+    record = json.loads((tmp_path / "publication" / EVALUATION_NAME).read_text())
+    name = f"test-{lineage.split_id[:12]}"
+    statuses = {key: run["status"] for key, run in mlflow.runs.items() if run["name"] == name}
+    assert sorted(statuses.values()) == ["FAILED", "FINISHED"]
+    assert statuses[record["mlflow_run_id"]] == "FINISHED"
+    assert REPORT_NAME in mlflow.runs[record["mlflow_run_id"]]["artifacts"]
 
 
 def test_model_tags_accepts_an_unchanged_copy(graph_walk, walk, tmp_path):
@@ -200,6 +251,9 @@ def _tampered(graph_walk, tmp_path, edit):
         (lambda r: r.update(model_sha256="0" * 64), "digest does not match its model version"),
         (lambda r: r.update(threshold=1), "threshold is not a finite number"),
         (lambda r: r.update(threshold=True), "threshold is not a finite number"),
+        (lambda r: r.update(mlflow_run_id="a run"), "mlflow_run_id is not an MLflow run ID"),
+        (lambda r: r.update(mlflow_run_id=None), "mlflow_run_id is not an MLflow run ID"),
+        (lambda r: r.pop("mlflow_run_id"), "expected fields"),
     ],
 )
 def test_model_tags_refuses_an_evaluation_that_was_changed(

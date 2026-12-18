@@ -1,0 +1,59 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+type: command
+name: fraud_publish
+display_name: Publish the stored test result
+version: "1"
+is_deterministic: false
+description: >-
+  Publishes the test result that an evaluation job stored before it failed, for example when its MLflow write
+  failed after the test (#78). It has no test input, so it can't open test.csv, and it mounts the claims folder
+  read-only, so it can't create or change a claim. It checks the frozen winner by ranking its six repeat runs
+  again on validation, then publishes the stored result only if claim.json and result.json are both there for
+  this winner; a claim without a result, or no claim, is refused. Like the evaluation, it publishes the
+  winner's bundle, the test report and the endpoint replay plan, and logs the test result in its own MLflow run.
+inputs:
+  code_commit:
+    type: string
+    description: The Git commit the driver submitted, 40 hexadecimal characters.
+  environment_sha256:
+    type: string
+    description: The SHA-256 of this job environment, from the driver.
+  frozen:
+    type: uri_folder
+    mode: ro_mount
+    description: The freeze step's output, with frozen.json and the six repeat runs.
+  manifest:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's manifest.json.
+  train:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's train.csv.
+  validation:
+    type: uri_folder
+    mode: ro_mount
+    description: The frozen split's validation.csv.
+  claims:
+    type: uri_folder
+    mode: ro_mount
+    description: The fixed claim ledger of this split, holding claim.json and result.json, read-only.
+outputs:
+  evaluation:
+    type: uri_folder
+    mode: upload
+    description: Holds bundle/, replay/ and, last, evaluation.json.
+code: ../../src
+environment:
+  image: mcr.microsoft.com/azureml/openmpi4.1.0-ubuntu22.04:20261209.v2
+  conda_file: ../train/environment.yml
+command: >-
+  python -m fraud_detection.pipelines publish
+  --code-commit ${{inputs.code_commit}}
+  --environment-sha256 ${{inputs.environment_sha256}}
+  --frozen ${{inputs.frozen}}
+  --manifest ${{inputs.manifest}}
+  --train ${{inputs.train}}
+  --validation ${{inputs.validation}}
+  --claims ${{inputs.claims}}
+  --out ${{outputs.evaluation}}

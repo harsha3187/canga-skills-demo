@@ -9,12 +9,18 @@ The evaluation job:
 3. scores the winner once on test, makes a replay plan for the endpoint (#69), and writes
    `result.json` last, holding the report as the MLflow calls that log it;
 4. publishes the bundle (the winner's run files, `frozen.json` and `test_report.json`) and the
-   replay plan, logs the report to MLflow, and writes `evaluation.json` last.
+   replay plan, logs the report to MLflow, and writes `evaluation.json` last, naming the MLflow
+   run that holds the finished report in `mlflow_run_id`.
 
 A retry finds the claim and its result, and publishes and logs them again without reading test.
 For example, if the job is cancelled while logging to MLflow, the retry gives the same report and
 never opens `test.csv`. A claim without a result means an earlier job may have read the test rows,
 so the job refuses and the owner decides what happens next.
+
+The evaluation job itself never runs twice, so a job that stored its result and then failed, for
+example because MLflow was unavailable for a moment, is recovered by the publication job (#78).
+It runs `publish_stored`, which takes no test folder at all: it never creates the claims folder or
+a claim, and publishes only a claim and result that are already stored.
 """
 
 import contextlib
@@ -66,7 +72,7 @@ from fraud_detection.splitting.split import folders_overlap
 
 CLAIM_FORMAT = "fraud-test-claim/1"
 RESULT_FORMAT = "fraud-test-result/1"
-EVALUATION_FORMAT = "fraud-evaluation/1"
+EVALUATION_FORMAT = "fraud-evaluation/2"
 CLAIM_NAME = "claim.json"
 RESULT_NAME = "result.json"
 REPORT_NAME = "test_report.json"
@@ -114,6 +120,7 @@ class Evaluated:
     report: dict[str, Any]
     replay_plan_id: str | None
     reused: bool
+    mlflow_run_id: str
 
 
 def evaluate_frozen(
@@ -129,13 +136,73 @@ def evaluate_frozen(
     payloads: Payloads,
 ) -> Evaluated:
     """Test the frozen winner once per split, or publish the result of the job that did."""
+    return _evaluate(
+        frozen_folder,
+        lineage=lineage,
+        manifest_folder=manifest_folder,
+        train_folder=train_folder,
+        validation_folder=validation_folder,
+        test_folder=Path(test_folder),
+        claims_folder=claims_folder,
+        out_folder=out_folder,
+        payloads=payloads,
+    )
+
+
+def publish_stored(
+    frozen_folder: Path,
+    *,
+    lineage: Lineage,
+    manifest_folder: Path,
+    train_folder: Path,
+    validation_folder: Path,
+    claims_folder: Path,
+    out_folder: Path,
+    payloads: Payloads,
+) -> Evaluated:
+    """Publish the result an earlier job stored for this winner, with no test folder (#78).
+
+    It checks and publishes exactly as `evaluate_frozen` does when it finds a stored result, and
+    refuses when no job claimed the test partition, or a claim has no result.
+    """
+    return _evaluate(
+        frozen_folder,
+        lineage=lineage,
+        manifest_folder=manifest_folder,
+        train_folder=train_folder,
+        validation_folder=validation_folder,
+        test_folder=None,
+        claims_folder=claims_folder,
+        out_folder=out_folder,
+        payloads=payloads,
+    )
+
+
+def _evaluate(
+    frozen_folder: Path,
+    *,
+    lineage: Lineage,
+    manifest_folder: Path,
+    train_folder: Path,
+    validation_folder: Path,
+    test_folder: Path | None,
+    claims_folder: Path,
+    out_folder: Path,
+    payloads: Payloads,
+) -> Evaluated:
+    """Test or reuse the stored result, publish it, log it, then write `evaluation.json`.
+
+    With test_folder None, only a stored result can be published, and the claims folder is
+    only read.
+    """
     frozen_folder, claims_folder, out_folder = (
         Path(frozen_folder),
         Path(claims_folder),
         Path(out_folder),
     )
-    inputs = [frozen_folder, manifest_folder, train_folder, validation_folder, test_folder]
-    if folders_overlap([*(Path(folder) for folder in inputs), claims_folder, out_folder]):
+    inputs = [Path(folder) for folder in (frozen_folder, manifest_folder, train_folder)]
+    inputs += [Path(validation_folder), *([] if test_folder is None else [test_folder])]
+    if folders_overlap([*inputs, claims_folder, out_folder]):
         raise EvaluationRefused("every input, the claims folder and the output must be apart")
     if os.path.lexists(out_folder / EVALUATION_NAME) or os.path.lexists(out_folder / BUNDLE_FOLDER):
         raise EvaluationRefused("the output folder already holds an evaluation")
@@ -150,35 +217,47 @@ def evaluate_frozen(
     model = frozen.run.scoring_model(frozen.record["winner"]["threshold"])
     _preflight(frozen, model, manifest)
     claimed = fingerprint(dict(frozen.record))
-    claims_folder.mkdir(parents=True, exist_ok=True)
-    result = _stored_result(claims_folder, claimed)
-    reused = result is not None
-    if result is None:
-        _claim(claims_folder, claimed, frozen)
-        result = _test(claims_folder, claimed, frozen, model, manifest, Path(test_folder))
+    if test_folder is None:
+        result = _stored_result(claims_folder, claimed)
+        if result is None:
+            raise EvaluationRefused(
+                "no job claimed the test partition, so there is no stored result to publish;"
+                " the owner decides"
+            )
+        reused = True
+    else:
+        claims_folder.mkdir(parents=True, exist_ok=True)
+        result = _stored_result(claims_folder, claimed)
+        reused = result is not None
+        if result is None:
+            _claim(claims_folder, claimed, frozen)
+            result = _test(claims_folder, claimed, frozen, model, manifest, test_folder)
     report, plan = _checked(claims_folder, result)
     _publish(out_folder, frozen, report, plan)
-    evaluated = Evaluated(
+    record = _evaluation_record(claimed, frozen, model, plan, reused)
+    load_scoring_model(out_folder / BUNDLE_FOLDER, scoring_tags(record))
+    with payloads.open(f"test-{lineage.split_id[:12]}") as tracker:
+        replay(result["calls"], tracker)
+        mlflow_run_id = tracker.run_id
+    # Recorded once the run has ended FINISHED, so it names the finished report, not a failed try.
+    record["mlflow_run_id"] = mlflow_run_id
+    write_atomic(out_folder, EVALUATION_NAME, json_bytes(record))
+    if plan is None:
+        raise EvaluationRefused(
+            f"the test report is published in MLflow run {mlflow_run_id}, but the endpoint has no"
+            f" replay plan: {result['replay_refused']}"
+        )
+    return Evaluated(
         fingerprint=claimed,
         model_version=model.model_version,
         model_sha256=frozen.run.model_sha256,
         transform_id=model.transform.transform_id,
         threshold=model.threshold,
         report=report,
-        replay_plan_id=plan.plan_id if plan else None,
+        replay_plan_id=plan.plan_id,
         reused=reused,
+        mlflow_run_id=mlflow_run_id,
     )
-    record = _evaluation_record(evaluated, frozen)
-    load_scoring_model(out_folder / BUNDLE_FOLDER, scoring_tags(record))
-    with payloads.open(f"test-{lineage.split_id[:12]}") as tracker:
-        replay(result["calls"], tracker)
-    write_atomic(out_folder, EVALUATION_NAME, json_bytes(record))
-    if plan is None:
-        raise EvaluationRefused(
-            "the test report is published, but the endpoint has no replay plan: "
-            f"{result['replay_refused']}"
-        )
-    return evaluated
 
 
 def _preflight(frozen: FrozenWinner, model: ScoringModel, manifest: SplitManifest) -> None:
@@ -332,21 +411,28 @@ def _publish(
         write_atomic(out_folder / REPLAY_FOLDER, PLAN_NAME, plan.to_json().encode("utf-8"))
 
 
-def _evaluation_record(evaluated: Evaluated, frozen: FrozenWinner) -> dict[str, Any]:
+def _evaluation_record(
+    claimed: str,
+    frozen: FrozenWinner,
+    model: ScoringModel,
+    plan: ReplayPlan | None,
+    reused: bool,
+) -> dict[str, Any]:
+    """`evaluation.json` without its `mlflow_run_id`, known only once the report is logged."""
     winner = frozen.record["winner"]
     return {
         "format": EVALUATION_FORMAT,
-        "fingerprint": evaluated.fingerprint,
+        "fingerprint": claimed,
         "lineage": frozen.record["lineage"],
         "run_id": winner["run_id"],
         "approach": winner["approach"],
-        "model_version": evaluated.model_version,
-        "model_sha256": evaluated.model_sha256,
-        "transform_id": evaluated.transform_id,
+        "model_version": model.model_version,
+        "model_sha256": frozen.run.model_sha256,
+        "transform_id": model.transform.transform_id,
         "score_kind": winner["score_kind"],
-        "threshold": evaluated.threshold,
-        "replay_plan_id": evaluated.replay_plan_id,
-        "reused": evaluated.reused,
+        "threshold": model.threshold,
+        "replay_plan_id": plan.plan_id if plan else None,
+        "reused": reused,
     }
 
 

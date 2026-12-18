@@ -724,8 +724,10 @@ example `raw column Amount`. A result too large for float32 gives neither.
 ## Train, tune and test in Azure ML
 
 `python -m fraud_detection.pipelines` (#25) turns the plan into Azure ML jobs and runs them in three steps:
-prepare the data, train and choose a model, then test it once. Nothing runs in Azure until #18 is approved. #26
-does the first real run. CI runs the same jobs on this machine, on synthetic data, and never calls Azure.
+prepare the data, train and choose a model, then test it once. If the test stores its result and then fails, a
+fourth step publishes that result without reading the test rows again (#78). Nothing runs in Azure until #18 is
+approved. #26 does the first real run. CI runs the same jobs on this machine, on synthetic data, and never calls
+Azure.
 
 ### Before you start
 
@@ -752,7 +754,7 @@ does the first real run. CI runs the same jobs on this machine, on synthetic dat
 
 ### The commands
 
-`render` writes the four job files and submits nothing. It needs no Azure packages:
+`render` writes the five job files and submits nothing. It needs no Azure packages:
 
 ```sh
 PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.pipelines render
@@ -768,13 +770,15 @@ PYTHONPATH=src .tools/bin/uv run --no-sync $AZURE python -m fraud_detection.pipe
 
 | Command | What it does |
 |---|---|
-| `render` | Writes `ingest.yml`, `split.yml`, `training.yml` and `evaluation.yml` to `.azureml/rendered/pipelines/`, and prints each job's name. |
+| `render` | Writes `ingest.yml`, `split.yml`, `training.yml`, `evaluation.yml` and `publication.yml` to `.azureml/rendered/pipelines/`, and prints each job's name. |
 | `run prepare` | Runs the ingest job, registers its checked file as `creditcardfraud` version 1, then runs the split job. |
 | `run train` | Checks the live cluster against `azureml/workspace.toml`, runs the training job, then does `run evaluate`. |
 | `run evaluate` | Runs the one test of the chosen model, then registers it as model `fraud-detection`. |
+| `run publish [--attempt N]` | Only after the test job failed or was cancelled: publishes the result it stored, without reading the test rows, then registers the model the same way. See [When the test fails](#when-the-test-fails). |
 
-Each `run` command writes the job files again first, so you never submit stale ones. Both take `--settings` and
-`--private` if your files aren't in the usual places. `--help` lists every option.
+Each `run` command writes the job files again first, so you never submit stale ones. Each one takes `--settings`
+and `--private` if your files aren't in the usual places, and only `run publish` takes `--attempt`. `--help`
+lists every option.
 
 ### Job names, and running a command again
 
@@ -787,13 +791,15 @@ ID starts `9c1e5d27a8b0`:
 | split | `fraud-split-9c1e5d27a8b0` |
 | training | `fraud-train-9c1e5d27a8b0` |
 | evaluation | `fraud-test-9c1e5d27a8b0` |
+| publication | `fraud-publish-9c1e5d27a8b0-1`, then `-2`, `-3` and so on for each later attempt |
 
 So running a command again never starts a second copy. The driver looks the job up by its name first:
 
 - If the job doesn't exist yet, it submits it.
 - If it's still running, it waits for it.
 - If it completed, it goes on to the next step.
-- If it failed or was cancelled, it stops and doesn't submit it again. Ask the owner.
+- If it failed or was cancelled, it stops and doesn't submit it again. Ask the owner. A failed or cancelled test
+  is the one exception: see [When the test fails](#when-the-test-fails).
 
 For example, if your laptop sleeps during `run train`, run it again. It prints
 `fraud-train-9c1e5d27a8b0: already submitted, so it is not submitted again` and carries on waiting. The driver
@@ -844,10 +850,12 @@ ask the owner (decision #9)`, and lists the steps that didn't complete, for exam
 |---|---|---|
 | training | `manifest`, `train` and `validation` of the pinned split | the frozen winner |
 | evaluation | the frozen winner, the split, and `test` (read-only) | a claim, the test report, the model bundle |
+| publication | the frozen winner, the split without `test`, and the claims folder (read-only) | the test report, the model bundle |
 
-The training job never gets `test` or the raw `creditcardfraud` file. `render` checks every job file before it
-writes it, and refuses one that binds anything else. For example, a training file that names the test folder is
-never written.
+The training job never gets `test` or the raw `creditcardfraud` file. The publication job never gets `test`
+either, and it mounts the claims folder read-only, so it reads the stored result but never writes a claim. `render`
+checks every job file before it writes it, and refuses one that binds anything else. For example, a training file
+that names the test folder is never written, and neither is a publication file that names it.
 
 ### Testing once
 
@@ -857,14 +865,61 @@ The evaluation job writes a claim to `test-claims/<split ID>/` before it opens `
   prints `tested: model …, from the stored result; test was not read again`.
 - and the first try stopped part way, the retry refuses, because the test rows may have been read. Ask the owner.
 
+`evaluation.json`, the record beside the bundle, names the MLflow run that holds the finished test report in
+`mlflow_run_id`, for example `3b9f0c1d2e4a4f6b8c7d9e0a1b2c3d4e`. It is written last, only after that run ended
+`FINISHED`, so it never names a run that failed part way. It isn't a tag on the registered model.
+
+### When the test fails
+
+The test job runs once, ever. If it fails or is cancelled, `run evaluate` doesn't submit it again, because the
+test rows may have been read:
+
+```text
+fraud-test-9c1e5d27a8b0 ended Failed: the test rows may have been read, so it is never run again; run publish, which publishes its result if it stored one
+```
+
+If the test job ended some other way, for example `NotResponding`, the message ends `ask the owner` instead.
+
+Often the test itself finished and stored its result, and only a later step failed. For example, MLflow was
+unavailable for a minute while the job logged the report. Then run:
+
+```sh
+PYTHONPATH=src .tools/bin/uv run --no-sync $AZURE python -m fraud_detection.pipelines run publish
+```
+
+It runs the publication job, `fraud-publish-9c1e5d27a8b0-1`. That job has no `test` input. It reads the claim
+and the result in `test-claims/<split ID>/`, checks them, and publishes the same report and bundle the test
+would have, under a new MLflow run. It prints `published: model …, from the stored result; test was not read`.
+Then the driver registers the model, as in [The registered model](#the-registered-model).
+
+Run it from the commit the test ran from. If you check out another one, the driver names the test's commit and
+asks you to check it out.
+
+`run publish` submits nothing, and says why, when:
+
+- the test job is still running: wait for it with `run evaluate`;
+- the test job completed: `run evaluate` registers its own output;
+- the test job ended any other way than `Failed` or `Canceled`: ask the owner.
+
+The publication job refuses, and its log says why, when no job claimed the test partition, or a job claimed it
+but wrote no result. In both cases nothing can be published, so the owner decides.
+
+If the publication job fails or is cancelled too, it read no test rows, so it is safe to run again under a new
+name. Fix the cause its log names, then run `run publish --attempt 2`, which runs `fraud-publish-9c1e5d27a8b0-2`.
+Attempt `N` runs only after attempt `N-1` failed or was cancelled, so no two attempts ever run at once. If an
+attempt ends some other way, for example `NotResponding`, the driver doesn't name a next attempt; ask the owner.
+
+A test whose result has no replay plan for the endpoint still publishes its report to MLflow, but the job fails,
+its log names the MLflow run, and no model is registered. Publishing it again fails the same way. Ask the owner.
+
 ### The registered model
 
-After the test, the driver downloads the evaluation and checks it, then loads the downloaded bundle as the
-endpoint will. Then it uploads that checked copy as a new version of model `fraud-detection`. It never registers
-the folder in the store, because that folder could change after the check. The copy holds only the bundle's four
-files: `model.pt`, `feature_transform.json`, `run.json` and `frozen.json`. Anything else in the output, such as a
-`.amlignore` file that would make the upload skip `model.pt`, is left behind. The version's tags say exactly what
-it is:
+After the test, or after a publication, the driver downloads the evaluation and checks it, then loads the
+downloaded bundle as the endpoint will. Then it uploads that checked copy as a new version of model
+`fraud-detection`. It never registers the folder in the store, because that folder could change after the check.
+The copy holds only the bundle's four files: `model.pt`, `feature_transform.json`, `run.json` and `frozen.json`.
+Anything else in the output, such as a `.amlignore` file that would make the upload skip `model.pt`, is left
+behind. The version's tags say exactly what it is:
 
 - the commit, environment, data digest and split ID it was built from;
 - `run_id` and `model_version` of the winner, for example `repeat-1-seed2` and `repeat-1-seed2-1a8a7239c23b`;
@@ -878,7 +933,8 @@ differs. For example, a bundle whose threshold was edited after the test is refu
 the file, so a swapped `model.pt` is refused before any of it is unpickled. The endpoint's entry script does this
 when it starts; see [Serve it from Azure ML, for #28](#serve-it-from-azure-ml-for-28).
 
-Running `run evaluate` again reuses that version. A version for the same winner with other tags is refused.
+Running `run evaluate` or `run publish` again reuses that version. A version for the same winner with other tags
+is refused.
 
 ### When the ingest job fails
 

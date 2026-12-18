@@ -404,14 +404,139 @@ def test_evaluate_refuses_an_output_without_its_bundle_files(owner, monkeypatch)
     assert jobs.registered == []
 
 
-def test_a_failed_test_is_never_run_again(owner, monkeypatch):
+@pytest.mark.parametrize(
+    ("ending", "next_step"),
+    [
+        ("Failed", "run publish, which publishes its result if it stored one"),
+        ("Canceled", "run publish, which publishes its result if it stored one"),
+        ("NotResponding", "ask the owner"),
+    ],
+)
+def test_a_failed_test_is_never_run_again(owner, monkeypatch, ending, next_step):
     monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: pytest.fail("no download"))
-    jobs = FakeJobs(training=[COMPLETED], evaluation=["Failed"])
-    with pytest.raises(DriverRefused, match="the test rows may have been read, so it is never run"):
+    jobs = FakeJobs(training=[COMPLETED], evaluation=[ending])
+    with pytest.raises(
+        DriverRefused,
+        match=f"ended {ending}: the test rows may have been read, so it is never run again;"
+        f" {next_step}$",
+    ):
         driver.evaluate(jobs, owner.target, owner.owner)
     assert jobs.submitted == []
     assert jobs.downloads == []
     assert jobs.registered == []
+
+
+PUBLICATIONS = [job_names(LINEAGE, attempt)["publication"] for attempt in (1, 2)]
+
+
+def _attempt(owner, attempt):
+    """The target of publication attempt attempt, with its documents rendered."""
+    for name, text in render(Target(LINEAGE, "cpu-d8s-v3", "../components", attempt)).items():
+        (owner.owner.out / name).write_text(text, encoding="utf-8")
+    return Target(LINEAGE, "cpu-d8s-v3", "", attempt)
+
+
+def _stored_output(jobs, name):
+    jobs.outputs[(name, "evaluation")] = {
+        "evaluation.json": "{}",
+        **{f"bundle/{file_name}": file_name for file_name in BUNDLE_FILES},
+    }
+
+
+@pytest.mark.parametrize("ended", ["Failed", "Canceled"])
+def test_publish_registers_the_result_a_failed_test_stored(owner, monkeypatch, capsys, ended):
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: dict(TAGS))
+    jobs = FakeJobs(training=[COMPLETED], evaluation=[ended])
+    _stored_output(jobs, PUBLICATIONS[0])
+    driver.publish(jobs, owner.target, owner.owner)
+    assert jobs.submitted == [PUBLICATIONS[0]]
+    assert jobs.downloads == [(PUBLICATIONS[0], "evaluation")]
+    assert [tags for _, _, tags in jobs.registered] == [TAGS]
+    driver.publish(jobs, owner.target, owner.owner)
+    assert jobs.submitted == [PUBLICATIONS[0]]
+    assert len(jobs.registered) == 1
+    out = capsys.readouterr().out
+    assert f"{PUBLICATIONS[0]}: already submitted, so it is not submitted again" in out
+    assert f"model {MODEL_NAME} version 1: reused" in out
+
+
+@pytest.mark.parametrize(
+    ("statuses", "tags", "message"),
+    [
+        (None, None, "was never submitted; run evaluate"),
+        (["Running"], None, "is still Running; wait for it with run evaluate"),
+        ([COMPLETED], None, "completed, so run evaluate registers its own output"),
+        (["NotResponding"], None, "ended NotResponding; ask the owner"),
+        (["Failed"], {"code_commit": "e" * 40}, f"from commit {'e' * 40}; check it out"),
+    ],
+)
+def test_publish_refuses_unless_the_test_ended_failed_or_canceled(
+    owner, monkeypatch, statuses, tags, message
+):
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: pytest.fail("no download"))
+    jobs = FakeJobs(training=[COMPLETED])
+    if statuses:
+        jobs.add(NAMES["evaluation"], *statuses, tags={**LINEAGE.to_json(), **(tags or {})})
+    with pytest.raises(DriverRefused, match=f"^{NAMES['evaluation']} .*{message}"):
+        driver.publish(jobs, owner.target, owner.owner)
+    assert (jobs.submitted, jobs.downloads, jobs.registered) == ([], [], [])
+
+
+def test_publish_refuses_until_training_completed(owner):
+    jobs = FakeJobs(training=["Running"], evaluation=["Failed"])
+    with pytest.raises(DriverRefused, match="has not completed; run train first"):
+        driver.publish(jobs, owner.target, owner.owner)
+    assert jobs.submitted == []
+
+
+@pytest.mark.parametrize(
+    ("ending", "next_step"),
+    [
+        ("Failed", "its log says why, and once the cause is fixed, run publish --attempt 2"),
+        ("Canceled", "its log says why, and once the cause is fixed, run publish --attempt 2"),
+        ("NotResponding", "ask the owner"),
+    ],
+)
+def test_a_failed_publication_names_the_next_attempt_only_if_it_may_run(
+    owner, monkeypatch, ending, next_step
+):
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: pytest.fail("no download"))
+    jobs = FakeJobs(training=[COMPLETED], evaluation=["Failed"])
+    jobs.after_submit[PUBLICATIONS[0]] = ("Running", ending)
+    with pytest.raises(DriverRefused, match=f"ended {ending}: it read no test rows; {next_step}$"):
+        driver.publish(jobs, owner.target, owner.owner)
+    assert (jobs.submitted, jobs.registered) == ([PUBLICATIONS[0]], [])
+
+
+def test_publish_attempt_2_runs_after_attempt_1_ended_failed(owner, monkeypatch):
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: dict(TAGS))
+    jobs = FakeJobs(training=[COMPLETED], evaluation=["Failed"])
+    jobs.add(PUBLICATIONS[0], "Failed")
+    _stored_output(jobs, PUBLICATIONS[1])
+    driver.publish(jobs, _attempt(owner, 2), owner.owner)
+    assert jobs.submitted == [PUBLICATIONS[1]]
+    assert jobs.downloads == [(PUBLICATIONS[1], "evaluation")]
+    assert len(jobs.registered) == 1
+
+
+@pytest.mark.parametrize(
+    ("statuses", "message"),
+    [
+        (None, "was never submitted; run publish --attempt 1 first"),
+        (["Running"], "is still Running; wait for it with run publish --attempt 1"),
+        ([COMPLETED], "completed, so run publish --attempt 1 registers its output"),
+        (["NotResponding"], "ended NotResponding; ask the owner"),
+    ],
+)
+def test_publish_attempt_2_refuses_unless_attempt_1_ended_failed_or_canceled(
+    owner, statuses, message
+):
+    jobs = FakeJobs(training=[COMPLETED], evaluation=["Failed"])
+    if statuses:
+        jobs.add(PUBLICATIONS[0], *statuses)
+    with pytest.raises(DriverRefused, match=f"^{PUBLICATIONS[0]} {message}$"):
+        driver.publish(jobs, _attempt(owner, 2), owner.owner)
+    assert (jobs.submitted, jobs.registered) == ([], [])
 
 
 def test_register_model_keeps_one_version_per_winner(capsys, tmp_path):
@@ -528,6 +653,7 @@ def test_render_writes_the_documents_for_this_commit(tmp_path, capsys, pinned):
     assert sorted(path.name for path in out.iterdir()) == [
         "evaluation.yml",
         "ingest.yml",
+        "publication.yml",
         "split.yml",
         "training.yml",
     ]
@@ -536,6 +662,7 @@ def test_render_writes_the_documents_for_this_commit(tmp_path, capsys, pinned):
     out_text = capsys.readouterr().out
     assert f"for commit {LINEAGE.code_commit}" in out_text
     assert f"training: job {training['name']}\n" in out_text
+    assert f"publication: job {pinned['publication']}\n" in out_text
 
 
 def test_render_refuses_a_dirty_tree_without_writing(tmp_path, capsys):
@@ -550,7 +677,7 @@ def test_render_refuses_a_dirty_tree_without_writing(tmp_path, capsys):
 
 
 def test_a_failed_azure_call_exits_2_naming_only_its_step(monkeypatch, capsys):
-    def fail(workflow, settings, private, owner):
+    def fail(workflow, settings, private, owner, attempt=None):
         raise AzureCallFailed("reading the stored CSV failed (HttpResponseError)")
 
     monkeypatch.setattr(driver, "run_command", fail)
@@ -605,6 +732,47 @@ def test_run_train_checks_the_cluster_then_trains_and_tests(
     assert "subscription" not in captured.out
     assert "11111111" not in captured.out
     assert "example.invalid" not in captured.out + captured.err + caplog.text
+
+
+def test_run_publish_takes_an_attempt_that_no_other_workflow_takes(
+    tmp_path, monkeypatch, capsys, pinned
+):
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: {**TAGS, **lineage.to_json()})
+    private = tmp_path / "private.toml"
+    private.write_text(PRIVATE, encoding="utf-8")
+    lineage = Lineage(LINEAGE.code_commit, driver.environment_sha256(), "c" * 64, "d" * 64)
+    second = job_names(lineage, 2)["publication"]
+    jobs = FakeJobs()
+    for name, status in [
+        (pinned["training"], COMPLETED),
+        (pinned["evaluation"], "Failed"),
+        (pinned["publication"], "Canceled"),
+    ]:
+        jobs.add(name, status, tags=lineage.to_json())
+    jobs.outputs[(second, "evaluation")] = {
+        "evaluation.json": "{}",
+        **{f"bundle/{name}": name for name in BUNDLE_FILES},
+    }
+    out = tmp_path / "rendered"
+    made = Owner(
+        connect=lambda config: jobs,
+        commit=lambda: LINEAGE.code_commit,
+        sleep=lambda seconds: None,
+        out=out,
+    )
+    argv = ["run", "evaluate", "--settings", str(SETTINGS), "--private", str(private)]
+    assert main([*argv, "--attempt", "2"], owner=made) == 1
+    assert "--attempt numbers a publication; use it only with run publish" in (
+        capsys.readouterr().err
+    )
+    argv[1] = "publish"
+    assert main([*argv, "--attempt", "0"], owner=made) == 1
+    assert "the publication attempt must be a whole number from 1" in capsys.readouterr().err
+    assert jobs.submitted == []
+    assert main([*argv, "--attempt", "2"], owner=made) == 0
+    assert jobs.submitted == [second]
+    assert len(jobs.registered) == 1
+    assert second in (out / "publication.yml").read_text(encoding="utf-8")
 
 
 # The real adapter, with fake azure-ai-ml modules in place of the SDK.
