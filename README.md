@@ -636,7 +636,32 @@ refuses every split, so no model trains on a split nobody has checked. Pin it af
 After that, a split run with any other ID fails and publishes no partition. The ID hashes every key of
 `manifest.json` but `split_id`, including the `method` text and the wording of warnings, so it depends on this
 code as well as on the file. A change to what the manifest holds, such as a new count, gives a new ID, which
-must be pinned the same way.
+must be pinned again.
+
+The steps above assume `FROZEN_SPLIT_ID` is still `None`. While an old ID is pinned, they don't work: a split
+that would freeze under a new ID is marked `failed` instead, and no partition is published. The command prints
+`result: failed`, and its `split:` line is the ID of that failed manifest, so don't pin it. The new ID appears
+only inside the error line, `split: this split's ID <new> is not the pinned FROZEN_SPLIT_ID <old>`. To re-pin:
+
+1. In a local checkout of the code that gives the new ID, set `FROZEN_SPLIT_ID` back to `None` for this run
+   only. Leave `KAGGLE_V3_SHA256` pinned.
+2. On an approved machine, run the split on the verified file into fresh output folders, and check that the
+   result is `frozen`. A run first removes the outputs in the folders it's given, so fresh folders keep the old
+   split as it was. For example:
+
+   ```sh
+   PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.splitting \
+     --data creditcard.csv --train-out repin/train --validation-out repin/validation \
+     --test-out repin/test --manifest-out repin/manifest
+   ```
+
+3. Check the counts, cuts and prevalence in `repin/manifest/manifest.json`.
+4. Set `FROZEN_SPLIT_ID` to the printed `split:` value in a reviewed pull request.
+
+If the change adds a `cross_partition` count, the reader must accept it too. Add the count to
+`_CROSS_PARTITION_COUNTS` in `src/fraud_detection/splitting/partitions.py`, in the same change. `load_manifest`
+accepts exactly the counts in that set, so without it a re-pinned split still won't load: it's refused with
+`cross_partition must hold its three counts, all 0`.
 
 ### Reading the split, for training and evaluation
 
