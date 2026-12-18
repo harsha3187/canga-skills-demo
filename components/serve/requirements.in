@@ -1,0 +1,5 @@
+# The direct pins of the serving environment in environment.yml. numpy and torch match pyproject.toml and
+# components/train/requirements.in, so the endpoint scores with the same libraries as the test evaluation.
+azureml-inference-server-http==1.6.1
+numpy==2.5.5
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=0955c7e3446326293f48af18fad67872fa31dee5a36a87690eb9e5be8b465be3

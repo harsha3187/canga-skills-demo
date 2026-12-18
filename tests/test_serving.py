@@ -43,8 +43,17 @@ from fraud_detection.serving import (
     ServingRefused,
     check_replay_plan,
 )
+from fraud_detection.workspace import render
+from fraud_detection.workspace.config import (
+    RENDER_DIR,
+    PrivateConfig,
+    load_settings,
+)
+from fraud_detection.workspace.render import RegisteredModel
 
-SCRIPT = Path(__file__).resolve().parents[1] / "src" / "score.py"
+ROOT = Path(__file__).resolve().parents[1]
+SETTINGS = ROOT / "azureml" / "workspace.toml"
+SCRIPT = ROOT / "src" / "score.py"
 SERVER = "azureml_inference_server_http"
 # Never a real tag value, so a message that quotes a tag would show it.
 SECRET = "s3cr3t-value"
@@ -354,6 +363,31 @@ def test_the_replay_through_the_entry_script_passes(served):
     assert report.max_score_difference <= REPLAY_TOLERANCE
 
 
+def _rendered_tags(tags):
+    """FRAUD_MODEL_TAGS as the deployment spec for a version with these tags sets it (#81)."""
+    settings = load_settings(SETTINGS)
+    private = PrivateConfig("0" * 8 + "-0000-4000-8000-" + "0" * 12, "rg", "ws", (), {}, "fraud")
+    model = RegisteredModel(render.model_version_id(private, "3"), "fraud-detection", "3", tags)
+    files = render.render_deployment(settings, private, model, ROOT / RENDER_DIR, "a" * 40)
+    spec = json.loads(files["deployment.yml"].partition("\n")[2])
+    return spec["environment_variables"][TAGS_VARIABLE]
+
+
+def test_a_rendered_deployment_starts_and_a_wrong_threshold_tag_stops_it(served):
+    served.set_tags(_rendered_tags(served.tags))
+
+    assert isinstance(served.started().MODEL, ScoringModel)
+
+    # The wrong-tag check #28 runs on Azure first (see the README): this one start must fail.
+    served.set_tags(_rendered_tags({**served.tags, "threshold": "0.25"}))
+    script = served.script()
+
+    with pytest.raises(ServingRefused, match="the bundle differs from its tags: threshold"):
+        script.init()
+
+    assert script.MODEL is None
+
+
 @pytest.mark.parametrize(
     ("key", "error"),
     [
@@ -372,7 +406,7 @@ def test_a_replay_plan_that_is_not_the_tags_plan_is_refused(served, key, error):
 
 def test_a_wrong_plan_id_tag_still_serves_but_its_replay_is_refused(served):
     # The bundle doesn't name its replay plan, so the endpoint can't check the plan ID itself
-    # (decision D-73; the owner's choice is pending). The replay refuses the plan instead.
+    # (decision D-73, approved by the owner as option A, D-94). The replay refuses the plan instead.
     tags = {**served.tags, "replay_plan_id": other(served.tags["replay_plan_id"])}
     served.set_tags(tags)
 

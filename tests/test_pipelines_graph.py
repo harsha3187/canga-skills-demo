@@ -103,16 +103,50 @@ def test_only_the_evaluate_component_takes_test_and_mounts_it_read_only(read_com
     assert evaluate["outputs"]["claims"]["mode"] == "rw_mount"
 
 
-def _pip_lines():
-    text = graph.ENVIRONMENT_FILE.read_text(encoding="utf-8")
-    lines = text.split("- pip:", 1)[1].splitlines()
-    return [line.strip().removeprefix("- ") for line in lines if line.strip()]
+def _pip_lines(path):
+    """The pip entries of a conda file, each as the string YAML reads.
+
+    CI has no PyYAML, so the pip list must come last, with each entry on its own `      - ` line,
+    double-quoted or a plain scalar that YAML can't read as a mapping or a comment. For example,
+    unquoted `--only-binary=:all:` ends in a colon, so YAML reads it as the mapping
+    `{"--only-binary=:all": None}` and conda gets no pip option. And a line without its `- `
+    joins the entry above it.
+    """
+    text = path.read_text(encoding="utf-8")
+    entries = []
+    for line in text.split("\n  - pip:\n", 1)[1].splitlines():
+        match = re.fullmatch(r"      - (\S.*)", line)
+        assert match, line
+        entry = match[1]
+        if entry.startswith('"'):
+            assert entry.endswith('"'), entry
+            entry = entry[1:-1]
+            assert not set('"\\') & set(entry), entry
+        else:
+            assert not entry.endswith(":"), entry
+            assert ": " not in entry, entry
+            assert " #" not in entry, entry
+        entries.append(entry)
+    return entries
 
 
-def test_the_job_environment_pins_every_package_with_its_hash():
-    text = graph.ENVIRONMENT_FILE.read_text(encoding="utf-8")
+ENVIRONMENTS = {
+    "train": (
+        graph.ENVIRONMENT_FILE,
+        ("numpy==2.5.5 ", "mlflow-skinny==3.18.0 ", "azureml-mlflow==1.62.0.post7 "),
+    ),
+    "serve": (
+        graph.SERVE_ENVIRONMENT_FILE,
+        ("numpy==2.5.5 ", "azureml-inference-server-http==1.6.1 "),
+    ),
+}
+
+
+@pytest.mark.parametrize(("path", "pins"), ENVIRONMENTS.values(), ids=list(ENVIRONMENTS))
+def test_each_environment_pins_every_package_with_its_hash(path, pins):
+    text = path.read_text(encoding="utf-8")
     assert re.search(r"^\s+- python=3\.12$", text, re.MULTILINE)
-    lines = _pip_lines()
+    lines = _pip_lines(path)
     assert lines[:2] == ["--require-hashes", "--only-binary=:all:"]
     pinned = re.compile(r"[a-z0-9][a-z0-9._-]*==[A-Za-z0-9.+]+( --hash=sha256:[0-9a-f]{64})+")
     torch = re.compile(
@@ -123,11 +157,19 @@ def test_the_job_environment_pins_every_package_with_its_hash():
         assert pinned.fullmatch(line) or torch.fullmatch(line), line
     names = [re.split(r"==| @ ", line)[0] for line in lines[2:]]
     assert len(names) == len(set(names))
-    for pin in ("numpy==2.5.5 ", "mlflow-skinny==3.18.0 ", "azureml-mlflow==1.62.0.post7 "):
+    for pin in pins:
         assert any(line.startswith(pin) for line in lines), pin
     assert sum(1 for line in lines if line.startswith("torch @ ")) == 1
     assert "index-url" not in text
     assert "find-links" not in text
+
+
+def test_the_endpoint_runs_the_model_on_the_numpy_and_torch_that_trained_it():
+    train, serve = _pip_lines(graph.ENVIRONMENT_FILE), _pip_lines(graph.SERVE_ENVIRONMENT_FILE)
+    for prefix in ("numpy==", "torch @ "):
+        same = [line for line in serve if line.startswith(prefix)]
+        assert same == [line for line in train if line.startswith(prefix)], prefix
+        assert len(same) == 1
 
 
 def test_the_environment_digest_covers_the_image_and_the_conda_file(tmp_path):

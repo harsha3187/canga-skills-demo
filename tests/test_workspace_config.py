@@ -8,6 +8,7 @@ import dataclasses
 import datetime as dt
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -853,6 +854,369 @@ def test_cli_endpoint_refuses_without_a_name_or_callers(tmp_path, capsys):
     assert not out_dir.exists()
 
 
+COMMIT = "c" * 40
+MODEL_ID = (
+    f"/subscriptions/{SUB}/resourceGroups/{RG}/providers/Microsoft.MachineLearningServices"
+    f"/workspaces/{WS}/models/fraud-detection/versions/3"
+)
+# Never a real value, so a message that quotes one would show it.
+SECRET = "s3cr3t-value"
+
+
+def _model_tags():
+    from fraud_detection.serving import SERVED_TAGS
+
+    return {key: f"synthetic-{key}" for key in SERVED_TAGS} | {"replay_plan_id": "a" * 64}
+
+
+def _model(tmp_path, text=None, **changes):
+    """A synthetic `az ml model show` file for version 3, outside any Git work tree.
+
+    Its id starts with `azureml:`, as `az ml` writes it.
+    """
+    data = {"id": f"azureml:{MODEL_ID}", "name": "fraud-detection", "version": "3"}
+    data.update({"tags": _model_tags(), **changes})
+    return _write(tmp_path / "model.json", json.dumps(data) if text is None else text)
+
+
+def _endpoint_private():
+    return config.PrivateConfig(SUB, RG, WS, (), {}, ENDPOINT, ())
+
+
+def _deployment(files):
+    header, _, body = files["deployment.yml"].partition("\n")
+    return header, json.loads(body)
+
+
+@pytest.mark.parametrize("resource_id", [f"azureml:{MODEL_ID}", MODEL_ID], ids=["az ml", "bare"])
+def test_read_model_takes_the_four_keys_az_ml_model_show_saves(tmp_path, resource_id):
+    path = _model(tmp_path, id=resource_id, version=3, description=None, properties={"x": SECRET})
+
+    model = render.read_model(path)
+
+    assert model == render.RegisteredModel(MODEL_ID, "fraud-detection", "3", _model_tags())
+
+
+def _with_tags(change):
+    tags = _model_tags()
+    change(tags)
+    return {"tags": tags}
+
+
+MODEL_REFUSALS = {
+    "no tag": (_with_tags(lambda tags: tags.pop("threshold")), "lacks the tags: threshold"),
+    "an extra tag": (
+        _with_tags(lambda tags: tags.update(x=SECRET)),
+        "tags other than the 12 served ones: 'x'$",
+    ),
+    "a number tag": (_with_tags(lambda tags: tags.update(threshold=-0.05)), "text values"),
+    "a bad plan id": (
+        _with_tags(lambda tags: tags.update(replay_plan_id=SECRET)),
+        "replay_plan_id is not 64 lowercase",
+    ),
+    "tags not an object": ({"tags": [SECRET]}, "tags must be an object of the 12 served tags"),
+    "another model": ({"name": SECRET}, "name must be fraud-detection"),
+    "version 0": ({"version": "0"}, "version must be a whole number from 1"),
+    "version 03": ({"version": "03"}, "version must be a whole number from 1"),
+    "version text": ({"version": SECRET}, "version must be a whole number from 1"),
+    "version true": ({"version": True}, "version must be a whole number from 1"),
+    "version 3.0": ({"version": 3.0}, "version must be a whole number from 1"),
+    "no id": ({"id": None}, "id must be the version's Azure resource ID"),
+    "only the prefix": ({"id": "azureml:"}, "id must be the version's Azure resource ID"),
+}
+
+
+@pytest.mark.parametrize(("changes", "message"), MODEL_REFUSALS.values(), ids=list(MODEL_REFUSALS))
+def test_read_model_refuses_a_file_the_endpoint_could_not_serve(tmp_path, changes, message):
+    with pytest.raises(ConfigError, match=message) as info:
+        render.read_model(_model(tmp_path, **changes))
+
+    assert SECRET not in str(info.value)
+    _assert_private_values_hidden(str(info.value))
+
+
+def test_read_model_names_extra_tag_keys_escaped_and_short(tmp_path):
+    odd = "\x1b[2J" + "k" * 100
+    extra = {odd: SECRET, "x": SECRET, **{f"y{n}": SECRET for n in range(5)}}
+    path = _model(tmp_path, **_with_tags(lambda tags: tags.update(extra)))
+
+    with pytest.raises(ConfigError) as info:
+        render.read_model(path)
+
+    message = str(info.value)
+    assert message.startswith("model file: tags other than the 12 served ones: '\\x1b[2Jkkk")
+    assert message.endswith(", 'x', 'y0', 'y1', 'y2' and 2 more")
+    assert "\x1b" not in message
+    assert "k" * 40 not in message
+    assert SECRET not in message
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (f'{{"name": "fraud-detection", "name": "{SECRET}"}}', "model file repeats a key"),
+        (f"not json {SECRET}", "model file is not valid JSON"),
+        (json.dumps([SECRET]), "must be a JSON object with id, name, version and tags"),
+        (" " * (render.MAX_MODEL_FILE_BYTES + 1), "larger than 65536 bytes"),
+    ],
+    ids=["a repeated key", "not JSON", "a list", "too large"],
+)
+def test_read_model_refuses_unreadable_text(tmp_path, text, message):
+    with pytest.raises(ConfigError, match=message) as info:
+        render.read_model(_model(tmp_path, text=text))
+
+    assert SECRET not in str(info.value)
+
+
+def test_read_model_refuses_a_missing_file_a_fifo_or_a_file_git_could_commit(tmp_path, repo):
+    fifo = tmp_path / "fifo.json"
+    os.mkfifo(fifo)
+    tracked = _write(repo / "model.json", json.dumps({"id": MODEL_ID}))
+
+    for path, message in [
+        (tmp_path / "missing.json", "does not exist; save it with az ml model show"),
+        (fifo, "is not a regular file"),
+        (tracked, "Git could commit"),
+    ]:
+        with pytest.raises(ConfigError, match=message):
+            render.read_model(path)
+
+
+def test_render_deployment_serves_the_version_with_its_tags(tmp_path, settings):
+    from fraud_detection.pipelines import graph
+    from fraud_detection.serving import TAGS_VARIABLE, served_tags
+
+    model = render.read_model(_model(tmp_path))
+    out = REPO_ROOT / config.RENDER_DIR
+
+    files = render.render_deployment(settings, _endpoint_private(), model, out, COMMIT)
+
+    assert files == render.render_deployment(settings, _endpoint_private(), model, out, COMMIT)
+    header, spec = _deployment(files)
+    assert header.startswith("# Generated by python -m fraud_detection.workspace deployment")
+    assert (spec["$schema"], spec["name"]) == (render.DEPLOYMENT_SCHEMA, "fraud-v3")
+    assert (spec["endpoint_name"], spec["model"]) == (ENDPOINT, "azureml:fraud-detection:3")
+    code = spec["code_configuration"]
+    assert code == {"code": "../../src", "scoring_script": "score.py"}
+    assert (out / code["code"] / code["scoring_script"]).resolve() == REPO_ROOT / "src" / "score.py"
+    assert spec["environment"]["image"] == graph.JOB_IMAGE
+    conda = (out / spec["environment"]["conda_file"]).resolve()
+    assert conda == graph.SERVE_ENVIRONMENT_FILE
+    text = spec["environment_variables"][TAGS_VARIABLE]
+    assert served_tags(text) == _model_tags()
+    assert list(spec["environment_variables"]) == [TAGS_VARIABLE]
+    assert spec["instance_type"] == settings.hosting.instance_type
+    assert spec["instance_count"] == settings.hosting.instance_count
+    assert spec["tags"] == {**settings.workspace.tags, "code_commit": COMMIT}
+    _assert_private_values_hidden(files["deployment.yml"])
+    upper = dataclasses.replace(model, resource_id=MODEL_ID.upper())
+    _, same = _deployment(
+        render.render_deployment(settings, _endpoint_private(), upper, out, COMMIT)
+    )
+    assert same == spec
+
+
+def test_the_deployment_fingerprint_changes_with_the_commit_and_the_tags(tmp_path, settings):
+    model = render.read_model(_model(tmp_path))
+    retagged = dataclasses.replace(model, tags={**model.tags, "threshold": "0.25"})
+    out = REPO_ROOT / config.RENDER_DIR
+
+    headers = {
+        _deployment(render.render_deployment(settings, _endpoint_private(), m, out, c))[0]
+        for m, c in [(model, COMMIT), (model, "d" * 40), (retagged, COMMIT)]
+    }
+
+    assert len(headers) == 3
+
+
+def _other_id(old, new):
+    assert old in MODEL_ID
+    return MODEL_ID.replace(old, new)
+
+
+DEPLOYMENT_REFUSALS = {
+    "no endpoint name": ({"private": "unnamed"}, "deployment needs endpoint_name"),
+    "another version": (
+        {"resource_id": _other_id("versions/3", "versions/4")},
+        "id is not version 3 of fraud-detection in this workspace",
+    ),
+    "another workspace": (
+        {"resource_id": _other_id(f"workspaces/{WS}", "workspaces/mlw-other")},
+        "id is not version 3",
+    ),
+    "another subscription": ({"resource_id": _other_id(SUB, OTHER_SUB)}, "id is not version 3"),
+    "another model": (
+        {"resource_id": _other_id("models/fraud-detection", "models/other")},
+        "id is not version 3",
+    ),
+    "a short commit": ({"commit": COMMIT[:-1]}, "needs the 40-character commit of src/"),
+    "an upper-case commit": ({"commit": COMMIT.upper()}, "needs the 40-character commit"),
+    "out outside the checkout": ({"out": "tmp"}, "--out must be a folder inside this checkout"),
+    "tags over 8 KiB": ({"threshold": "1" * 8200}, "FRAUD_MODEL_TAGS is larger than 8192 bytes"),
+    "an extra tag": ({"tags": {"x": SECRET}}, "tags other than the 12 served ones: 'x'$"),
+}
+
+
+@pytest.mark.parametrize(
+    ("change", "message"), DEPLOYMENT_REFUSALS.values(), ids=list(DEPLOYMENT_REFUSALS)
+)
+def test_render_deployment_refuses_what_could_serve_the_wrong_model(
+    tmp_path, settings, change, message
+):
+    model = render.read_model(_model(tmp_path))
+    if "resource_id" in change:
+        model = dataclasses.replace(model, resource_id=change["resource_id"])
+    if "threshold" in change:
+        model = dataclasses.replace(model, tags={**model.tags, "threshold": change["threshold"]})
+    if "tags" in change:
+        model = dataclasses.replace(model, tags={**model.tags, **change["tags"]})
+    private = _endpoint_private()
+    if change.get("private") == "unnamed":
+        private = dataclasses.replace(private, endpoint_name=None)
+    out = tmp_path if change.get("out") == "tmp" else REPO_ROOT / config.RENDER_DIR
+
+    with pytest.raises(ConfigError, match=message) as info:
+        render.render_deployment(settings, private, model, out, change.get("commit", COMMIT))
+
+    _assert_private_values_hidden(str(info.value))
+    assert "1" * 100 not in str(info.value)
+    assert SECRET not in str(info.value)
+
+
+def test_render_deployment_refuses_out_in_a_repository_nested_in_the_checkout(
+    tmp_path, settings, monkeypatch
+):
+    from fraud_detection.pipelines import graph
+
+    model = render.read_model(_model(tmp_path))
+    monkeypatch.setattr(graph, "ROOT", tmp_path)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+    (tmp_path / "dangling").mkdir()
+    (tmp_path / "dangling" / ".git").symlink_to(tmp_path / "missing")
+
+    for nested in ("nested", "dangling"):
+        with pytest.raises(ConfigError, match="--out must not be inside a Git repository nested"):
+            render.render_deployment(
+                settings, _endpoint_private(), model, tmp_path / nested / "out", COMMIT
+            )
+
+    for out in (tmp_path, tmp_path / "rendered"):
+        render.render_deployment(settings, _endpoint_private(), model, out, COMMIT)
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch):
+    """tmp_path as the checkout, so the CLI may write there, and a clean commit of src/."""
+    from fraud_detection.pipelines import driver, graph
+
+    monkeypatch.setattr(graph, "ROOT", tmp_path)
+    monkeypatch.setattr(driver, "clean_commit", lambda: COMMIT)
+    return tmp_path
+
+
+def test_cli_deployment_writes_an_owner_only_spec(checkout, capsys):
+    paths = _cli_paths(_with_endpoint(checkout / "private", (ID_A, "User")))
+    out_dir = checkout / "rendered"
+
+    code, out, err = _run(
+        capsys, "deployment", *paths, "--model", str(_model(checkout)), "--out", str(out_dir)
+    )
+
+    assert (code, err) == (0, "")
+    assert (
+        "rendered deployment.yml for model fraud-detection version 3"
+        f" (deployment fraud-v3, commit {COMMIT[:12]}) in {out_dir}"
+    ) in out
+    assert "Create it in #28 from this checkout, right after rendering" in out
+    assert [path.name for path in out_dir.iterdir()] == ["deployment.yml"]
+    assert stat.S_IMODE((out_dir / "deployment.yml").stat().st_mode) == 0o600
+    _assert_private_values_hidden(out)
+    for value in (*ENDPOINT_VALUES, "synthetic-threshold"):
+        assert value not in out
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("no model file", "model file: "),
+        ("no endpoint name", "deployment needs endpoint_name"),
+        ("uncommitted src", "src/ or components/ has changes"),
+        ("out outside the checkout", "--out must be a folder inside this checkout"),
+    ],
+)
+def test_cli_deployment_refuses_and_writes_nothing(checkout, capsys, monkeypatch, case, message):
+    from fraud_detection.pipelines import driver, graph
+
+    private = _with_endpoint(checkout / "private", (ID_A, "User"))
+    model = _model(checkout)
+    if case == "no model file":
+        model.unlink()
+    elif case == "no endpoint name":
+        private = _private(checkout / "unnamed")
+    elif case == "uncommitted src":
+
+        def refuse():
+            raise driver.DriverRefused(
+                "src/ or components/ has changes; commit them, then run again"
+            )
+
+        monkeypatch.setattr(driver, "clean_commit", refuse)
+    else:
+        monkeypatch.setattr(graph, "ROOT", checkout / "elsewhere")
+    out_dir = checkout / "rendered"
+
+    code, out, err = _run(
+        capsys, "deployment", *_cli_paths(private), "--model", str(model), "--out", str(out_dir)
+    )
+
+    assert (code, out) == (1, "")
+    assert message in err
+    assert not out_dir.exists()
+    _assert_private_values_hidden(err)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_the_deployment_spec_loads_with_the_azure_ml_sdk(tmp_path, monkeypatch, settings):
+    """Run once locally with `--with azure-ai-ml`; CI has no Azure SDK, so it skips there."""
+    ml = pytest.importorskip("azure.ai.ml")
+    from fraud_detection.pipelines import graph
+    from fraud_detection.serving import TAGS_VARIABLE
+
+    monkeypatch.delenv("AZUREML_ALLOW_EXTERNAL_ARTIFACT_PATHS", raising=False)
+    model = render.read_model(_model(tmp_path))
+    files = render.render_deployment(
+        settings, _endpoint_private(), model, REPO_ROOT / config.RENDER_DIR, COMMIT
+    )
+    # The SDK reads local files only inside the spec's Git repository, so copy the checkout's parts.
+    repo = tmp_path / "repo"
+    shutil.copytree(REPO_ROOT / "components", repo / "components")
+    shutil.copytree(REPO_ROOT / "src", repo / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    spec = _write(repo / config.RENDER_DIR / "deployment.yml", files["deployment.yml"])
+
+    deployment = ml.load_online_deployment(source=spec)
+
+    assert (deployment.name, deployment.endpoint_name) == ("fraud-v3", ENDPOINT)
+    # The SDK drops the azureml: prefix that the spec gives the registered model.
+    assert deployment.model == "fraud-detection:3"
+    code = deployment.code_configuration
+    assert Path(spec.parent, code.code).resolve() == (repo / "src").resolve()
+    assert code.scoring_script == "score.py"
+    assert deployment.environment.image == graph.JOB_IMAGE
+    assert deployment.environment.conda_file["name"] == "fraud-serve"
+    dependencies = deployment.environment.conda_file["dependencies"]
+    (pip,) = (dependency["pip"] for dependency in dependencies if isinstance(dependency, dict))
+    assert pip[:2] == ["--require-hashes", "--only-binary=:all:"]
+    assert deployment.environment_variables[TAGS_VARIABLE] == json.dumps(
+        _model_tags(), separators=(",", ":")
+    )
+    assert deployment.instance_type == settings.hosting.instance_type
+    assert deployment.instance_count == settings.hosting.instance_count
+    assert deployment.tags["code_commit"] == COMMIT
+
+
 _ML = "Microsoft.MachineLearningServices/workspaces"
 _ENDPOINTS = f"{_ML}/onlineEndpoints"
 # Published built-in roles, trimmed to the entries for Azure ML and Microsoft.Authorization.
@@ -974,4 +1338,4 @@ def test_module_runs_with_the_readme_command():
     )
 
     assert result.returncode == 0, result.stderr
-    assert "{validate,render,estimate,endpoint}" in result.stdout
+    assert "{validate,render,estimate,endpoint,deployment}" in result.stdout
