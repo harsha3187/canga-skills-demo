@@ -124,17 +124,19 @@ def make_run(approach, seed, caught, threshold=10.0):
     )
 
 
+def make_mlp(seeds, thresholds):
+    """The mlp's seeds, best first, catch 16, 15 and 14 fraud at their own thresholds."""
+    return summarize_finalist(
+        make_run("mlp", seed, caught, threshold=threshold)
+        for seed, caught, threshold in zip(seeds, (16, 15, 14), thresholds, strict=True)
+    )
+
+
 @pytest.fixture(scope="module")
 def mlp():
-    # Each seed picks its own threshold. The median seed's (10.25) is neither the best seed's, the
-    # middle value nor the cnn's 10.0, so logging or testing at any other threshold shows up.
-    return summarize_finalist(
-        [
-            make_run("mlp", 0, 15, threshold=10.25),
-            make_run("mlp", 1, 16, threshold=9.0),
-            make_run("mlp", 2, 14, threshold=9.5),
-        ]
-    )
+    # The median seed's threshold (10.25) is neither the best seed's nor the cnn's 10.0, so logging
+    # or testing at either shows up.
+    return make_mlp(seeds=(1, 0, 2), thresholds=(9.0, 10.25, 9.5))
 
 
 @pytest.fixture(scope="module")
@@ -270,10 +272,23 @@ def test_a_run_that_meets_the_target_at_every_threshold_logs_no_crossing():
     assert tracker.artifacts["validation_report.json"]["crossing"] is None
 
 
-def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(mlp):
+@pytest.mark.parametrize(
+    ("seeds", "thresholds", "median_seed", "frozen"),
+    [
+        # Best, median and worst seed, and the threshold each picks. The median seed's threshold is
+        # the highest, then the lowest, so logging the highest, the lowest or the middle one fails a
+        # case. The median seed changes too, so logging seed 0's threshold fails as well.
+        ((1, 0, 2), (9.0, 10.25, 9.5), 0, 10.25),
+        ((0, 1, 2), (10.25, 9.0, 9.5), 1, 9.0),
+    ],
+    ids=["median-seed-highest", "median-seed-lowest"],
+)
+def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(
+    seeds, thresholds, median_seed, frozen
+):
     tracker = StrictTracker()
 
-    log_finalist(tracker, mlp)
+    log_finalist(tracker, make_mlp(seeds, thresholds))
 
     assert tracker.calls == ["log_dict", "log_params", "log_metrics", "set_tags"]
     assert tracker.params == {
@@ -281,12 +296,12 @@ def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(
         "score_kind": "logit",
         "split": "split-1",
         "seeds": "0,1,2",
-        "median_seed": "0",
+        "median_seed": str(median_seed),
         "version_input": "manifest-1",
     }
     assert tracker.metrics == pytest.approx(
         {
-            "finalist_frozen_threshold": 10.25,
+            "finalist_frozen_threshold": frozen,
             "finalist_recall_min": 0.7,
             "finalist_recall_median": 0.75,
             "finalist_recall_max": 0.8,
@@ -304,16 +319,17 @@ def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(
     )
     assert tracker.tags == {"report_complete": "true"}
     summary = tracker.artifacts["finalist_summary.json"]
-    assert (summary["median_seed"], summary["frozen_threshold"]) == (0, 10.25)
+    assert (summary["median_seed"], summary["frozen_threshold"]) == (median_seed, frozen)
     assert summary["rows_sha256"] == VALIDATION.sha256
     best = summary["runs_best_first"]
-    assert [run["seed"] for run in best] == [1, 0, 2]
-    assert [run["threshold"] for run in best] == [9.0, 10.25, 9.5]
+    assert [run["seed"] for run in best] == list(seeds)
+    assert [run["threshold"] for run in best] == list(thresholds)
     assert [run["true_positives"] for run in best] == [16, 15, 14]
     assert [run["false_negatives"] for run in best] == [4, 5, 6]
-    assert [run["model_version"] for run in best] == ["mlp-seed-1", "mlp-seed-0", "mlp-seed-2"]
+    assert [run["model_version"] for run in best] == [f"mlp-seed-{seed}" for seed in seeds]
     assert best[0]["recall_interval"] == pytest.approx([0.583983, 0.919342], abs=1e-6)
-    assert [run["scoring_seconds"] for run in best] == [2.0, 1.0, 3.0]
+    # make_run's clock gives seed s a scoring time of s + 1 seconds.
+    assert [run["scoring_seconds"] for run in best] == [seed + 1.0 for seed in seeds]
 
 
 def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):

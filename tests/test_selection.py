@@ -98,17 +98,21 @@ def make_finalist(approach, caught_by_seed, seeds=(0, 1, 2), thresholds=(10.0, 1
     )
 
 
-@pytest.fixture(scope="module")
-def ranking():
-    # The mlp has the best seed and the higher mean; the cnn has the better median. Each cnn seed
-    # picks its own threshold, and the median seed's (10.25) is neither the best seed's, the middle
-    # value nor the mlp's 10.0, so freezing any other threshold shows up on test.
+def make_ranking(cnn_thresholds):
+    # The mlp has the best seed and the higher mean; the cnn has the better median. The cnn's seeds,
+    # best first, pick their own thresholds from `cnn_thresholds`.
     return rank_finalists(
         [
             make_finalist("mlp", (90, 60, 60)),
-            make_finalist("cnn", (70, 70, 50), thresholds=(9.0, 10.25, 9.5)),
+            make_finalist("cnn", (70, 70, 50), thresholds=cnn_thresholds),
         ]
     )
+
+
+@pytest.fixture(scope="module")
+def ranking():
+    # The median seed's threshold (10.25) is neither the best seed's nor the mlp's 10.0.
+    return make_ranking((9.0, 10.25, 9.5))
 
 
 def test_runs_rank_by_fraud_caught_then_false_alarms_ap_time_name_and_seed_in_any_input_order():
@@ -262,12 +266,23 @@ def test_a_ranking_needs_one_seed_set_distinct_approaches_and_ranking_order(rank
         rank_finalists([make_finalist("mlp", (90, 60, 60)), other_code])
 
 
-def test_the_winner_is_scored_once_on_test_at_its_frozen_threshold_and_a_miss_is_reported(ranking):
-    # Best, median and worst seed: only the median seed's threshold is frozen.
-    seed_thresholds = [run.threshold_choice.threshold for run in ranking.winner.runs]
-    assert seed_thresholds == [9.0, 10.25, 9.5]
-    # On test the frozen threshold lets 12 false alarms through, two more than 10,000 rows allow.
-    # The mlp's threshold (10.0) would catch 70 fraud, the worst seed's (9.5) 80 and the best's 90.
+@pytest.mark.parametrize(
+    ("seed_thresholds", "frozen", "caught"),
+    [
+        # Best, median and worst seed. The median seed's threshold is the highest of the three, then
+        # the lowest, so freezing the highest, the lowest or the middle one fails a case.
+        ((9.0, 10.25, 9.5), 10.25, 60),
+        ((10.25, 9.0, 9.5), 9.0, 90),
+    ],
+    ids=["median-seed-highest", "median-seed-lowest"],
+)
+def test_the_winner_is_scored_once_on_test_at_its_frozen_threshold_and_a_miss_is_reported(
+    seed_thresholds, frozen, caught
+):
+    ranking = make_ranking(seed_thresholds)
+    assert [run.threshold_choice.threshold for run in ranking.winner.runs] == list(seed_thresholds)
+    # On test every threshold lets 12 false alarms through, two more than 10,000 rows allow, and
+    # catches a different number of fraud: 10.25 catches 60, the mlp's 10.0 70, 9.5 80 and 9.0 90.
     test_scores = np.zeros(ROWS)
     test_scores[:60] = 10.25
     test_scores[60:70] = 10.0
@@ -285,11 +300,11 @@ def test_the_winner_is_scored_once_on_test_at_its_frozen_threshold_and_a_miss_is
     )
 
     assert score.calls == 1
-    assert (result.approach, result.seed, result.threshold) == ("cnn", 1, 10.25)
+    assert (result.approach, result.seed, result.threshold) == ("cnn", 1, frozen)
     assert result.frozen is ranking.winner.median_run
     evaluation = result.evaluation
-    assert (evaluation.partition, evaluation.threshold) == ("test", 10.25)
-    assert (evaluation.true_positives, evaluation.false_negatives) == (60, 40)
+    assert (evaluation.partition, evaluation.threshold) == ("test", frozen)
+    assert (evaluation.true_positives, evaluation.false_negatives) == (caught, FRAUD - caught)
     assert (evaluation.false_positives, evaluation.excess_false_alarms) == (12, 2)
     assert not evaluation.target_met
 
