@@ -28,7 +28,9 @@ import contextlib
 import io
 import logging
 import math
+import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -111,6 +113,8 @@ _MLFLOW_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _STATUS = re.compile(r"[A-Za-z]{1,40}")
 # One escape in a path Git quotes: a backslash and a letter or symbol, or three octal digits.
 _GIT_ESCAPE = re.compile(r"\\(?:[0-7]{3}|.)")
+# What each escape of a letter or symbol stands for.
+_GIT_ESCAPED = dict(zip('abtnvfr"\\', '\a\b\t\n\v\f\r"\\', strict=True))
 _GIT_TIMEOUT_SECONDS = 30
 
 
@@ -282,21 +286,44 @@ def quiet_sdk() -> Iterator[None]:
         logging.disable(previous)
 
 
-def _upload_leaves_out(path: str) -> bool:
+def _unescape(escape: re.Match[str]) -> str:
+    code = escape[0][1:]
+    return chr(int(code, 8)) if len(code) == 3 else _GIT_ESCAPED[code]
+
+
+def _unquote(path: str) -> bytes | None:
+    """The bytes of a path Git printed with core.quotePath=true, or None if it can't be read."""
+    if not path.isascii():
+        return None
+    if not path.startswith('"'):
+        return path.encode("ascii")
+    inner = path[1:-1]
+    if len(path) < 2 or not path.endswith('"'):
+        return None
+    if any(len(code) == 2 and code[1] not in _GIT_ESCAPED for code in _GIT_ESCAPE.findall(inner)):
+        return None
+    return _GIT_ESCAPE.sub(_unescape, inner).encode("latin-1")
+
+
+def _upload_leaves_out(root: Path, path: str) -> bool:
     """Whether every upload of `src/` leaves out this Git-ignored path, written as Git quotes it.
 
-    Only a file in a `__pycache__` folder is: a component's upload always adds that rule, and
-    `src/.amlignore` holds it for the deployment's. But the SDK's rules don't match across a line
-    break, so `src/odd<line break>dir/__pycache__/kaggle.json` goes up (#85). So can
+    Only a plain file in a `__pycache__` folder is: a component's upload always adds that rule,
+    and `src/.amlignore` holds it for the deployment's. But the SDK's rules don't match across a
+    line break, so `src/odd<line break>dir/__pycache__/kaggle.json` goes up (#85). So can
     `src/__pycache__/odd<line break>dir/x.csv`, with an SDK that checks each file rather than
-    skipping a left-out folder, such as the 1.35.2 an `az ml` extension may hold. So a path with a
-    line break anywhere is refused.
+    skipping a left-out folder, such as the 1.35.2 an `az ml` extension may hold. That SDK also
+    follows a link and checks only the path it leads to, so a link `src/__pycache__/k` to
+    `~/.ssh` would upload the keys. Git lists that link as one ignored file. So a path with a line
+    break anywhere, or one that isn't a plain file, is refused.
     """
-    if "__pycache__" not in path.split("/")[:-1]:
+    name = _unquote(path)
+    if name is None or b"\n" in name or b"__pycache__" not in name.split(b"/")[:-1]:
         return False
-    # Git writes a line break as the escape \n and a backslash as \\, so reading the escapes in
-    # order tells `odd<line break>dir` from a folder named `odd\ndir`.
-    return "\\n" not in _GIT_ESCAPE.findall(path)
+    try:
+        return stat.S_ISREG(os.lstat(root / os.fsdecode(name)).st_mode)
+    except OSError:
+        return False
 
 
 def clean_commit(root: Path = ROOT) -> str:
@@ -305,9 +332,9 @@ def clean_commit(root: Path = ROOT) -> str:
     Jobs upload those folders from the working tree, so a job's `code_commit` is true only when
     they match the commit. A file that Git ignores isn't a change, but a job could still upload
     it, so one in `src/` is refused too. For example, `src/out/creditcard.csv` or a Vim swap file
-    of `src/kaggle.json`. Only `__pycache__` folders are allowed, because the upload leaves them
-    out, unless the path has a line break in it (`_upload_leaves_out`). Git quotes paths it can't
-    print as plain ASCII, so any file name can be checked.
+    of `src/kaggle.json`. Only plain files in `__pycache__` folders are allowed, because the upload
+    leaves them out, unless the path has a line break in it (`_upload_leaves_out`). Git quotes
+    paths it can't print as plain ASCII, so any file name can be checked.
 
     This is the only check that sees every file the upload could take. `src/.amlignore` misses
     `src/KAGGLE.JSON` (#82) and files below a folder whose name holds a line break (#85), so
@@ -331,7 +358,7 @@ def clean_commit(root: Path = ROOT) -> str:
         raise DriverRefused("Git could not report the commit")
     if changed.stdout.strip():
         raise DriverRefused("src/ or components/ has changes; commit them, then run again")
-    if any(path and not _upload_leaves_out(path) for path in ignored.stdout.split("\n")):
+    if any(path and not _upload_leaves_out(root, path) for path in ignored.stdout.split("\n")):
         raise IgnoredFilesInSrc
     commit = head.stdout.strip()
     if not _HEX40.fullmatch(commit):

@@ -698,6 +698,38 @@ def test_clean_commit_refuses_ignored_files_whose_path_holds_a_line_break(tmp_pa
     assert clean_commit(repo)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a link needs a privilege on Windows")
+def test_clean_commit_refuses_a_link_in_a_pycache_folder(tmp_path):
+    # Git lists a link as one ignored file and doesn't follow it. An SDK that follows links and
+    # checks only the paths they lead to, such as 1.35.2, uploads what is outside the checkout.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "id_ed25519").write_text("synthetic\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    cache = repo / "src" / "__pycache__"
+    cache.mkdir()
+    # Git quotes these names, so they show the path is read back right.
+    for name in ("a.cpython-312.pyc", "odd\tname.cpython-312.pyc", "caf\u00e9.cpython-312.pyc"):
+        (cache / name).write_bytes(b"\0")
+    assert clean_commit(repo)
+    for name, target in (
+        ("k", outside),
+        ("b.cpython-312.pyc", outside / "id_ed25519"),
+        ("odd\tdir", outside),
+    ):
+        (cache / name).symlink_to(target)
+        with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):
+            clean_commit(repo)
+        (cache / name).unlink()
+    assert clean_commit(repo)
+
+
 @pytest.fixture
 def pinned(monkeypatch):
     """Pin this file's data digest and split ID, as #26 will pin the real ones."""

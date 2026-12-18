@@ -739,8 +739,9 @@ Azure.
   so the driver refuses to start while they have changes. Other files, such as this README, don't matter.
 - `src/` holds no files that Git ignores, other than `__pycache__` folders. They aren't changes, but the upload
   could still take them, so the driver refuses those too. For example, `src/out/creditcard.csv` or
-  `src/.kaggle.json.swp`, a Vim swap file holding a copy of your Kaggle token. A file in a `__pycache__` folder
-  is refused too when its path holds a line break, because an upload can take it (see the next item). Run
+  `src/.kaggle.json.swp`, a Vim swap file holding a copy of your Kaggle token. A link in a `__pycache__` folder
+  is refused too, because the SDK an `az ml` extension holds may follow it and upload what it leads to, even
+  outside `src/` (D-107). So is a file there whose path holds a line break (see the next item). Run
   `git status --ignored src` to list them, then move them out of `src/`.
 - Upload `src/` only with the commands that run the driver's Git check: the `run` commands below, and, for the
   online deployment, `python -m fraud_detection.workspace deployment` joined by `&&` to
@@ -1096,7 +1097,7 @@ with an `error:` line when:
 - its tags would stop `init()`, by the same checks listed above for `FRAUD_MODEL_TAGS`. So a spec that renders is
   one the endpoint can start with, unless a tag differs from the bundle, which only the bundle can tell;
 - `src/` or `components/` differ from the last commit, or `src/` holds a file that Git ignores, apart from the
-  `__pycache__` files [Before you start](#before-you-start) allows (D-99). `create` uploads `src/` from your
+  `__pycache__` files [Before you start](#before-you-start) allows (D-99, D-107). `create` uploads `src/` from your
   checkout, so this keeps uncommitted code and local files such as keys from going up, including the ones
   `src/.amlignore` misses. The commit goes in the deployment's `code_commit` tag;
 - `--out` is outside this checkout, or inside a Git repository nested in it (D-100). The spec names `src/` and
