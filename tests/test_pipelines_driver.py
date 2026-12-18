@@ -635,6 +635,67 @@ def test_clean_commit_reads_file_names_that_are_not_utf8(tmp_path):
         clean_commit(repo)
 
 
+@pytest.mark.parametrize(
+    ("ignore_case", "refusal"),
+    [("false", "src/ or components/ has changes"), ("true", "src/ holds files that Git ignores")],
+)
+def test_clean_commit_refuses_mixed_case_secrets_and_data_on_any_checkout(
+    tmp_path, ignore_case, refusal
+):
+    # The upload matches src/.amlignore case-sensitively, so it takes these files (#82). A checkout
+    # that ignores case, the default on macOS and Windows, ignores them; any other lists them as
+    # new.
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.csv\n.env\nkaggle.json\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "core.ignoreCase", ignore_case)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    for name in ("KAGGLE.JSON", "Kaggle.json", ".ENV", "out/CREDITCARD.CSV"):
+        (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / "src" / name).write_text("synthetic\n", encoding="utf-8")
+        with pytest.raises(DriverRefused, match=refusal):
+            clean_commit(repo)
+        (repo / "src" / name).unlink()
+    assert clean_commit(repo)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows allows no line break in a file name")
+def test_clean_commit_refuses_files_below_a_folder_whose_name_holds_a_line_break(tmp_path):
+    # The upload's rules match nothing below such a folder, its own __pycache__ rule included (#85).
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".env\nkaggle.json\n__pycache__/\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    # The upload leaves these out: the line break is in a file name or below __pycache__, or the
+    # folder holds a backslash and an "n", which Git writes as \\n.
+    for name in (
+        "__pycache__/odd\nname.cpython-312.pyc",
+        "__pycache__/odd\ndir/kaggle.json",
+        "odd\\ndir/__pycache__/a.cpython-312.pyc",
+    ):
+        (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / "src" / name).write_bytes(b"\0")
+    assert clean_commit(repo)
+    for name in (
+        "odd\ndir/.env",
+        "odd\ndir/__pycache__/kaggle.json",
+        "odd\ndir/__pycache__/a.cpython-312.pyc",
+        "fraud_detection/odd\nsub/__pycache__/a.cpython-312.pyc",
+    ):
+        (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / "src" / name).write_text("synthetic\n", encoding="utf-8")
+        with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):
+            clean_commit(repo)
+        (repo / "src" / name).unlink()
+    assert clean_commit(repo)
+
+
 @pytest.fixture
 def pinned(monkeypatch):
     """Pin this file's data digest and split ID, as #26 will pin the real ones."""

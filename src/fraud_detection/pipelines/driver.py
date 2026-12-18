@@ -109,6 +109,8 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 # The form of MLflow run ID that `tracking.payload_run` accepts.
 _MLFLOW_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _STATUS = re.compile(r"[A-Za-z]{1,40}")
+# One escape in a path Git quotes: a backslash and a letter or symbol, or three octal digits.
+_GIT_ESCAPE = re.compile(r"\\(?:[0-7]{3}|.)")
 _GIT_TIMEOUT_SECONDS = 30
 
 
@@ -280,14 +282,36 @@ def quiet_sdk() -> Iterator[None]:
         logging.disable(previous)
 
 
+def _upload_leaves_out(path: str) -> bool:
+    """Whether every upload of `src/` leaves out this Git-ignored path, written as Git quotes it.
+
+    Only a file in a `__pycache__` folder is: a component's upload always adds that rule, and
+    `src/.amlignore` holds it for the deployment's. But the SDK's rules match nothing below a
+    folder whose name holds a line break, that one included, so
+    `src/odd<line break>dir/__pycache__/kaggle.json` goes up (#85).
+    """
+    folders = path.split("/")[:-1]
+    if "__pycache__" not in folders:
+        return False
+    above = folders[: folders.index("__pycache__")]
+    # Git writes a line break as the escape \n and a backslash as \\, so reading the escapes in
+    # order tells `odd<line break>dir` from a folder named `odd\ndir`.
+    return not any(escape == "\\n" for folder in above for escape in _GIT_ESCAPE.findall(folder))
+
+
 def clean_commit(root: Path = ROOT) -> str:
     """The commit at HEAD, refused while `src/` or `components/` differ from it.
 
     Jobs upload those folders from the working tree, so a job's `code_commit` is true only when
     they match the commit. A file that Git ignores isn't a change, but a job could still upload
     it, so one in `src/` is refused too. For example, `src/out/creditcard.csv` or a Vim swap file
-    of `src/kaggle.json`. Only `__pycache__` folders are allowed, because the upload always leaves
-    them out. Git quotes paths it can't print as plain ASCII, so any file name can be checked.
+    of `src/kaggle.json`. Only `__pycache__` folders are allowed, because the upload leaves them
+    out, unless a folder above one has a line break in its name (`_upload_leaves_out`). Git quotes
+    paths it can't print as plain ASCII, so any file name can be checked.
+
+    This is the only check that sees every file the upload could take. `src/.amlignore` misses
+    `src/KAGGLE.JSON` (#82) and files below a folder whose name holds a line break (#85), so
+    `src/` is uploaded only through the driver and `workspace deployment`, which call this.
     """
     try:
         changed = _git(
@@ -307,9 +331,7 @@ def clean_commit(root: Path = ROOT) -> str:
         raise DriverRefused("Git could not report the commit")
     if changed.stdout.strip():
         raise DriverRefused("src/ or components/ has changes; commit them, then run again")
-    if any(
-        path and "__pycache__" not in path.split("/")[:-1] for path in ignored.stdout.split("\n")
-    ):
+    if any(path and not _upload_leaves_out(path) for path in ignored.stdout.split("\n")):
         raise IgnoredFilesInSrc
     commit = head.stdout.strip()
     if not _HEX40.fullmatch(commit):
