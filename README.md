@@ -739,13 +739,29 @@ Azure.
   so the driver refuses to start while they have changes. Other files, such as this README, don't matter.
 - `src/` holds no files that Git ignores, other than `__pycache__` folders. They aren't changes, but the upload
   could still take them, so the driver refuses those too. For example, `src/out/creditcard.csv` or
-  `src/.kaggle.json.swp`, a Vim swap file holding a copy of your Kaggle token. Run `git status --ignored src` to
-  list them, then move them out of `src/`.
-- `src/.amlignore` also leaves local secrets, data and models out of the upload, at any depth, for an upload made
-  some other way. The Azure ML SDK reads only that file, not the repository's `.gitignore`. When you add a rule
-  to `.gitignore` that applies at any depth, such as `*.parquet` or `**/secrets/token.json`, copy it to
-  `src/.amlignore` too. A rule there may use only letters, digits, `_ . - /`, a `*` on its own or a `**` that is
-  a whole part of the path, and `[ ]` sets of letters and digits, so the SDK and Git match it alike; in
+  `src/.kaggle.json.swp`, a Vim swap file holding a copy of your Kaggle token. A `__pycache__` folder below a
+  folder whose name holds a line break is refused too, because the upload takes it (see the next item). Run
+  `git status --ignored src` to list them, then move them out of `src/`.
+- Upload `src/` only with the commands that run the driver's Git check: the `run` commands below, and, for the
+  online deployment, `python -m fraud_detection.workspace deployment` joined by `&&` to
+  `az ml online-deployment create`, as in [Create it, for #28](#create-it-for-28). Both check right before the
+  upload. Never upload `src/` another way, for example with
+  `az ml job create --file .azureml/rendered/pipelines/training.yml` or `az ml component create`. Only the check
+  keeps out two kinds of file that `src/.amlignore` misses, because the Azure ML SDK, which `az ml` uses too,
+  matches its rules differently from Git:
+  - It matches case-sensitively. `*.csv` doesn't leave out `src/out/CREDITCARD.CSV`, and `kaggle.json` doesn't
+    leave out `src/KAGGLE.JSON` (#82). A checkout that ignores case, the default on macOS and Windows, ignores
+    these files, so `git status` doesn't show them. The driver refuses them on any checkout.
+  - No rule matches a file below a folder whose name holds a line break. For example, `src/odd<line break>dir/.env`
+    goes up, and so does a `__pycache__` folder in it (#85).
+
+  The rules stay as they are (D-105): rules such as `*.[Cc][Ss][Vv]` would be hard to read and to keep in step
+  with `.gitignore`, and no rule reaches below a line break.
+- `src/.amlignore` also leaves local secrets, data and models out of the upload, at any depth, as a backstop. The
+  Azure ML SDK reads only that file, not the repository's `.gitignore`. When you add a rule to `.gitignore` that
+  applies at any depth, such as `*.parquet` or `**/secrets/token.json`, copy it to `src/.amlignore` too. A rule
+  there may use only letters, digits, `_ . - /`, a `*` on its own or a `**` that is a whole part of the path, and
+  `[ ]` sets of letters and digits, so the SDK and Git match it alike, apart from the two cases above; in
   particular, never start one with `!`. `tests/test_repository_hygiene.py` checks both.
 - The checkout stays at that commit until the command ends. Each job uploads the checkout when it is submitted,
   and `run train` submits the test only after training, hours later. So the driver checks again before each
@@ -1078,7 +1094,8 @@ with an `error:` line when:
 - its tags would stop `init()`, by the same checks listed above for `FRAUD_MODEL_TAGS`. So a spec that renders is
   one the endpoint can start with, unless a tag differs from the bundle, which only the bundle can tell;
 - `src/` or `components/` differ from the last commit, or `src/` holds a file that Git ignores (D-99). `create`
-  uploads `src/` from your checkout, so this keeps uncommitted code and local files such as keys from going up.
+  uploads `src/` from your checkout, so this keeps uncommitted code and local files such as keys from going up,
+  including the ones `src/.amlignore` misses (see [Before you start](#before-you-start)).
   The commit goes in the deployment's `code_commit` tag;
 - `--out` is outside this checkout, or inside a Git repository nested in it (D-100). The spec names `src/` and
   the conda file by paths relative to itself, and Azure ML reads them only inside the spec's own Git repository.

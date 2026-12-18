@@ -1,16 +1,19 @@
-# Every component uploads src/ as its code (`code: ../../src`). The Azure ML SDK reads only an ignore
-# file at the top of that folder, .amlignore before .gitignore, so the repository's .gitignore
-# doesn't apply to the upload. These rules keep local secrets, data and models out of it, at any
-# depth. For example, `--data-out src/out` leaves src/out/creditcard.csv, which *.csv keeps out.
-# The workflow driver also refuses to submit while src/ holds any file Git ignores, outside
-# __pycache__, so these rules matter most for an upload made some other way.
+# Every component uploads src/ as its code (`code: ../../src`), and so does the online deployment.
+# The Azure ML SDK reads only an ignore file at the top of that folder, .amlignore before .gitignore,
+# so the repository's .gitignore doesn't apply to the upload. These rules keep local secrets, data
+# and models out of it, at any depth. For example, `--data-out src/out` leaves
+# src/out/creditcard.csv, which *.csv keeps out.
+#
+# They are a backstop. Upload src/ only with the commands that run the workflow driver's Git check
+# (README, "Before you start"), which refuses while src/ holds a file Git ignores or doesn't track.
+# These rules miss two kinds of file. The SDK matches case-sensitively, so *.csv doesn't cover
+# out/CREDITCARD.CSV, and kaggle.json doesn't cover KAGGLE.JSON (#82). And no rule matches below a
+# folder whose name holds a line break, so odd<line break>dir/.env goes up (#85).
 #
 # Every .gitignore rule that applies at any depth is copied here. Rules use only letters, digits,
 # _ . - and /, a * on its own or a ** that is a whole part of the path, and [ ] sets of letters and
-# digits, which the SDK and Git match alike, so no rule starts with "!". The SDK matches
-# case-sensitively, so *.csv doesn't cover DATA.CSV; Git may not, on a checkout that ignores case,
-# but the driver refuses such a file before it uploads. tests/test_repository_hygiene.py checks this
-# file.
+# digits, which the SDK and Git match alike apart from those two cases, so no rule starts with "!".
+# tests/test_repository_hygiene.py checks this file.
 
 # OS and editors. An editor's swap file holds a copy of the file being edited, such as
 # .kaggle.json.swp.
