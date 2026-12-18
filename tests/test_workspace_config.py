@@ -8,6 +8,7 @@ import dataclasses
 import datetime as dt
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1339,3 +1340,199 @@ def test_module_runs_with_the_readme_command():
 
     assert result.returncode == 0, result.stderr
     assert "{validate,render,estimate,endpoint,deployment}" in result.stdout
+
+
+# The README's two blocks for #18, run from a synthetic checkout with a fake `az` that logs its
+# arguments. PATH holds only that fake, so no real Azure CLI can run. Each block runs twice: as a
+# script, and pasted into `bash -i`, where a failed expansion stops only its own line and `exit`
+# would close the shell.
+
+README = REPO_ROOT / "README.md"
+CHECKS_HEADING = "### The read-only checks, for #18"
+APPLY_HEADING = "### Applying the files, for #18"
+FAKE_AZ = """#!/bin/sh
+printf '%s\\n' "$*" >> "$FAKE_AZ_LOG"
+case "$1 $2" in
+"$FAKE_AZ_FAIL") exit 1 ;;
+"group exists") echo "${FAKE_AZ_GROUP_EXISTS:-false}" ;;
+"resource list") echo "${FAKE_AZ_RESOURCES:-0}" ;;
+esac
+"""
+NOT_INHERITED = ("REGION", "DEFINITION_ID", "BASH_ENV", "ENV", "PROMPT_COMMAND")
+SHELLS = pytest.mark.parametrize("pasted", [False, True], ids=["script", "pasted"])
+
+
+def _readme_block(heading):
+    section = README.read_text(encoding="utf-8").split(f"\n{heading}\n", 1)[1]
+    before, block = section.split("\n```sh\n", 1)
+    assert "\n## " not in before, f"no shell block under {heading}"
+    assert "\n### " not in before, f"no shell block under {heading}"
+    return block.split("\n```\n", 1)[0] + "\n"
+
+
+def _write_target(tmp_path):
+    target = {
+        "subscription_id": SUB,
+        "resource_group": RG,
+        "workspace_name": WS,
+        "location": "eastus2",
+    }
+    _write(tmp_path / config.RENDER_DIR / "target.json", json.dumps(target))
+
+
+def _stops(result):
+    """The stop messages the block printed. `bash -i` also echoes the block itself to stderr."""
+    return [line for line in result.stderr.splitlines() if line.startswith("stop: ")]
+
+
+def _run_readme_block(tmp_path, heading, pasted, **env):
+    """Run the block in bash; return the result and the words of each `az` call, in order."""
+    bin_dir = tmp_path / "bin"
+    uv = '#!/bin/sh\n[ "$1 $2 $3" = "run --no-sync python" ] || exit 2\nshift 3\n'
+    uv += f'exec {shlex.quote(sys.executable)} "$@"\n'
+    for path, text in [(bin_dir / "az", FAKE_AZ), (tmp_path / ".tools" / "bin" / "uv", uv)]:
+        _write(path, text).chmod(0o700)
+    log = tmp_path / "az.log"
+    bash = shutil.which("bash")
+    assert bash, "bash runs the README's shell blocks"
+    inherited = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in NOT_INHERITED and not key.startswith("FAKE_AZ_")
+    }
+    script = _readme_block(heading) + 'printf "status=%s\\n" "$?"\n'
+    result = subprocess.run(
+        [bash, "--norc", "--noprofile", "-i"] if pasted else [bash, "-c", script],
+        input=script if pasted else "",
+        cwd=tmp_path,
+        env={
+            **inherited,
+            "PATH": str(bin_dir),
+            "HISTFILE": str(tmp_path / "history"),
+            "FAKE_AZ_LOG": str(log),
+            **env,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    return result, calls
+
+
+def _run_checks_block(tmp_path, pasted, **env):
+    _write(tmp_path / ".azureml" / "private.toml", HEAD)
+    definition = "/providers/Microsoft.Authorization/policyDefinitions/synthetic"
+    return _run_readme_block(tmp_path, CHECKS_HEADING, pasted, DEFINITION_ID=definition, **env)
+
+
+@SHELLS
+def test_readme_checks_use_the_region_the_reader_set(tmp_path, pasted):
+    result, calls = _run_checks_block(tmp_path, pasted, REGION="westus3")
+
+    assert result.stdout.endswith("status=0\n"), result.stderr
+    urls = [call.split("--url ", 1)[1] for call in calls if "/locations/" in call]
+    assert urls == [
+        f"https://management.azure.com/subscriptions/{SUB}/providers/"
+        f"Microsoft.MachineLearningServices/locations/westus3/{kind}?api-version=2025-04-01"
+        for kind in ("usages", "vmSizes")
+    ]
+
+
+@SHELLS
+@pytest.mark.parametrize("region", [None, ""], ids=["unset", "empty"])
+def test_readme_checks_run_nothing_with_a_region_until_one_is_set(tmp_path, pasted, region):
+    env = {} if region is None else {"REGION": region}
+
+    result, calls = _run_checks_block(tmp_path, pasted, **env)
+
+    # bash prints "REGION: <message>"; the block's own text, which `bash -i` echoes, has "REGION:?".
+    assert "REGION: set REGION to the region whose [checks.<region>] table you are filling in" in (
+        result.stderr
+    )
+    assert [call for call in calls if "/locations/" in call] == []
+    if not pasted:
+        assert result.returncode != 0
+
+
+_CREATED_GROUP = ["group exists", "group create", "resource list"]
+
+
+@SHELLS
+@pytest.mark.parametrize(
+    ("target", "env", "commands", "message"),
+    [
+        (False, {}, [], "Nothing was created."),
+        (True, {"FAKE_AZ_GROUP_EXISTS": "true"}, ["group exists"], "Nothing was created."),
+        (True, {"FAKE_AZ_FAIL": "group exists"}, ["group exists"], "Nothing was created."),
+        (
+            True,
+            {"FAKE_AZ_FAIL": "group create"},
+            ["group exists", "group create"],
+            "The group may exist anyway",
+        ),
+        (
+            True,
+            {"FAKE_AZ_FAIL": "resource list"},
+            _CREATED_GROUP,
+            "the group was created, but az resource list failed",
+        ),
+        (
+            True,
+            {"FAKE_AZ_RESOURCES": "2"},
+            _CREATED_GROUP,
+            "it may hold resources this run didn't create",
+        ),
+        (
+            True,
+            {"FAKE_AZ_FAIL": "ml workspace"},
+            [*_CREATED_GROUP, "ml workspace create"],
+            "The group is still there, and it may hold part of the workspace.",
+        ),
+        (
+            True,
+            {"FAKE_AZ_FAIL": "ml compute"},
+            [*_CREATED_GROUP, "ml workspace create", "ml compute create"],
+            "The group and the workspace are still there",
+        ),
+    ],
+    ids=[
+        "no-target",
+        "group-exists",
+        "exists-check-fails",
+        "create-fails",
+        "list-fails",
+        "group-not-empty",
+        "workspace-fails",
+        "compute-fails",
+    ],
+)
+def test_readme_apply_block_says_what_it_left_and_ends_non_zero_when_it_stops(
+    tmp_path, pasted, target, env, commands, message
+):
+    if target:
+        _write_target(tmp_path)
+
+    result, calls = _run_readme_block(tmp_path, APPLY_HEADING, pasted, **env)
+
+    assert [call.split(" --", 1)[0] for call in calls] == commands
+    assert result.stdout.endswith("status=1\n"), result.stderr
+    [stop] = _stops(result)
+    assert message in stop
+    _assert_private_values_hidden(result.stdout + result.stderr)
+
+
+@SHELLS
+def test_readme_apply_block_ends_with_status_0_when_it_works(tmp_path, pasted):
+    _write_target(tmp_path)
+
+    result, calls = _run_readme_block(tmp_path, APPLY_HEADING, pasted)
+
+    assert [call.split(" --", 1)[0] for call in calls] == [
+        *_CREATED_GROUP,
+        "ml workspace create",
+        "ml compute create",
+    ]
+    assert result.stdout.endswith("status=0\n"), result.stderr
+    assert _stops(result) == []
