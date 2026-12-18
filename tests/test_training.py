@@ -439,6 +439,44 @@ def test_a_run_whose_adamw_squared_gradients_overflow_has_diverged():
     assert [is_training for is_training, _ in model.calls] == [True]
 
 
+class _LastStateGoesBad(torch.optim.AdamW):
+    """AdamW whose last parameter's running average of gradients turns inf at step `bad_step`."""
+
+    bad_step = 8
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.steps = 0
+
+    def step(self, closure=None):
+        loss = super().step(closure)
+        self.steps += 1
+        if self.steps == self.bad_step:
+            self.state[self.param_groups[-1]["params"][-1]]["exp_avg"].fill_(math.inf)
+        return loss
+
+
+def test_any_optimizer_state_tensor_after_any_step_counts(monkeypatch):
+    # Four batches an epoch, so step 8 is the last of epoch 2, and only one tensor goes bad: the
+    # epoch is dropped even though no batch follows the bad step and the squared averages are fine.
+    train_x, train_y = _split(64, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    monkeypatch.setattr(torch.optim, "AdamW", _LastStateGoesBad)
+
+    result = train_model(
+        build_model("mlp", N_FEATURES, dropout=0.0, seed=0),
+        TrainingConfig(batch_size=16, max_epochs=2),
+        train_x,
+        train_y,
+        validation_x,
+        validation_y,
+    )
+
+    assert result.diverged
+    assert [epoch.epoch for epoch in result.history] == [1]
+    assert result.best_epoch == 1
+
+
 @pytest.mark.parametrize(("kind", "diverged"), [("loss", True), ("unused weight", False)])
 def test_the_time_budget_or_divergence_whichever_comes_first_ends_the_run(
     kind, diverged, monkeypatch

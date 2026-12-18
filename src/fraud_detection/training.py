@@ -209,13 +209,13 @@ def _all_finite(tensors: Iterable[torch.Tensor]) -> bool:
 
 
 def _optimizer_tensors(optimizer: torch.optim.Optimizer) -> Iterator[torch.Tensor]:
-    """Every tensor the optimizer keeps between steps, such as AdamW's running averages.
+    """Each tensor the optimizer keeps for a parameter, such as AdamW's running averages.
 
-    AdamW keeps a running average of each squared gradient, and float32 overflows it to inf for a
-    gradient above about 5.8e20 in one step, or a steady one above about 1.8e19 over many steps. The
-    gradient part of that weight's update is then 0 for the rest of the run, while the loss, the
-    gradients and the weights all stay finite, so training loops check these tensors after each
-    step too.
+    AdamW keeps a running average of each squared gradient. In PyTorch's float32 AdamW it overflows
+    to inf for a gradient above about 5.8e20 in one step from a fresh state, or for a steady one
+    above about 1.8e19 over many steps. The gradient part of that weight's update can then be 0 for
+    the rest of the run while the loss, the gradients and the weights all stay finite, so training
+    loops check these tensors after each step too.
     """
     for state in optimizer.state.values():
         yield from (value for value in state.values() if isinstance(value, torch.Tensor))
