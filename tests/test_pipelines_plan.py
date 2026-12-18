@@ -132,6 +132,23 @@ def test_check_limits_accepts_the_committed_settings():
     plan.check_limits(load_settings(SETTINGS))
 
 
+def test_check_limits_accepts_a_smaller_cluster_with_a_matching_job_count(tmp_path):
+    # The refusal message and the [jobs] comment say to run fewer at once this way (#79).
+    text = SETTINGS.read_text(encoding="utf-8")
+    for old, new in [
+        ("max_instances = 4", "max_instances = 2"),
+        ("max_concurrent_jobs = 4", "max_concurrent_jobs = 2"),
+    ]:
+        assert old in text
+        text = text.replace(old, new, 1)
+    smaller = tmp_path / "workspace.toml"
+    smaller.write_text(text, encoding="utf-8")
+    settings = load_settings(smaller)
+
+    assert (settings.compute.max_instances, settings.jobs.max_concurrent_jobs) == (2, 2)
+    plan.check_limits(settings)
+
+
 @pytest.mark.parametrize(
     ("jobs", "compute", "message"),
     [
