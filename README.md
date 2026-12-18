@@ -938,8 +938,12 @@ version's tags. It reads the plan with `ReplayPlan.from_json(text, expected_id=t
 refuses a plan made for another split, model version or threshold. #28 sends each case's `body` to the
 endpoint, and passes the `(status, text)` answers, in order, to `compare_replay(plan, answers)`. The report
 passes only when every answer is 200 with the case's ID, model version and flag, and a score within 0.00001 of
-the recorded one. A mismatch names the case and the field, never what came back. For example,
-`case 7 (replay-007): score differs by more than 0.00001`.
+the recorded one. Each answer's flag must also match its own score at the plan's threshold. For example, with
+threshold 0.0, a case recorded as score 0.0, flag true fails when the answer is score -0.000005, flag true: the
+score is close enough, but it's below the threshold, so a correct endpoint wouldn't flag it. A mismatch names
+the case and the field, never what came back. For example,
+`case 7 (replay-007): score differs by more than 0.00001` or
+`case 0 (replay-000): review_flag does not match the score`.
 
 The endpoint's sign-in and who may call it are set up in the workspace section, under "Who can call the scoring
 endpoint, for #28".

@@ -11,8 +11,8 @@ sends it to review.
 
 After the final evaluation, `evaluate_with_reference` records the score of every test row, and
 `replay_plan` picks 100 of them, both classes and the 20 closest to the threshold. #28 sends them
-to the endpoint, and `compare_replay` checks each answer: the same ID, version and flag, and a
-score within `REPLAY_TOLERANCE`.
+to the endpoint, and `compare_replay` checks each answer: the same ID, version and flag, a score
+within `REPLAY_TOLERANCE`, and a flag that is its own score >= the threshold.
 
 This module needs only NumPy and the standard library, so an endpoint can import it before torch.
 """
@@ -703,7 +703,7 @@ class ReplayReport:
     max_score_difference: float
 
 
-def _compare(case: ReplayCase, pair: object) -> tuple[list[str], float]:
+def _compare(case: ReplayCase, pair: object, threshold: float) -> tuple[list[str], float]:
     try:
         status, answer = pair
     except (TypeError, ValueError):
@@ -726,6 +726,9 @@ def _compare(case: ReplayCase, pair: object) -> tuple[list[str], float]:
         for name in ("transaction_id", "model_version", "review_flag")
         if getattr(received, name) != getattr(expected, name)
     ]
+    # A score in the tolerance band around the threshold can sit on the other side of it (#72).
+    if received.review_flag != (received.score >= threshold):
+        problems.append("review_flag does not match the score")
     difference = abs(received.score - expected.score)
     if not difference <= REPLAY_TOLERANCE:
         problems.append(f"score differs by more than {REPLAY_TOLERANCE:.5f}")
@@ -736,7 +739,9 @@ def compare_replay(plan: ReplayPlan, received: Sequence[tuple[int, str | bytes]]
     """Check the endpoint's answers, one `(status, text)` pair per case in plan order.
 
     Each answer must be status 200 with exactly `RESPONSE_FIELDS`, the case's ID, version and flag,
-    and a score within `REPLAY_TOLERANCE` of the recorded one.
+    and a score within `REPLAY_TOLERANCE` of the recorded one. Its flag must also be its own
+    score >= the plan's threshold, so a score inside the band on the other side of the threshold
+    fails even with the recorded flag.
     """
     if not isinstance(plan, ReplayPlan):
         raise TypeError("compare_replay needs a ReplayPlan")
@@ -748,7 +753,7 @@ def compare_replay(plan: ReplayPlan, received: Sequence[tuple[int, str | bytes]]
     mismatches: list[str] = []
     largest = 0.0
     for number, (case, pair) in enumerate(zip(plan.cases, answers, strict=True)):
-        problems, difference = _compare(case, pair)
+        problems, difference = _compare(case, pair, plan.threshold)
         largest = max(largest, difference)
         mismatches.extend(f"case {number} ({case.transaction_id}): {p}" for p in problems)
     return ReplayReport(not mismatches, total, tuple(mismatches), largest)
