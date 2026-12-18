@@ -1,7 +1,10 @@
-"""Command line: `python -m fraud_detection.pipelines train | select | evaluate | render | run`.
+"""Command line: `python -m fraud_detection.pipelines <command>`.
 
-`train`, `select` and `evaluate` are what the Azure ML jobs run; their component files pass every
-option. `render` writes the four pipeline documents, and `run` submits them, for the owner.
+The commands are `train`, `select`, `evaluate`, `publish`, `render` and `run`. `train`, `select`,
+`evaluate` and `publish` are what the Azure ML jobs run; their component files pass every option.
+`render` writes the five pipeline documents, and `run` submits them, for the owner. For example,
+`run publish --attempt 2` submits the second publication of a stored test result, after the first
+one failed (#78).
 
 Exit codes: 0 on success; 1 when a check refused, with a message that quotes no file value; 2 for a
 bad command line or an unexpected error, whose details are hidden.
@@ -18,7 +21,7 @@ from typing import Any, NoReturn
 from fraud_detection.features import TransformRefused
 from fraud_detection.ingestion.registration import AzureCallFailed, RegistrationRefused
 from fraud_detection.pipelines import driver
-from fraud_detection.pipelines.evaluate import EvaluationRefused, evaluate_frozen
+from fraud_detection.pipelines.evaluate import EvaluationRefused, evaluate_frozen, publish_stored
 from fraud_detection.pipelines.graph import GraphRefused
 from fraud_detection.pipelines.plan import RUN_IDS, PlanRefused
 from fraud_detection.pipelines.runs import RunRefused, job_lineage, train_run, use_job_threads
@@ -34,7 +37,7 @@ from fraud_detection.workspace.config import (
 )
 
 USAGE_ERROR = "error: invalid command line; run with --help\n"
-WORKFLOWS = ("prepare", "train", "evaluate")
+WORKFLOWS = ("prepare", "train", "evaluate", "publish")
 # Refusals whose messages are written to be shown: they name files, steps and runs, never values.
 REFUSALS = (
     RunRefused,
@@ -98,13 +101,26 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--claims", type=Path, required=True, help="the claim ledger folder")
     evaluate.add_argument("--out", type=Path, required=True, help="the evaluation output")
 
+    publish = commands.add_parser(
+        "publish", help="job: publish the stored test result, with no test folder (#78)"
+    )
+    _lineage_options(publish)
+    publish.add_argument("--frozen", type=Path, required=True, help="the freeze step's output")
+    publish.add_argument("--claims", type=Path, required=True, help="the claim ledger, read-only")
+    publish.add_argument("--out", type=Path, required=True, help="the evaluation output")
+
     for name, text in (
-        ("render", "write the four pipeline documents under .azureml/rendered/pipelines/"),
+        ("render", "write the five pipeline documents under .azureml/rendered/pipelines/"),
         ("run", "render, then submit one workflow and wait for it"),
     ):
         command = commands.add_parser(name, help=text)
         if name == "run":
             command.add_argument("workflow", choices=WORKFLOWS)
+            command.add_argument(
+                "--attempt",
+                type=int,
+                help="publish only: the publication attempt, 1 unless the one before it failed",
+            )
         command.add_argument("--settings", type=Path, default=DEFAULT_SETTINGS_PATH)
         command.add_argument("--private", type=Path, default=DEFAULT_PRIVATE_PATH)
     return parser
@@ -181,6 +197,25 @@ def _evaluate(args: argparse.Namespace, load: Callable[[], Any]) -> int:
     return 0
 
 
+def _publish(args: argparse.Namespace, load: Callable[[], Any]) -> int:
+    use_job_threads()
+    lineage = job_lineage(args.code_commit, args.environment_sha256)
+    with job_run(load(), lineage.to_json()) as payloads:
+        evaluated = publish_stored(
+            args.frozen,
+            lineage=lineage,
+            manifest_folder=args.manifest,
+            train_folder=args.train,
+            validation_folder=args.validation,
+            claims_folder=args.claims,
+            out_folder=args.out,
+            payloads=payloads,
+        )
+    print(f"published: model {evaluated.model_version}, from the stored result; test was not read")
+    print(f"replay plan: {evaluated.replay_plan_id}")
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -197,10 +232,14 @@ def main(
             return _select(args, load)
         if args.command == "evaluate":
             return _evaluate(args, load)
+        if args.command == "publish":
+            return _publish(args, load)
         owner = owner or driver.Owner()
         if args.command == "render":
             return driver.render_command(args.settings, owner)
-        return driver.run_command(args.workflow, args.settings, args.private, owner)
+        return driver.run_command(
+            args.workflow, args.settings, args.private, owner, attempt=args.attempt
+        )
     except ConfigError as error:
         for problem in error.problems:
             print(f"error: {problem}", file=sys.stderr)

@@ -88,6 +88,7 @@ COMPONENTS = {
     "train": ("fraud_train", "1"),
     "select": ("fraud_select", "1"),
     "evaluate": ("fraud_evaluate", "1"),
+    "publish": ("fraud_publish", "1"),
 }
 # The epochs every run is planned with. Only tests lower it, to keep them fast.
 EPOCHS = MAX_EPOCHS

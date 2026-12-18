@@ -1,7 +1,7 @@
-"""Submit the three workflows and register what they make, for the owner (#25).
+"""Submit the four workflows and register what they make, for the owner (#25).
 
-`python -m fraud_detection.pipelines run prepare | train | evaluate` renders the four documents
-again, then:
+`python -m fraud_detection.pipelines run prepare | train | evaluate | publish` renders the five
+documents again, then:
 
 - `prepare` runs the ingest job, registers its checked CSV as `creditcardfraud` version 1, and runs
   the split job.
@@ -9,6 +9,11 @@ again, then:
   then evaluates, as below. It never submits a second training job: a job that failed or was
   cancelled is refused, because the 34 runs are all decision #9 allows. Ask the owner.
 - `evaluate` runs the one test of the frozen winner, then registers it as model `fraud-detection`.
+- `publish [--attempt N]` is only for an evaluation job that ended Failed or Canceled after it
+  stored its result, for example when MLflow failed after the test (#78). It runs a publication
+  job that has no test input, so it can't read test, then registers its output as `evaluate`
+  would. Attempt 1 is the default; attempt N+1 runs only after attempt N also ended Failed or
+  Canceled, and each attempt has its own job name and output folder.
 
 Each job has a fixed name, so running a command again resumes instead of repeating. For example,
 if the laptop sleeps while `fraud-train-3f2a…` runs, `run train` finds that job, waits for it, and
@@ -89,6 +94,9 @@ ACTIVE = frozenset(
         "CancelRequested",
     }
 )
+# The only statuses after which a stored test result may be published (#78). An unknown status
+# is refused, so a job that may still write its own output never races a publication.
+ENDED_UNFINISHED = frozenset({"Failed", "Canceled"})
 MODEL_NAME = "fraud-detection"
 LINEAGE_TAGS = ("code_commit", "environment_sha256", "data_sha256", "split_id")
 PREPARATION_TAGS = ("data_sha256", "split_id")
@@ -98,6 +106,8 @@ NODE_NAMES = frozenset(
 _HEX12 = re.compile(r"[0-9a-f]{12}")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+# The form of MLflow run ID that `tracking.payload_run` accepts.
+_MLFLOW_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _STATUS = re.compile(r"[A-Za-z]{1,40}")
 _GIT_TIMEOUT_SECONDS = 30
 
@@ -317,10 +327,10 @@ class Owner:
     out: Path = field(default=RENDERED)
 
 
-def _target(settings: Settings, owner: Owner) -> Target:
+def _target(settings: Settings, owner: Owner, attempt: int = 1) -> Target:
     check_limits(settings)
     lineage = job_lineage(owner.commit(), environment_sha256())
-    return Target(lineage, settings.compute.name, components_from(owner.out))
+    return Target(lineage, settings.compute.name, components_from(owner.out), attempt)
 
 
 def render_command(settings_path: Path, owner: Owner) -> int:
@@ -333,9 +343,17 @@ def render_command(settings_path: Path, owner: Owner) -> int:
     return 0
 
 
-def run_command(workflow: str, settings_path: Path, private_path: Path, owner: Owner) -> int:
+def run_command(
+    workflow: str,
+    settings_path: Path,
+    private_path: Path,
+    owner: Owner,
+    attempt: int | None = None,
+) -> int:
+    if attempt is not None and workflow != "publish":
+        raise DriverRefused("--attempt numbers a publication; use it only with run publish")
     settings = load_settings(settings_path)
-    target = _target(settings, owner)
+    target = _target(settings, owner, 1 if attempt is None else attempt)
     private = load_private(private_path, settings)
     write_specs(render(target), owner.out)
     with quiet_sdk():
@@ -346,6 +364,8 @@ def run_command(workflow: str, settings_path: Path, private_path: Path, owner: O
             check_cluster(jobs.cluster(settings.compute.name), settings)
             train(jobs, target, owner)
             evaluate(jobs, target, owner)
+        elif workflow == "publish":
+            publish(jobs, target, owner)
         else:
             evaluate(jobs, target, owner)
     return 0
@@ -406,7 +426,7 @@ def _complete(
     jobs: Jobs, kind: str, target: Target, owner: Owner, keys: Iterable[str], failed: str
 ) -> str:
     """Submit the job of kind unless it exists, wait for it, and refuse unless it completed."""
-    name = job_names(target.lineage)[kind]
+    name = job_names(target.lineage, target.attempt)[kind]
     job = jobs.get(name)
     if job is None:
         _check_checkout(name, target, owner)
@@ -427,7 +447,7 @@ def _complete(
 def _require_completed(
     jobs: Jobs, kind: str, target: Target, keys: Iterable[str], hint: str
 ) -> None:
-    name = job_names(target.lineage)[kind]
+    name = job_names(target.lineage, target.attempt)[kind]
     job = jobs.get(name)
     if job is None or job.status != COMPLETED:
         raise DriverRefused(f"{name} has not completed; {hint}")
@@ -490,7 +510,6 @@ def train(jobs: Jobs, target: Target, owner: Owner) -> None:
 
 def evaluate(jobs: Jobs, target: Target, owner: Owner) -> None:
     """Run the one test of the frozen winner, then register it as model `fraud-detection`."""
-    lineage = target.lineage
     _require_completed(jobs, "training", target, LINEAGE_TAGS, "run train first")
     name = _complete(
         jobs,
@@ -498,8 +517,70 @@ def evaluate(jobs: Jobs, target: Target, owner: Owner) -> None:
         target,
         owner,
         LINEAGE_TAGS,
-        "the test rows may have been read, so it is never run again; ask the owner",
+        "the test rows may have been read, so it is never run again;"
+        " run publish, which publishes its result if it stored one",
     )
+    _register_evaluation(jobs, name, target.lineage)
+
+
+def _require_ended_unfinished(
+    jobs: Jobs, name: str, lineage: Lineage, missing: str, again: str, completed: str
+) -> None:
+    """Refuse unless job name ended Failed or Canceled, so it will never write its output."""
+    job = jobs.get(name)
+    if job is None:
+        raise DriverRefused(f"{name} was never submitted; {missing}")
+    _check_tags(name, job, lineage, LINEAGE_TAGS)
+    if job.status in ACTIVE:
+        raise DriverRefused(f"{name} is still {_status(job)}; wait for it with {again}")
+    if job.status == COMPLETED:
+        raise DriverRefused(f"{name} completed, so {completed}")
+    if job.status not in ENDED_UNFINISHED:
+        raise DriverRefused(f"{name} ended {_status(job)}; ask the owner")
+
+
+def publish(jobs: Jobs, target: Target, owner: Owner) -> None:
+    """Publish the result a failed evaluation job stored, then register it (#78).
+
+    Only after the evaluation job ended Failed or Canceled, and, for attempt N above 1, only after
+    attempt N-1 did too. So no two jobs ever write a result for the same winner at once. For
+    example, if `fraud-test-3f2a…` failed when MLflow was down after the test, `run publish` runs
+    `fraud-publish-3f2a…-1`; if that one failed as well, `run publish --attempt 2` runs the next.
+    """
+    lineage, attempt = target.lineage, target.attempt
+    _require_completed(jobs, "training", target, LINEAGE_TAGS, "run train first")
+    _require_ended_unfinished(
+        jobs,
+        job_names(lineage)["evaluation"],
+        lineage,
+        "run evaluate",
+        "run evaluate",
+        "run evaluate registers its own output",
+    )
+    if attempt > 1:
+        previous = f"run publish --attempt {attempt - 1}"
+        _require_ended_unfinished(
+            jobs,
+            job_names(lineage, attempt - 1)["publication"],
+            lineage,
+            f"{previous} first",
+            previous,
+            f"{previous} registers its output",
+        )
+    name = _complete(
+        jobs,
+        "publication",
+        target,
+        owner,
+        LINEAGE_TAGS,
+        "it read no test rows; its log says why, and once the cause is fixed,"
+        f" run publish --attempt {attempt + 1}",
+    )
+    _register_evaluation(jobs, name, lineage)
+
+
+def _register_evaluation(jobs: Jobs, name: str, lineage: Lineage) -> None:
+    """Download job name's evaluation output, check it, and register it as `fraud-detection`."""
     with tempfile.TemporaryDirectory() as scratch:
         downloaded = jobs.download(name, "evaluation", Path(scratch))
         checked = _checked_copy(downloaded, Path(scratch) / "checked")
@@ -532,6 +613,7 @@ def model_tags(folder: Path, lineage: Lineage) -> dict[str, str]:
     Storage is writable by any job, so every value is checked against its expected shape, and the
     bundle must load with these tags: each one names a file in it, for example `model_sha256` the
     checkpoint. The driver then uploads this checked copy, so the model is what was checked.
+    `mlflow_run_id`, the run that holds the test report, is checked but is not a tag (D-104).
     """
     record = read_json(Path(folder) / EVALUATION_NAME)
     keys = {
@@ -547,11 +629,16 @@ def model_tags(folder: Path, lineage: Lineage) -> dict[str, str]:
         "threshold",
         "replay_plan_id",
         "reused",
+        "mlflow_run_id",
     }
     if not isinstance(record, dict) or set(record) != keys:
         raise _refuse_record("it does not hold the expected fields")
     if record["format"] != EVALUATION_FORMAT or record["lineage"] != lineage.to_json():
         raise _refuse_record("it is not this commit's evaluation of the pinned split")
+    if not isinstance(record["mlflow_run_id"], str) or not _MLFLOW_RUN_ID.fullmatch(
+        record["mlflow_run_id"]
+    ):
+        raise _refuse_record("its mlflow_run_id is not an MLflow run ID")
     run_id, model_version = record["run_id"], record["model_version"]
     if run_id not in RUN_IDS or planned(run_id).stage != "repeat":
         raise _refuse_record("its winner is not a planned repeat run")

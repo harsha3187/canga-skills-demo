@@ -18,6 +18,7 @@ from fraud_detection.pipelines.evaluate import (
     evaluate_frozen,
     fingerprint,
     load_scoring_model,
+    publish_stored,
     scoring_tags,
 )
 from fraud_detection.pipelines.runs import MODEL_NAME, RUN_FILES
@@ -47,6 +48,19 @@ class Evaluations:
                 test_folder=self.test,
                 claims_folder=self.claims,
                 out_folder=out or self.out(),
+                payloads=payloads,
+            )
+
+    def publish(self):
+        """What the publication job runs: no test folder at all (#78)."""
+        self.outs += 1
+        with job_run(self.mlflow, self.walk.lineage.to_json()) as payloads:
+            return publish_stored(
+                self.walk.steps["freeze"],
+                lineage=self.walk.lineage,
+                **self.walk.data,
+                claims_folder=self.claims,
+                out_folder=self.out(),
                 payloads=payloads,
             )
 
@@ -109,6 +123,8 @@ def test_the_frozen_winner_is_tested_once_and_published(evaluations, walk, fake_
     run = fake_mlflow.named(f"test-{walk.lineage.split_id[:12]}")
     assert (run["status"], run["tags"]["partition"]) == ("FINISHED", "test")
     assert run["artifacts"][REPORT_NAME] == evaluated.report
+    assert record["mlflow_run_id"] == evaluated.mlflow_run_id
+    assert fake_mlflow.runs[evaluated.mlflow_run_id] is run
 
 
 def test_the_bundle_loads_only_with_the_tags_that_name_its_files(evaluations):
@@ -167,6 +183,61 @@ def test_a_retry_publishes_the_stored_result_without_reading_test(evaluations, f
         assert (evaluations.out(2) / BUNDLE_FOLDER / name).read_bytes() == first_file.read_bytes()
     tests = [run for run in fake_mlflow.runs.values() if str(run["name"]).startswith("test-")]
     assert [run["metrics"] for run in tests[1:]] == [tests[0]["metrics"]]
+
+
+def _report_fails_once(mlflow, monkeypatch):
+    """Make the first upload of the test report fail, as when MLflow is briefly unavailable."""
+    log_dict, failed = mlflow.log_dict, []
+
+    def flaky(dictionary, artifact_file):
+        if artifact_file == REPORT_NAME and not failed:
+            failed.append(artifact_file)
+            raise ConnectionError("MLflow is unavailable")
+        log_dict(dictionary, artifact_file)
+
+    monkeypatch.setattr(mlflow, "log_dict", flaky)
+
+
+def test_a_result_stored_before_mlflow_failed_is_published_without_test(
+    evaluations, walk, fake_mlflow, monkeypatch
+):
+    _report_fails_once(fake_mlflow, monkeypatch)
+    with pytest.raises(ConnectionError):
+        evaluations.run()
+    assert not (evaluations.out(1) / EVALUATION_NAME).exists()
+    stored = {path.name: path.read_bytes() for path in evaluations.claims.iterdir()}
+    assert sorted(stored) == sorted([CLAIM_NAME, PLAN_NAME, RESULT_NAME])
+    shutil.rmtree(evaluations.test)
+    monkeypatch.setattr(evaluation, "evaluate_with_reference", lambda *a, **k: pytest.fail("read"))
+    published = evaluations.publish()
+    assert published.reused
+    tested = json.loads((evaluations.out(1) / BUNDLE_FOLDER / REPORT_NAME).read_text())
+    assert published.report == tested
+    assert {path.name: path.read_bytes() for path in evaluations.claims.iterdir()} == stored
+    record = json.loads((evaluations.out(2) / EVALUATION_NAME).read_text())
+    assert (record["reused"], record["mlflow_run_id"]) == (True, published.mlflow_run_id)
+    name = f"test-{walk.lineage.split_id[:12]}"
+    tests = {key: run for key, run in fake_mlflow.runs.items() if run["name"] == name}
+    assert [run["status"] for run in tests.values()] == ["FAILED", "FINISHED"]
+    finished = tests[published.mlflow_run_id]
+    assert (finished["status"], finished["artifacts"][REPORT_NAME]) == ("FINISHED", tested)
+
+
+def test_publishing_refuses_when_no_job_claimed_test(evaluations):
+    with pytest.raises(EvaluationRefused, match="no stored result to publish; the owner decides"):
+        evaluations.publish()
+    assert not evaluations.claims.exists()
+    assert not (evaluations.out() / EVALUATION_NAME).exists()
+
+
+def test_publishing_refuses_a_claim_without_a_result(evaluations, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(evaluation, "evaluate_with_reference", lambda *a, **k: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            evaluations.run()
+    with pytest.raises(EvaluationRefused, match="no result was written"):
+        evaluations.publish()
+    assert sorted(path.name for path in evaluations.claims.iterdir()) == [CLAIM_NAME]
 
 
 def test_a_claim_without_a_result_is_refused(evaluations, monkeypatch):
@@ -260,9 +331,15 @@ def test_a_refused_replay_plan_fails_the_job_after_the_report_is_published(
         raise ReplayRefused("the test partition has 40 rows, fewer than 100")
 
     monkeypatch.setattr(evaluation, "replay_plan", refused)
-    with pytest.raises(EvaluationRefused, match="no replay plan: the test partition has 40 rows"):
+    with pytest.raises(
+        EvaluationRefused,
+        match=r"published in MLflow run run\d{4}, but the endpoint has no replay plan: the test"
+        " partition has 40 rows",
+    ):
         evaluations.run()
     assert (evaluations.out() / BUNDLE_FOLDER / REPORT_NAME).exists()
+    record = json.loads((evaluations.out() / EVALUATION_NAME).read_text())
+    assert evaluations.mlflow.runs[record["mlflow_run_id"]]["artifacts"][REPORT_NAME]
     assert not (evaluations.claims / PLAN_NAME).exists()
     evaluations.take_test_away()
     with pytest.raises(EvaluationRefused, match="no replay plan"):
