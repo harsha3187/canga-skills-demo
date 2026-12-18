@@ -635,6 +635,101 @@ def test_clean_commit_reads_file_names_that_are_not_utf8(tmp_path):
         clean_commit(repo)
 
 
+@pytest.mark.parametrize(
+    ("ignore_case", "refusal"),
+    [("false", "src/ or components/ has changes"), ("true", "src/ holds files that Git ignores")],
+)
+def test_clean_commit_refuses_mixed_case_secrets_and_data_on_any_checkout(
+    tmp_path, ignore_case, refusal
+):
+    # The upload matches src/.amlignore case-sensitively, so it takes these files (#82). A checkout
+    # that ignores case, the default on macOS and Windows, ignores them; any other lists them as
+    # new.
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("*.csv\n.env\nkaggle.json\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "core.ignoreCase", ignore_case)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    for name in ("KAGGLE.JSON", "Kaggle.json", ".ENV", "out/CREDITCARD.CSV"):
+        (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / "src" / name).write_text("synthetic\n", encoding="utf-8")
+        with pytest.raises(DriverRefused, match=refusal):
+            clean_commit(repo)
+        (repo / "src" / name).unlink()
+    assert clean_commit(repo)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows allows no line break in a file name")
+def test_clean_commit_refuses_ignored_files_whose_path_holds_a_line_break(tmp_path):
+    # The upload's rules don't match across a line break (#85). Below a folder whose name holds one
+    # they match nothing, __pycache__ included, and an SDK that checks each file rather than
+    # skipping a left-out folder, such as 1.35.2, takes __pycache__/odd<line break>dir/x.csv.
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".env\nkaggle.json\n__pycache__/\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    # A backslash and an "n" in a name is no line break: Git writes it as \\n.
+    for name in (
+        "odd\\ndir/__pycache__/a.cpython-312.pyc",
+        "__pycache__/odd\\nname.cpython-312.pyc",
+    ):
+        (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / "src" / name).write_bytes(b"\0")
+    assert clean_commit(repo)
+    for name in (
+        "odd\ndir/.env",
+        "odd\ndir/__pycache__/kaggle.json",
+        "odd\ndir/__pycache__/a.cpython-312.pyc",
+        "fraud_detection/odd\nsub/__pycache__/a.cpython-312.pyc",
+        "__pycache__/odd\ndir/kaggle.json",
+        "__pycache__/odd\nname.cpython-312.pyc",
+    ):
+        (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / "src" / name).write_text("synthetic\n", encoding="utf-8")
+        with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):
+            clean_commit(repo)
+        (repo / "src" / name).unlink()
+    assert clean_commit(repo)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a link needs a privilege on Windows")
+def test_clean_commit_refuses_a_link_in_a_pycache_folder(tmp_path):
+    # Git lists a link as one ignored file and doesn't follow it. An SDK that follows links and
+    # checks only the paths they lead to, such as 1.35.2, uploads what is outside the checkout.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "id_ed25519").write_text("synthetic\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
+    (repo / ".gitignore").write_text("__pycache__/\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "first")
+    cache = repo / "src" / "__pycache__"
+    cache.mkdir()
+    # Git quotes these names, so they show the path is read back right.
+    for name in ("a.cpython-312.pyc", "odd\tname.cpython-312.pyc", "caf\u00e9.cpython-312.pyc"):
+        (cache / name).write_bytes(b"\0")
+    assert clean_commit(repo)
+    for name, target in (
+        ("k", outside),
+        ("b.cpython-312.pyc", outside / "id_ed25519"),
+        ("odd\tdir", outside),
+    ):
+        (cache / name).symlink_to(target)
+        with pytest.raises(DriverRefused, match="src/ holds files that Git ignores"):
+            clean_commit(repo)
+        (cache / name).unlink()
+    assert clean_commit(repo)
+
+
 @pytest.fixture
 def pinned(monkeypatch):
     """Pin this file's data digest and split ID, as #26 will pin the real ones."""

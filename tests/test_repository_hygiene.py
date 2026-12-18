@@ -156,8 +156,8 @@ ALLOWED_GUIDS = {
 
 # Paths inside a component's code folder that its upload must leave out, one for each pattern #59
 # names. Every path in MUST_BE_IGNORED that .gitignore ignores there, at the top or inside the
-# package, must be left out too: the driver doesn't count an ignored file as a change, so nothing
-# else stops it.
+# package, must be left out too. The driver's Git check refuses all of them, but the rules still
+# keep them out of an upload made some other way.
 MUST_NOT_BE_UPLOADED = (
     ".env",
     "fraud_detection/.env.local",
@@ -186,8 +186,9 @@ NESTED_IN = ("", "fraud_detection/")
 
 # Rules in an upload ignore file may use only letters, digits, _ . - and /, a * on its own or a **
 # that is a whole part of the path, and [...] sets of letters and digits. The SDK and Git match such
-# rules alike; they differ on others. For example, the SDK trims a leading space and Git doesn't,
-# the SDK stops the upload on [z-a] while Git matches nothing, and only Git lets src/***/a.py match.
+# rules alike, apart from the two cases _left_out_of_upload names; they differ on others too. For
+# example, the SDK trims a leading space and Git doesn't, the SDK stops the upload on [z-a] while
+# Git matches nothing, and only Git lets src/***/a.py match.
 _RULE_PART = r"(?:\*\*|(?:[A-Za-z0-9_.-]|\*(?!\*)|\[[A-Za-z0-9]+\])+)"
 PLAIN_RULE_RE = re.compile(rf"/?{_RULE_PART}(?:/{_RULE_PART})*/?")
 
@@ -261,9 +262,23 @@ def _rules(ignore_file: Path) -> list[str]:
 def _left_out_of_upload(ignore_file: Path, paths: Iterable[str], scratch: Path) -> set[str]:
     """Return the paths, relative to the uploaded folder, that ignore_file leaves out.
 
-    The SDK matches each file against every rule in Git's syntax, case-sensitively, and the last
-    match decides. For plain rules (PLAIN_RULE_RE) that agrees with Git, so Git decides here, in an
-    empty repository with no other rules.
+    The SDK matches each file against every rule in Git's syntax, and the last match decides. For
+    plain rules (PLAIN_RULE_RE) Git agrees, so Git decides here, in an empty repository with no
+    other rules. Git and the SDK (azure-ai-ml 1.36.0) still differ in two ways that the committed
+    rules leave open:
+
+    - The SDK matches case-sensitively, so *.csv doesn't leave out DATA.CSV. On a checkout that
+      ignores case, the default on macOS and Windows, Git would, so _ignored turns that off (#82).
+    - The SDK builds each rule into a regular expression whose "." doesn't match a line break, so
+      a rule such as .env matches nothing below a folder whose name holds one. Git leaves out
+      odd<line break>dir/.env and odd<line break>dir/__pycache__/a.pyc; the SDK uploads both
+      (#85). A line break in a file's own name doesn't matter. Below a folder a rule left out, it
+      doesn't for 1.36.0, which skips that folder, but 1.35.2 checks each file, so it uploads
+      __pycache__/odd<line break>dir/x.csv.
+
+    So the paths checked here hold no line break. The workflow driver refuses both kinds of file
+    before it uploads (`driver.clean_commit`), and the README says to upload src/ only through
+    commands that run that check.
     """
     subprocess.run(
         ["git", "init", "--quiet", "--template=", str(scratch)], check=True, capture_output=True
