@@ -170,12 +170,38 @@ GUARDRAILS = "breaks the split's guardrails: "
             lambda m: m["method"].update(min_evaluation_fraud_rows=50.0), METHOD, id="method 50.0"
         ),
         pytest.param(
+            lambda m: m["method"].update(order_column="Amount"), METHOD, id="method order Amount"
+        ),
+        pytest.param(
+            lambda m: m["method"].update(time_groups_kept_whole=False),
+            METHOD,
+            id="method time groups not whole",
+        ),
+        pytest.param(
+            lambda m: m["method"]["target_percent"].update(train=80, validation=10, test=10),
+            METHOD,
+            id="method target 80 10 10",
+        ),
+        pytest.param(
+            lambda m: m["method"].update(max_share_deviation_percent=5),
+            METHOD,
+            id="method deviation 5",
+        ),
+        pytest.param(
+            lambda m: m["method"].update(row_id="1-based position"), METHOD, id="method row_id"
+        ),
+        pytest.param(
             lambda m: m["cross_partition"].update(shared_times=1), CROSS, id="a shared time"
         ),
         pytest.param(
             lambda m: m["cross_partition"].update(shared_times=False), CROSS, id="cross false"
         ),
         pytest.param(lambda m: m.update(cross_partition={}), CROSS, id="no cross counts"),
+        pytest.param(
+            lambda m: m["cross_partition"].update(same_inputs_other_time_groups=0),
+            CROSS,
+            id="an extra cross count 0",
+        ),
         pytest.param(
             lambda m: m["source"].update(rows=2000.0),
             "the partitions do not add up to the source rows",

@@ -60,6 +60,8 @@ PARTITION_COLUMNS = ("row_id", *COLUMNS)
 # value here through a reviewed change. Loaders refuse every split while it is None. The ID hashes
 # every manifest key but `split_id`, including the method text and warning wording, so it depends on
 # this code too: a change to what the manifest holds, such as a new count, gives a new ID to pin.
+# While an old ID is pinned, a run prints the ID of a failed manifest, not the new one: re-pin by
+# running with this set back to None (README, "Pin the split ID second").
 FROZEN_SPLIT_ID: str | None = None
 
 OUTPUT_CONFLICT = (

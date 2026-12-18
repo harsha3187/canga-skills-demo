@@ -257,6 +257,9 @@ def test_duplicates_and_conflicting_labels_are_kept_and_counted_and_test_rows_ar
         assert sum(partitions[role][key] for role in ROLES) == getattr(report, key)
     assert manifest["cross_partition"]["conflicting_label_groups"] == 0
     assert len(manifest["warnings"]) == 3
+    # The reader takes a frozen split with warnings, as the producer wrote it.
+    loaded = load_manifest(split.outs["manifest_out"], split_id=manifest["split_id"])
+    assert loaded.split_id == manifest["split_id"]
 
 
 def test_two_runs_on_the_same_file_write_the_same_bytes(make_split):
