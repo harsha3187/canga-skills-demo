@@ -132,6 +132,18 @@ def test_check_limits_accepts_the_committed_settings():
     plan.check_limits(load_settings(SETTINGS))
 
 
+def test_check_limits_accepts_a_smaller_cluster_with_a_matching_job_count():
+    # The refusal message and the [jobs] comment say to run fewer at once this way (#79).
+    settings = load_settings(SETTINGS)
+    smaller = dataclasses.replace(
+        settings,
+        jobs=dataclasses.replace(settings.jobs, max_concurrent_jobs=2),
+        compute=dataclasses.replace(settings.compute, max_instances=2),
+    )
+
+    plan.check_limits(smaller)
+
+
 @pytest.mark.parametrize(
     ("jobs", "compute", "message"),
     [
