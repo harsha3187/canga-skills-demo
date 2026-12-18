@@ -322,7 +322,7 @@ gets no tags. The names go in as `--name=...` so a group name that starts with `
 When the block stops, it says why on stderr, and what this run may have left behind: nothing, the resource group, or
 the group with part of the workspace in it (D-108). It then runs `false`, so the block ends with a non-zero status
 and a script that reads only the status sees the failure. It uses `false`, not `exit`, so pasting the block doesn't
-close your shell. When every step works, the block ends with status 0.
+close your shell, unless you turned on `set -e` in it. When every step works, the block ends with status 0.
 
 The two checks lower the risk of using someone else's group but can't remove it. `az group create` also succeeds
 on a group that already exists, so the block can't tell its own new group from an empty one someone else made a
@@ -339,22 +339,22 @@ if SUBSCRIPTION_ID="$(target_value subscription_id)" && RESOURCE_GROUP="$(target
     echo "stop: az group create failed. The workspace wasn't created. The group may exist anyway, for example if Azure made it before the error; check with az group exists." >&2
     false
   elif ! GROUP_RESOURCES="$(az resource list --resource-group="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --query "length(@)" --output tsv)"; then
-    echo "stop: the group was created, but az resource list failed, so the block couldn't check that it's empty. The workspace wasn't created, and the group is still there." >&2
+    echo "stop: az group create worked, but az resource list failed, so the block couldn't check that the group is empty. The workspace wasn't created, and the group may still be there." >&2
     false
   elif [ "$GROUP_RESOURCES" != 0 ]; then
-    echo "stop: az resource list didn't show the group empty, so it may hold resources this run didn't create. The workspace wasn't created, and the group is still there; ask the group's owner." >&2
+    echo "stop: az resource list didn't show the group empty, so it may hold resources this run didn't create. The workspace wasn't created, and the group may still be there; ask the group's owner." >&2
     false
   else
     if ! az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP"; then
-      echo "stop: az ml workspace create failed. The group is still there, and it may hold part of the workspace." >&2
+      echo "stop: az ml workspace create failed. The group may still be there, with part of the workspace in it." >&2
       false
     elif ! az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"; then
-      echo "stop: az ml compute create failed. The group and the workspace are still there, and the cluster may be too." >&2
+      echo "stop: az ml compute create failed. The group and the workspace may still be there, and the cluster may be too." >&2
       false
     fi
   fi
 else
-  echo "stop: target.json couldn't be read, the resource group exists, or az group exists failed. Nothing was created." >&2
+  echo "stop: target.json couldn't be read, or the block couldn't confirm that the resource group doesn't exist yet. Nothing was created." >&2
   false
 fi
 ```

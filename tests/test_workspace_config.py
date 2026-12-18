@@ -1343,9 +1343,10 @@ def test_module_runs_with_the_readme_command():
 
 
 # The README's two blocks for #18, run from a synthetic checkout with a fake `az` that logs its
-# arguments. PATH holds only that fake, so no real Azure CLI can run. Each block runs twice: as a
-# script, and pasted into `bash -i`, where a failed expansion stops only its own line and `exit`
-# would close the shell.
+# arguments. The shell gets only the variables named here, never the host's, so an exported bash
+# function or SHELLOPTS can't stand in for the fake, and PATH holds only the fake, so no real Azure
+# CLI can run. Each block runs twice: as a script, and pasted into `bash -i`, where a failed
+# expansion stops only its own line and `exit` would close the shell.
 
 README = REPO_ROOT / "README.md"
 CHECKS_HEADING = "### The read-only checks, for #18"
@@ -1358,7 +1359,6 @@ case "$1 $2" in
 "resource list") echo "${FAKE_AZ_RESOURCES:-0}" ;;
 esac
 """
-NOT_INHERITED = ("REGION", "DEFINITION_ID", "BASH_ENV", "ENV", "PROMPT_COMMAND")
 SHELLS = pytest.mark.parametrize("pasted", [False, True], ids=["script", "pasted"])
 
 
@@ -1395,20 +1395,16 @@ def _run_readme_block(tmp_path, heading, pasted, **env):
     log = tmp_path / "az.log"
     bash = shutil.which("bash")
     assert bash, "bash runs the README's shell blocks"
-    inherited = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in NOT_INHERITED and not key.startswith("FAKE_AZ_")
-    }
     script = _readme_block(heading) + 'printf "status=%s\\n" "$?"\n'
     result = subprocess.run(
         [bash, "--norc", "--noprofile", "-i"] if pasted else [bash, "-c", script],
         input=script if pasted else "",
         cwd=tmp_path,
         env={
-            **inherited,
             "PATH": str(bin_dir),
+            "HOME": str(tmp_path),
             "HISTFILE": str(tmp_path / "history"),
+            "TERM": "dumb",
             "FAKE_AZ_LOG": str(log),
             **env,
         },
@@ -1476,7 +1472,7 @@ _CREATED_GROUP = ["group exists", "group create", "resource list"]
             True,
             {"FAKE_AZ_FAIL": "resource list"},
             _CREATED_GROUP,
-            "the group was created, but az resource list failed",
+            "az group create worked, but az resource list failed",
         ),
         (
             True,
@@ -1488,13 +1484,13 @@ _CREATED_GROUP = ["group exists", "group create", "resource list"]
             True,
             {"FAKE_AZ_FAIL": "ml workspace"},
             [*_CREATED_GROUP, "ml workspace create"],
-            "The group is still there, and it may hold part of the workspace.",
+            "The group may still be there, with part of the workspace in it.",
         ),
         (
             True,
             {"FAKE_AZ_FAIL": "ml compute"},
             [*_CREATED_GROUP, "ml workspace create", "ml compute create"],
-            "The group and the workspace are still there",
+            "The group and the workspace may still be there",
         ),
     ],
     ids=[
