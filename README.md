@@ -647,20 +647,33 @@ only inside the error line, `split: this split's ID <new> is not the pinned FROZ
    only. Leave `KAGGLE_V3_SHA256` pinned.
 2. On an approved machine, run the split on the verified file into fresh output folders, and check that the
    result is `frozen`. A run first removes the outputs in the folders it's given, so fresh folders keep the old
-   split as it was. For example:
+   split as it was. For example, in a new folder under `outputs/`, which Git ignores:
 
    ```sh
+   mkdir -p outputs && OUT=$(mktemp -d outputs/repin-XXXXXX)
    PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.splitting \
-     --data creditcard.csv --train-out repin/train --validation-out repin/validation \
-     --test-out repin/test --manifest-out repin/manifest
+     --data creditcard.csv --train-out "$OUT/train" --validation-out "$OUT/validation" \
+     --test-out "$OUT/test" --manifest-out "$OUT/manifest"
    ```
 
-3. Check the counts, cuts and prevalence in `repin/manifest/manifest.json`.
-4. Set `FROZEN_SPLIT_ID` to the printed `split:` value in a reviewed pull request.
+3. Check the counts, cuts and prevalence in `$OUT/manifest/manifest.json`.
+4. Check that the reader takes the new split under its ID. This prints the ID back, or stops with
+   `SplitRefused` and the reason:
+
+   ```sh
+   SPLIT_ID=<the printed split: value>
+   PYTHONPATH=src .tools/bin/uv run --no-sync python -c 'import sys
+   from fraud_detection.splitting.partitions import load_manifest
+   print(load_manifest(sys.argv[1], split_id=sys.argv[2]).split_id)' "$OUT/manifest" "$SPLIT_ID"
+   ```
+
+5. Set `FROZEN_SPLIT_ID` to that value in a reviewed pull request. Put it in the same pull request as the code
+   change if you can: until the new ID is pinned, every split run fails, and the changed reader may refuse the
+   old split too.
 
 If the change adds a `cross_partition` count, the reader must accept it too. Add the count to
 `_CROSS_PARTITION_COUNTS` in `src/fraud_detection/splitting/partitions.py`, in the same change. `load_manifest`
-accepts exactly the counts in that set, so without it a re-pinned split still won't load: it's refused with
+accepts exactly the counts in that set, so without it a re-pinned split still won't load: step 4 stops with
 `cross_partition must hold its three counts, all 0`.
 
 ### Reading the split, for training and evaluation
