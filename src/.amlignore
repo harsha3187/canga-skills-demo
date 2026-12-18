@@ -7,8 +7,8 @@
 # They are a backstop. Upload src/ only with the commands that run the workflow driver's Git check
 # (README, "Before you start"), which refuses while src/ holds a file Git ignores or doesn't track.
 # These rules miss two kinds of file. The SDK matches case-sensitively, so *.csv doesn't cover
-# out/CREDITCARD.CSV, and kaggle.json doesn't cover KAGGLE.JSON (#82). And no rule matches below a
-# folder whose name holds a line break, so odd<line break>dir/.env goes up (#85).
+# out/CREDITCARD.CSV, and kaggle.json doesn't cover KAGGLE.JSON (#82). And none of them matches below
+# a folder whose name holds a line break, so odd<line break>dir/.env goes up (#85).
 #
 # Every .gitignore rule that applies at any depth is copied here. Rules use only letters, digits,
 # _ . - and /, a * on its own or a ** that is a whole part of the path, and [ ] sets of letters and

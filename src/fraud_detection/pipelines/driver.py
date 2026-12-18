@@ -286,17 +286,17 @@ def _upload_leaves_out(path: str) -> bool:
     """Whether every upload of `src/` leaves out this Git-ignored path, written as Git quotes it.
 
     Only a file in a `__pycache__` folder is: a component's upload always adds that rule, and
-    `src/.amlignore` holds it for the deployment's. But the SDK's rules match nothing below a
-    folder whose name holds a line break, that one included, so
-    `src/odd<line break>dir/__pycache__/kaggle.json` goes up (#85).
+    `src/.amlignore` holds it for the deployment's. But the SDK's rules don't match across a line
+    break, so `src/odd<line break>dir/__pycache__/kaggle.json` goes up (#85). So can
+    `src/__pycache__/odd<line break>dir/x.csv`, with an SDK that checks each file rather than
+    skipping a left-out folder, such as the 1.35.2 an `az ml` extension may hold. So a path with a
+    line break anywhere is refused.
     """
-    folders = path.split("/")[:-1]
-    if "__pycache__" not in folders:
+    if "__pycache__" not in path.split("/")[:-1]:
         return False
-    above = folders[: folders.index("__pycache__")]
     # Git writes a line break as the escape \n and a backslash as \\, so reading the escapes in
     # order tells `odd<line break>dir` from a folder named `odd\ndir`.
-    return not any(escape == "\\n" for folder in above for escape in _GIT_ESCAPE.findall(folder))
+    return "\\n" not in _GIT_ESCAPE.findall(path)
 
 
 def clean_commit(root: Path = ROOT) -> str:
@@ -306,8 +306,8 @@ def clean_commit(root: Path = ROOT) -> str:
     they match the commit. A file that Git ignores isn't a change, but a job could still upload
     it, so one in `src/` is refused too. For example, `src/out/creditcard.csv` or a Vim swap file
     of `src/kaggle.json`. Only `__pycache__` folders are allowed, because the upload leaves them
-    out, unless a folder above one has a line break in its name (`_upload_leaves_out`). Git quotes
-    paths it can't print as plain ASCII, so any file name can be checked.
+    out, unless the path has a line break in it (`_upload_leaves_out`). Git quotes paths it can't
+    print as plain ASCII, so any file name can be checked.
 
     This is the only check that sees every file the upload could take. `src/.amlignore` misses
     `src/KAGGLE.JSON` (#82) and files below a folder whose name holds a line break (#85), so

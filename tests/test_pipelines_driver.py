@@ -663,8 +663,10 @@ def test_clean_commit_refuses_mixed_case_secrets_and_data_on_any_checkout(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows allows no line break in a file name")
-def test_clean_commit_refuses_files_below_a_folder_whose_name_holds_a_line_break(tmp_path):
-    # The upload's rules match nothing below such a folder, its own __pycache__ rule included (#85).
+def test_clean_commit_refuses_ignored_files_whose_path_holds_a_line_break(tmp_path):
+    # The upload's rules don't match across a line break (#85). Below a folder whose name holds one
+    # they match nothing, __pycache__ included, and an SDK that checks each file rather than
+    # skipping a left-out folder, such as 1.35.2, takes __pycache__/odd<line break>dir/x.csv.
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
     (repo / "src" / "a.py").write_text("one\n", encoding="utf-8")
@@ -672,12 +674,10 @@ def test_clean_commit_refuses_files_below_a_folder_whose_name_holds_a_line_break
     _git(repo, "init", "-q")
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "first")
-    # The upload leaves these out: the line break is in a file name or below __pycache__, or the
-    # folder holds a backslash and an "n", which Git writes as \\n.
+    # A backslash and an "n" in a name is no line break: Git writes it as \\n.
     for name in (
-        "__pycache__/odd\nname.cpython-312.pyc",
-        "__pycache__/odd\ndir/kaggle.json",
         "odd\\ndir/__pycache__/a.cpython-312.pyc",
+        "__pycache__/odd\\nname.cpython-312.pyc",
     ):
         (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / "src" / name).write_bytes(b"\0")
@@ -687,6 +687,8 @@ def test_clean_commit_refuses_files_below_a_folder_whose_name_holds_a_line_break
         "odd\ndir/__pycache__/kaggle.json",
         "odd\ndir/__pycache__/a.cpython-312.pyc",
         "fraud_detection/odd\nsub/__pycache__/a.cpython-312.pyc",
+        "__pycache__/odd\ndir/kaggle.json",
+        "__pycache__/odd\nname.cpython-312.pyc",
     ):
         (repo / "src" / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / "src" / name).write_text("synthetic\n", encoding="utf-8")

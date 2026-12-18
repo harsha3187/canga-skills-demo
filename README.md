@@ -739,8 +739,8 @@ Azure.
   so the driver refuses to start while they have changes. Other files, such as this README, don't matter.
 - `src/` holds no files that Git ignores, other than `__pycache__` folders. They aren't changes, but the upload
   could still take them, so the driver refuses those too. For example, `src/out/creditcard.csv` or
-  `src/.kaggle.json.swp`, a Vim swap file holding a copy of your Kaggle token. A `__pycache__` folder below a
-  folder whose name holds a line break is refused too, because the upload takes it (see the next item). Run
+  `src/.kaggle.json.swp`, a Vim swap file holding a copy of your Kaggle token. A file in a `__pycache__` folder
+  is refused too when its path holds a line break, because an upload can take it (see the next item). Run
   `git status --ignored src` to list them, then move them out of `src/`.
 - Upload `src/` only with the commands that run the driver's Git check: the `run` commands below, and, for the
   online deployment, `python -m fraud_detection.workspace deployment` joined by `&&` to
@@ -752,11 +752,13 @@ Azure.
   - It matches case-sensitively. `*.csv` doesn't leave out `src/out/CREDITCARD.CSV`, and `kaggle.json` doesn't
     leave out `src/KAGGLE.JSON` (#82). A checkout that ignores case, the default on macOS and Windows, ignores
     these files, so `git status` doesn't show them. The driver refuses them on any checkout.
-  - No rule matches a file below a folder whose name holds a line break. For example, `src/odd<line break>dir/.env`
-    goes up, and so does a `__pycache__` folder in it (#85).
+  - None of its rules matches a file below a folder whose name holds a line break. For example,
+    `src/odd<line break>dir/.env` goes up, and so does a `__pycache__` folder in it (#85). An SDK that checks each
+    file rather than skipping a left-out folder, such as the 1.35.2 an `az ml` extension may hold, also takes
+    `src/__pycache__/odd<line break>dir/x.csv`.
 
   The rules stay as they are (D-105): rules such as `*.[Cc][Ss][Vv]` would be hard to read and to keep in step
-  with `.gitignore`, and no rule reaches below a line break.
+  with `.gitignore`, and reaching below a line break would take one rule for each folder depth.
 - `src/.amlignore` also leaves local secrets, data and models out of the upload, at any depth, as a backstop. The
   Azure ML SDK reads only that file, not the repository's `.gitignore`. When you add a rule to `.gitignore` that
   applies at any depth, such as `*.parquet` or `**/secrets/token.json`, copy it to `src/.amlignore` too. A rule
@@ -1093,16 +1095,16 @@ with an `error:` line when:
   `model file: id is not version 3 of fraud-detection in this workspace`;
 - its tags would stop `init()`, by the same checks listed above for `FRAUD_MODEL_TAGS`. So a spec that renders is
   one the endpoint can start with, unless a tag differs from the bundle, which only the bundle can tell;
-- `src/` or `components/` differ from the last commit, or `src/` holds a file that Git ignores (D-99). `create`
-  uploads `src/` from your checkout, so this keeps uncommitted code and local files such as keys from going up,
-  including the ones `src/.amlignore` misses (see [Before you start](#before-you-start)).
-  The commit goes in the deployment's `code_commit` tag;
+- `src/` or `components/` differ from the last commit, or `src/` holds a file that Git ignores, apart from the
+  `__pycache__` files [Before you start](#before-you-start) allows (D-99). `create` uploads `src/` from your
+  checkout, so this keeps uncommitted code and local files such as keys from going up, including the ones
+  `src/.amlignore` misses. The commit goes in the deployment's `code_commit` tag;
 - `--out` is outside this checkout, or inside a Git repository nested in it (D-100). The spec names `src/` and
   the conda file by paths relative to itself, and Azure ML reads them only inside the spec's own Git repository.
 
-Render right before you create, from the reviewed checkout, and don't change `src/` in between. The commands
-below join each render and its `create` with `&&`, so a refused render never creates from an older spec left in
-the folder.
+Render right before you create, from the reviewed checkout, and don't change `src/` until `create` ends. The
+commands below join each render and its `create` with `&&`, so a refused render never creates from an older
+spec left in the folder.
 
 ### Create it, for #28
 
