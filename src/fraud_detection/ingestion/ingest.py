@@ -2,8 +2,8 @@
 
 The file is checked as a private local copy, so the bytes that pass are the bytes published.
 Outputs from an earlier run are removed first, and each output appears under its final name only
-once it is complete. On an unexpected error it tries to remove every output, but an earlier run's
-outputs may stay when one of them can't be deleted.
+once it is complete. On an unexpected error it tries to remove every output, but it stops at the
+first one it can't delete, so an earlier run's outputs may stay.
 """
 
 import contextlib
@@ -186,7 +186,8 @@ def ingest(
     """Get, check and publish creditcard.csv. Writes the report on a pass and on every failed check,
     including a failed download or staged copy; the CSV only on a pass. An unexpected error, such as
     an output folder that can't be written, writes no fresh report, tries to remove every output,
-    and is raised. Outputs from an earlier run may stay, for example when one can't be deleted."""
+    and is raised. Removal stops at the first output it can't delete, so an earlier run's outputs
+    may stay."""
     if mode not in ("kaggle", "staged"):
         raise ValueError("mode must be kaggle or staged")
     if (mode == "staged") != (staged_csv is not None):
