@@ -233,9 +233,11 @@ DSv3 cores, it is skipped and the next region is tried.
 
 ### The read-only checks, for #18
 
-Run these for each candidate region, from the repo root, and record the results in `[checks.<region>]`. Set
-`REGION` to the region whose table you are filling in, such as `eastus2`, or `westus3` for a fallback; both URLs
-use it. `SUBSCRIPTION_ID` comes from `.azureml/private.toml`, so the checks run in the subscription that
+Run these for each candidate region, from the repo root, and record the results in `[checks.<region>]`. Before
+you paste the block, set `REGION` to the region whose table you are filling in, such as `REGION=eastus2`, or
+`REGION=westus3` for a fallback; both URLs use it. The block never sets `REGION` itself, so it can't swap your
+region for another. If `REGION` is unset or empty, the block prints what to set, and no command with a region
+runs. `SUBSCRIPTION_ID` comes from `.azureml/private.toml`, so the checks run in the subscription that
 `validate` hashed. If it comes out empty, for example because the file is missing, `${SUBSCRIPTION_ID:?}` stops
 each command instead of letting the Azure CLI use its default subscription.
 
@@ -248,7 +250,7 @@ the new target.
 ```sh
 private_value() { .tools/bin/uv run --no-sync python -I -c 'import sys, tomllib; print(tomllib.load(open(".azureml/private.toml", "rb"))[sys.argv[1]])' "$1"; }
 SUBSCRIPTION_ID="$(private_value subscription_id)"
-REGION=eastus2
+: "${REGION:?set REGION to the region whose [checks.<region>] table you are filling in, such as eastus2}"
 az account show --subscription "${SUBSCRIPTION_ID:?}" --query "{name:name, state:state}"
 az rest --method get --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID:?}/providers/Microsoft.MachineLearningServices/locations/${REGION:?}/usages?api-version=2025-04-01"
 az rest --method get --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID:?}/providers/Microsoft.MachineLearningServices/locations/${REGION:?}/vmSizes?api-version=2025-04-01"
@@ -317,6 +319,11 @@ stops, creating nothing, unless `az group exists` works and prints `false`. Righ
 stops again unless the group holds no resources (D-82). Each step runs only if the one before it worked. The group
 gets no tags. The names go in as `--name=...` so a group name that starts with `-` isn't read as an option.
 
+When the block stops, it says why on stderr, and what this run may have left behind: nothing, the resource group, or
+the group with part of the workspace in it (D-108). It then runs `false`, so the block ends with a non-zero status
+and a script that reads only the status sees the failure. It uses `false`, not `exit`, so pasting the block doesn't
+close your shell, unless you turned on `set -e` in it. When every step works, the block ends with status 0.
+
 The two checks lower the risk of using someone else's group but can't remove it. `az group create` also succeeds
 on a group that already exists, so the block can't tell its own new group from an empty one someone else made a
 moment earlier. So only one person runs the block for a given name, once, and nobody else provisions that name
@@ -328,16 +335,27 @@ if SUBSCRIPTION_ID="$(target_value subscription_id)" && RESOURCE_GROUP="$(target
   WORKSPACE_NAME="$(target_value workspace_name)" && LOCATION="$(target_value location)" &&
   GROUP_EXISTS="$(az group exists --name="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --output json)" &&
   [ "$GROUP_EXISTS" = false ]; then
-  if az group create --name="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION" &&
-    GROUP_RESOURCES="$(az resource list --resource-group="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --query "length(@)" --output tsv)" &&
-    [ "$GROUP_RESOURCES" = 0 ]; then
-    az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" &&
-      az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+  if ! az group create --name="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --location "$LOCATION"; then
+    echo "stop: az group create failed. The workspace wasn't created. The group may exist anyway, for example if Azure made it before the error; check with az group exists." >&2
+    false
+  elif ! GROUP_RESOURCES="$(az resource list --resource-group="$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" --query "length(@)" --output tsv)"; then
+    echo "stop: az group create worked, but az resource list failed, so the block couldn't check that the group is empty. The workspace wasn't created, and the group may still be there." >&2
+    false
+  elif [ "$GROUP_RESOURCES" != 0 ]; then
+    echo "stop: az resource list didn't show the group empty, so it may hold resources this run didn't create. The workspace wasn't created, and the group may still be there; ask the group's owner." >&2
+    false
   else
-    echo "stop: creating the group failed, or it holds resources this run didn't create. The workspace wasn't created; ask the group's owner." >&2
+    if ! az ml workspace create --file .azureml/rendered/workspace.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP"; then
+      echo "stop: az ml workspace create failed. The group may still be there, with part of the workspace in it." >&2
+      false
+    elif ! az ml compute create --file .azureml/rendered/compute.yml --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"; then
+      echo "stop: az ml compute create failed. The group and the workspace may still be there, and the cluster may be too." >&2
+      false
+    fi
   fi
 else
-  echo "stop: target.json couldn't be read, the resource group exists, or az group exists failed. Nothing was created." >&2
+  echo "stop: target.json couldn't be read, or the block couldn't confirm that the resource group doesn't exist yet. Nothing was created." >&2
+  false
 fi
 ```
 
