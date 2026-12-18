@@ -9,15 +9,15 @@ Decision #9 caps each Azure ML run at 60 minutes. A caller can pass a time budge
 stops before an epoch that, taking as long as the slowest epoch so far, would end after the budget,
 and still returns the best epoch's weights instead of losing them to a timeout.
 
-A run whose training loss, weights or validation logits stop being finite has diverged: training
-stops there, drops that epoch and returns its best earlier epoch, or raises TrainingDiverged when
-no epoch finished.
+A run whose training loss, weights, optimizer state or validation logits stop being finite has
+diverged: training stops there, drops that epoch and returns its best earlier epoch, or raises
+TrainingDiverged when no epoch finished.
 """
 
 import math
 import numbers
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
 import numpy as np
@@ -106,10 +106,10 @@ class TrainingResult:
 
     `stopped_early` means patience ended training before max_epochs; `stopped_for_time` means the
     time budget did, so the run did not finish its planned training. `diverged` means the training
-    loss, the weights or the validation logits stopped being finite in the epoch after the last one
-    in `history`; that epoch is dropped and the best finished one kept. The time budget and
-    divergence are checked as training goes, and whichever is found first ends the run, so at most
-    one of the three flags is set.
+    loss, the weights, the optimizer state or the validation logits stopped being finite in the
+    epoch after the last one in `history`; that epoch is dropped and the best finished one kept.
+    The time budget and divergence are checked as training goes, and whichever is found first ends
+    the run, so at most one of the three flags is set.
     """
 
     model: nn.Module
@@ -204,8 +204,21 @@ def _as_labels(labels: ArrayLike, n_rows: int, name: str) -> np.ndarray:
     return np.require(y, dtype=np.float32, requirements=["C", "W"])
 
 
-def _finite_parameters(model: nn.Module) -> bool:
-    return all(torch.isfinite(parameter).all() for parameter in model.parameters())
+def _all_finite(tensors: Iterable[torch.Tensor]) -> bool:
+    return all(bool(torch.isfinite(tensor).all()) for tensor in tensors)
+
+
+def _optimizer_tensors(optimizer: torch.optim.Optimizer) -> Iterator[torch.Tensor]:
+    """Every tensor the optimizer keeps between steps, such as AdamW's running averages.
+
+    AdamW keeps a running average of each squared gradient, and float32 overflows it to inf for a
+    gradient above about 5.8e20 in one step, or a steady one above about 1.8e19 over many steps. The
+    gradient part of that weight's update is then 0 for the rest of the run, while the loss, the
+    gradients and the weights all stay finite, so training loops check these tensors after each
+    step too.
+    """
+    for state in optimizer.state.values():
+        yield from (value for value in state.values() if isinstance(value, torch.Tensor))
 
 
 def _logits(model: nn.Module, features: ArrayLike, batch_size: int = 4096) -> np.ndarray:
@@ -266,8 +279,9 @@ def train_model(
     The same model weights, config and data give the same result, whatever the caller's global
     random state, which is left unchanged. With time_budget_seconds, training stops before an epoch
     that would likely end after the budget, measured on clock from this call. If the training loss,
-    the weights or the validation logits stop being finite, training stops, drops that epoch and
-    keeps the best earlier one; with no earlier epoch it raises TrainingDiverged.
+    the weights, the optimizer state or the validation logits stop being finite, training stops,
+    drops that epoch and keeps the best earlier one; with no earlier epoch it raises
+    TrainingDiverged.
     """
     timer = _EpochTimer(time_budget_seconds, clock)
     train_x = _as_features(train_features, "train_features")
@@ -328,18 +342,22 @@ def train_model(
                     break
                 loss.backward()
                 optimizer.step()
+                # An overflowed running average stalls training without any other value going bad.
+                if not _all_finite(_optimizer_tensors(optimizer)):
+                    diverged = "optimizer state"
+                    break
                 loss_total += loss.item() * rows.shape[0]
             if stopped_for_time or diverged:
                 break
 
             # Scoring may fail on weights that are not finite, so check them before it, and again
             # after it, just before this epoch can become the best one kept.
-            if not _finite_parameters(model):
+            if not _all_finite(model.parameters()):
                 diverged = "weights"
                 break
             # Raw logits: predict_logits would hide a NaN or infinite one, and so the divergence.
             logits = _logits(model, validation_x)
-            if not _finite_parameters(model):
+            if not _all_finite(model.parameters()):
                 diverged = "weights"
                 break
             if not np.isfinite(logits).all():
