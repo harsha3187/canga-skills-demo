@@ -650,18 +650,18 @@ only inside the error line, `split: this split's ID <new> is not the pinned FROZ
    split as it was. For example, in a new folder under `outputs/`, which Git ignores:
 
    ```sh
-   mkdir -p outputs && OUT=$(mktemp -d outputs/repin-XXXXXX)
+   mkdir -p outputs && OUT=$(mktemp -d outputs/repin-XXXXXX) && \
    PYTHONPATH=src .tools/bin/uv run --no-sync python -m fraud_detection.splitting \
      --data creditcard.csv --train-out "$OUT/train" --validation-out "$OUT/validation" \
      --test-out "$OUT/test" --manifest-out "$OUT/manifest"
    ```
 
 3. Check the counts, cuts and prevalence in `$OUT/manifest/manifest.json`.
-4. Check that the reader takes the new split under its ID. This prints the ID back, or stops with
-   `SplitRefused` and the reason:
+4. Check that the reader takes the new split under its ID. Set `SPLIT_ID` to the printed `split:` value, then
+   run this. It prints the ID back, or stops with `SplitRefused` and the reason:
 
    ```sh
-   SPLIT_ID=<the printed split: value>
+   : "${SPLIT_ID:?set SPLIT_ID to the printed split: value}" && \
    PYTHONPATH=src .tools/bin/uv run --no-sync python -c 'import sys
    from fraud_detection.splitting.partitions import load_manifest
    print(load_manifest(sys.argv[1], split_id=sys.argv[2]).split_id)' "$OUT/manifest" "$SPLIT_ID"
