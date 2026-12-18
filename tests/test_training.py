@@ -83,6 +83,10 @@ class _GoesBad(nn.Module):
     - "weights": the network's first weight turns NaN before a training batch, as in a blow-up.
     - "loss": training logits rise by 1e38, so the mean loss overflows float32 to inf while its
       gradients, the weights and the validation logits stay finite.
+    - "optimizer state": the gradient reaching each training logit becomes 1e30, so the squared
+      gradients overflow AdamW's running average while the loss, the weights and the validation
+      logits stay finite. Scaling the rows would not do it here: once the network ranks every
+      training row correctly, its scaled logits saturate the loss and give no gradient at all.
     - "validation logits": validation logits are NaN; training stays finite.
     - "unused weight": a weight the forward never reads turns NaN during training.
     - "unused weight while scoring": that weight turns NaN during the validation pass instead.
@@ -90,7 +94,14 @@ class _GoesBad(nn.Module):
     Like some models, it refuses to score with weights that are not finite.
     """
 
-    KINDS = ("weights", "loss", "validation logits", "unused weight", "unused weight while scoring")
+    KINDS = (
+        "weights",
+        "loss",
+        "optimizer state",
+        "validation logits",
+        "unused weight",
+        "unused weight while scoring",
+    )
 
     def __init__(self, inner: nn.Module, kind: str, from_epoch: int) -> None:
         super().__init__()
@@ -113,6 +124,8 @@ class _GoesBad(nn.Module):
         if self.training and bad and self.kind == "loss":
             logits = logits + 1e38
             logits.register_hook(self._reached_backward)
+        if self.training and bad and self.kind == "optimizer state":
+            logits.register_hook(lambda gradient: torch.full_like(gradient, 1e30))
         if not self.training:
             if bad and self.kind == "validation logits":
                 logits = logits * math.nan
@@ -409,6 +422,59 @@ def test_a_run_that_diverges_in_its_first_epoch_has_no_best_epoch(kind):
         train_model(
             model, TrainingConfig(batch_size=16), train_x, train_y, validation_x, validation_y
         )
+
+
+def test_a_run_whose_adamw_squared_gradients_overflow_has_diverged():
+    # The loss, the weights and the validation logits all stay finite, but gradients this large
+    # overflow AdamW's running average of squared gradients, and their updates would silently stop.
+    train_x, train_y = _split(60, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    data = (train_x * 1e24, train_y, validation_x * 1e24, validation_y)
+    model = _Recorder(build_model("mlp", N_FEATURES, dropout=0.0, seed=0))
+
+    with pytest.raises(training.TrainingDiverged, match="the optimizer state stopped being finite"):
+        train_model(model, TrainingConfig(batch_size=16), *data)
+
+    # It stops right after the step that overflowed, not at the end of the epoch.
+    assert [is_training for is_training, _ in model.calls] == [True]
+
+
+class _LastStateGoesBad(torch.optim.AdamW):
+    """AdamW whose last parameter's running average of gradients turns inf at step `bad_step`."""
+
+    bad_step = 8
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.steps = 0
+
+    def step(self, closure=None):
+        loss = super().step(closure)
+        self.steps += 1
+        if self.steps == self.bad_step:
+            self.state[self.param_groups[-1]["params"][-1]]["exp_avg"].fill_(math.inf)
+        return loss
+
+
+def test_any_optimizer_state_tensor_after_any_step_counts(monkeypatch):
+    # Four batches an epoch, so step 8 is the last of epoch 2, and only one tensor goes bad: the
+    # epoch is dropped even though no batch follows the bad step and the squared averages are fine.
+    train_x, train_y = _split(64, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    monkeypatch.setattr(torch.optim, "AdamW", _LastStateGoesBad)
+
+    result = train_model(
+        build_model("mlp", N_FEATURES, dropout=0.0, seed=0),
+        TrainingConfig(batch_size=16, max_epochs=2),
+        train_x,
+        train_y,
+        validation_x,
+        validation_y,
+    )
+
+    assert result.diverged
+    assert [epoch.epoch for epoch in result.history] == [1]
+    assert result.best_epoch == 1
 
 
 @pytest.mark.parametrize(("kind", "diverged"), [("loss", True), ("unused weight", False)])

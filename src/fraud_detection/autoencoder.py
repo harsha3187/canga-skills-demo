@@ -12,7 +12,7 @@ The checkpoint is the trained `Autoencoder` held in memory; nothing is saved or 
 import copy
 import math
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -27,9 +27,11 @@ from fraud_detection.training import (
     PATIENCE,
     EpochResult,
     TrainingConfig,
+    _all_finite,
     _as_features,
     _as_labels,
     _EpochTimer,
+    _optimizer_tensors,
 )
 
 CODE_WIDTH = 16
@@ -57,15 +59,6 @@ def _check_reconstruction(reconstruction: torch.Tensor, rows: torch.Tensor) -> N
             f"expected a reconstruction of shape {tuple(rows.shape)}, "
             f"got {tuple(reconstruction.shape)}"
         )
-
-
-def _all_finite(tensors: Iterable[torch.Tensor]) -> bool:
-    return all(bool(torch.isfinite(tensor).all()) for tensor in tensors)
-
-
-def _optimizer_tensors(optimizer: torch.optim.Optimizer) -> Iterator[torch.Tensor]:
-    for state in optimizer.state.values():
-        yield from (value for value in state.values() if isinstance(value, torch.Tensor))
 
 
 class Autoencoder(nn.Module):
@@ -277,10 +270,7 @@ def pretrain_autoencoder(
                 optimizer.step()
                 if not _all_finite(model.parameters()):
                     raise ValueError(f"weights are not finite at epoch {epoch}")
-                # AdamW keeps a running average of each squared gradient, and a large enough
-                # gradient overflows it to inf in float32. The gradient part of that weight's update
-                # is then 0 for the rest of the run while every other check still passes, so check
-                # the optimizer's state too.
+                # An overflowed running average stalls training without any other value going bad.
                 if not _all_finite(_optimizer_tensors(optimizer)):
                     raise ValueError(f"optimizer state is not finite at epoch {epoch}")
                 loss_total += loss.item() * rows.shape[0]
