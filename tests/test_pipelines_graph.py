@@ -335,6 +335,20 @@ def test_a_publication_attempt_is_a_whole_number_from_1(attempt):
         ),
         (
             "publication",
+            lambda d: d["jobs"]["publish"].__setitem__(
+                "outputs", {"claims": {**d["inputs"]["claims"], "mode": "rw_mount"}}
+            ),
+            "publication binds the claims folder more than once",
+        ),
+        (
+            "evaluation",
+            lambda d: d["jobs"]["evaluate"]["inputs"].__setitem__(
+                "test", {**d["inputs"]["test"], "mode": "rw_mount"}
+            ),
+            "evaluation binds the test folder more than once",
+        ),
+        (
+            "publication",
             lambda d: d["outputs"]["evaluation"].__setitem__(
                 "path", f"{STORE}/evaluation/{SPLIT_ID}/"
             ),

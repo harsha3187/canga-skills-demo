@@ -404,10 +404,22 @@ def test_evaluate_refuses_an_output_without_its_bundle_files(owner, monkeypatch)
     assert jobs.registered == []
 
 
-def test_a_failed_test_is_never_run_again(owner, monkeypatch):
+@pytest.mark.parametrize(
+    ("ending", "next_step"),
+    [
+        ("Failed", "run publish, which publishes its result if it stored one"),
+        ("Canceled", "run publish, which publishes its result if it stored one"),
+        ("NotResponding", "ask the owner"),
+    ],
+)
+def test_a_failed_test_is_never_run_again(owner, monkeypatch, ending, next_step):
     monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: pytest.fail("no download"))
-    jobs = FakeJobs(training=[COMPLETED], evaluation=["Failed"])
-    with pytest.raises(DriverRefused, match="the test rows may have been read, so it is never run"):
+    jobs = FakeJobs(training=[COMPLETED], evaluation=[ending])
+    with pytest.raises(
+        DriverRefused,
+        match=f"ended {ending}: the test rows may have been read, so it is never run again;"
+        f" {next_step}$",
+    ):
         driver.evaluate(jobs, owner.target, owner.owner)
     assert jobs.submitted == []
     assert jobs.downloads == []
@@ -477,15 +489,21 @@ def test_publish_refuses_until_training_completed(owner):
     assert jobs.submitted == []
 
 
-def test_a_failed_publication_names_the_next_attempt(owner, monkeypatch):
+@pytest.mark.parametrize(
+    ("ending", "next_step"),
+    [
+        ("Failed", "its log says why, and once the cause is fixed, run publish --attempt 2"),
+        ("Canceled", "its log says why, and once the cause is fixed, run publish --attempt 2"),
+        ("NotResponding", "ask the owner"),
+    ],
+)
+def test_a_failed_publication_names_the_next_attempt_only_if_it_may_run(
+    owner, monkeypatch, ending, next_step
+):
     monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: pytest.fail("no download"))
     jobs = FakeJobs(training=[COMPLETED], evaluation=["Failed"])
-    jobs.after_submit[PUBLICATIONS[0]] = ("Running", "Failed")
-    with pytest.raises(
-        DriverRefused,
-        match=r"ended Failed: it read no test rows; its log says why, and once the cause is fixed,"
-        r" run publish --attempt 2$",
-    ):
+    jobs.after_submit[PUBLICATIONS[0]] = ("Running", ending)
+    with pytest.raises(DriverRefused, match=f"ended {ending}: it read no test rows; {next_step}$"):
         driver.publish(jobs, owner.target, owner.owner)
     assert (jobs.submitted, jobs.registered) == ([PUBLICATIONS[0]], [])
 

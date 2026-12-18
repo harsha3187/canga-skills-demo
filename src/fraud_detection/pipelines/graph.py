@@ -400,7 +400,8 @@ def check_isolation(kind: str, document: Mapping[str, Any], target: Target) -> N
     It is an allowlist: every `azureml:` string must be one this kind of document may bind. So the
     training and publication documents can't reach the test folder, and training can't reach the
     claim ledger or the raw data asset, by any route. Every binding must name an input, output or
-    node of the same document.
+    node of the same document. The test and claims folders may each appear once, at the top, so a
+    step reaches them only through `${{parent...}}` and in the mode checked here.
     """
     if kind not in BUILDERS:
         raise GraphRefused(f"the document kind must be one of {', '.join(BUILDERS)}")
@@ -409,6 +410,13 @@ def check_isolation(kind: str, document: Mapping[str, Any], target: Target) -> N
     for text in _strings(document):
         if text.startswith("azureml:") and text not in allowed:
             problems.append(f"{kind} binds {text}, which it may not")
+    protected = {
+        "test": split_paths(target.lineage.split_id)["test"],
+        "claims": store_paths(target.lineage)["claims"],
+    }
+    for folder, address in protected.items():
+        if sum(text == address for text in _strings(document)) > 1:
+            problems.append(f"{kind} binds the {folder} folder more than once")
     declared = {
         "inputs": set(document.get("inputs", {})),
         "outputs": set(document.get("outputs", {})),

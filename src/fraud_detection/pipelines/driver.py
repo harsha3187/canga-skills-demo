@@ -423,9 +423,19 @@ def _check_checkout(name: str, target: Target, owner: Owner) -> None:
 
 
 def _complete(
-    jobs: Jobs, kind: str, target: Target, owner: Owner, keys: Iterable[str], failed: str
+    jobs: Jobs,
+    kind: str,
+    target: Target,
+    owner: Owner,
+    keys: Iterable[str],
+    failed: str,
+    unfinished: str | None = None,
 ) -> str:
-    """Submit the job of kind unless it exists, wait for it, and refuse unless it completed."""
+    """Submit the job of kind unless it exists, wait for it, and refuse unless it completed.
+
+    The refusal says `unfinished`, if given, after the job ended Failed or Canceled, and `failed`
+    after any other ending, for example NotResponding, which only the owner can judge.
+    """
     name = job_names(target.lineage, target.attempt)[kind]
     job = jobs.get(name)
     if job is None:
@@ -440,7 +450,8 @@ def _complete(
         for node, node_status in jobs.nodes(name):
             if node in NODE_NAMES and node_status != COMPLETED:
                 print(f"  {node}: {node_status if _STATUS.fullmatch(node_status) else 'unknown'}")
-        raise DriverRefused(f"{name} ended {_status(JobInfo(status, {}))}: {failed}")
+        why = unfinished if unfinished and status in ENDED_UNFINISHED else failed
+        raise DriverRefused(f"{name} ended {_status(JobInfo(status, {}))}: {why}")
     return name
 
 
@@ -511,14 +522,15 @@ def train(jobs: Jobs, target: Target, owner: Owner) -> None:
 def evaluate(jobs: Jobs, target: Target, owner: Owner) -> None:
     """Run the one test of the frozen winner, then register it as model `fraud-detection`."""
     _require_completed(jobs, "training", target, LINEAGE_TAGS, "run train first")
+    never_again = "the test rows may have been read, so it is never run again"
     name = _complete(
         jobs,
         "evaluation",
         target,
         owner,
         LINEAGE_TAGS,
-        "the test rows may have been read, so it is never run again;"
-        " run publish, which publishes its result if it stored one",
+        f"{never_again}; ask the owner",
+        f"{never_again}; run publish, which publishes its result if it stored one",
     )
     _register_evaluation(jobs, name, target.lineage)
 
@@ -573,6 +585,7 @@ def publish(jobs: Jobs, target: Target, owner: Owner) -> None:
         target,
         owner,
         LINEAGE_TAGS,
+        "it read no test rows; ask the owner",
         "it read no test rows; its log says why, and once the cause is fixed,"
         f" run publish --attempt {attempt + 1}",
     )

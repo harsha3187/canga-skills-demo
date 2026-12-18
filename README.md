@@ -878,6 +878,8 @@ test rows may have been read:
 fraud-test-9c1e5d27a8b0 ended Failed: the test rows may have been read, so it is never run again; run publish, which publishes its result if it stored one
 ```
 
+If the test job ended some other way, for example `NotResponding`, the message ends `ask the owner` instead.
+
 Often the test itself finished and stored its result, and only a later step failed. For example, MLflow was
 unavailable for a minute while the job logged the report. Then run:
 
@@ -902,9 +904,10 @@ asks you to check it out.
 The publication job refuses, and its log says why, when no job claimed the test partition, or a job claimed it
 but wrote no result. In both cases nothing can be published, so the owner decides.
 
-If the publication job fails too, it read no test rows, so it is safe to run again under a new name. Fix the
-cause its log names, then run `run publish --attempt 2`, which runs `fraud-publish-9c1e5d27a8b0-2`. Attempt `N`
-runs only after attempt `N-1` failed or was cancelled, so no two attempts ever run at once.
+If the publication job fails or is cancelled too, it read no test rows, so it is safe to run again under a new
+name. Fix the cause its log names, then run `run publish --attempt 2`, which runs `fraud-publish-9c1e5d27a8b0-2`.
+Attempt `N` runs only after attempt `N-1` failed or was cancelled, so no two attempts ever run at once. If an
+attempt ends some other way, for example `NotResponding`, the driver doesn't name a next attempt; ask the owner.
 
 A test whose result has no replay plan for the endpoint still publishes its report to MLflow, but the job fails,
 its log names the MLflow run, and no model is registered. Publishing it again fails the same way. Ask the owner.
