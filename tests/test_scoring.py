@@ -639,6 +639,28 @@ def test_a_flag_that_disagrees_with_its_own_score_fails_even_within_the_toleranc
 
 
 @pytest.mark.parametrize(
+    ("threshold", "recorded", "score", "flag", "problems"),
+    [
+        (0.0, 0.0, -0.000005, False, ("review_flag differs",)),
+        (1.0, 0.0, 0.0, True, ("review_flag differs", "review_flag does not match the score")),
+    ],
+)
+def test_an_answer_with_a_changed_flag_gets_exactly_its_flag_mismatches_in_order(
+    threshold, recorded, score, flag, problems
+):
+    plan = small_plan(threshold=threshold, scores=(recorded, 2.0))
+    received = answers(plan)
+    received[0] = (200, ScoreResponse("replay-000", "mlp-seed-1", score, flag).to_json())
+
+    report = compare_replay(plan, received)
+
+    assert (report.passed, report.mismatches) == (
+        False,
+        tuple(f"case 0 (replay-000): {problem}" for problem in problems),
+    )
+
+
+@pytest.mark.parametrize(
     ("change", "message"),
     [
         ({"transaction_id": "replay-987"}, "transaction_id differs"),
