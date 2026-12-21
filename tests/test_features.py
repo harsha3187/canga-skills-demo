@@ -55,7 +55,9 @@ def row(**changes):
 def identity(feature_set):
     """A transform that leaves the engineered columns as they are, to check them directly."""
     count = len(feature_names(feature_set))
-    return FeatureTransform(feature_set, SPLIT_ID, 2, (0.0,) * count, (1.0,) * count)
+    return FeatureTransform(
+        feature_set, SPLIT_ID, 2, (0.0,) * count, (1.0,) * count, 1.0, (1.0,) * 28
+    )
 
 
 def digest(body):
@@ -303,6 +305,61 @@ def test_the_fit_refuses_train_rows_it_cannot_scale():
     fewer_ids = partition(row_ids=np.arange(len(TRAIN) - 1))
     with pytest.raises(TransformRefused, match="one row of the 30 raw columns per row ID"):
         fit_feature_transform("log_amount", fewer_ids)
+    # log1p keeps the standardization finite, but 2 times this Amount is not a float64.
+    huge = [{**r, "Amount": 1e308} if index == 0 else r for index, r in enumerate(TRAIN)]
+    with pytest.raises(TransformRefused, match="the train range is too large to bound"):
+        fit_feature_transform("log_amount", partition(huge))
+
+
+# The train range.
+
+
+def bounded(mean=1.0, distance=0.25, amount=10.0):
+    """A raw_amount transform whose V train means are `mean` and V train distances `distance`."""
+    return FeatureTransform(
+        "raw_amount", SPLIT_ID, 2, (mean,) * 28 + (0.0,), (1.0,) * 29, amount, (distance,) * 28
+    )
+
+
+@pytest.mark.parametrize("feature_set", FEATURE_SETS)
+def test_the_fit_records_the_train_range_and_every_train_row_is_inside_it(feature_set):
+    train = partition()
+    transform = fit_feature_transform(feature_set, train)
+
+    v = train.features[:, 1:29]
+    assert transform.max_amount == max(r["Amount"] for r in TRAIN)
+    np.testing.assert_allclose(
+        transform.max_v_distance, np.abs(v - v.mean(axis=0)).max(axis=0), rtol=1e-12
+    )
+    assert (transform.outside_train_range(train.features) == -1).all()
+
+
+def test_the_endpoints_of_the_train_range_are_inside_and_the_next_floats_are_not():
+    transform = bounded(mean=1.0, distance=0.25, amount=10.0)
+    lower, upper = 1.0 - 5 * 0.25, 1.0 + 5 * 0.25
+    beyond = [math.nextafter(lower, -math.inf), math.nextafter(upper, math.inf)]
+    # abs(beyond[0] - 1.0) rounds to exactly 1.25, so only a check against the endpoint catches it.
+    assert abs(beyond[0] - 1.0) == 5 * 0.25
+    rows = [row(V3=lower), row(V3=upper), row(Amount=20.0)]
+    rows += [row(V3=beyond[0]), row(V3=beyond[1]), row(Amount=math.nextafter(20.0, math.inf))]
+
+    found = transform.outside_train_range(rows)
+
+    v3, amount = FEATURE_COLUMNS.index("V3"), FEATURE_COLUMNS.index("Amount")
+    assert found.tolist() == [-1, -1, -1, v3, v3, amount]
+
+
+def test_amount_is_named_before_any_v_and_time_has_no_bound():
+    transform = bounded()
+    rows = [row(Amount=1e300, V1=-1e300, V28=1e300), row(V28=1e300, V2=-1e300), row(Time=1e300)]
+
+    found = transform.outside_train_range(rows).tolist()
+
+    assert found == [FEATURE_COLUMNS.index("Amount"), FEATURE_COLUMNS.index("V2"), -1]
+    assert [transform.outside_train_range([r]).tolist() for r in rows] == [[i] for i in found]
+    assert transform.outside_train_range(np.empty((0, 30))).tolist() == []
+    with pytest.raises(ValueError, match="raw column Amount: must be 0 or more"):
+        transform.outside_train_range([row(Amount=-1.0)])
 
 
 @pytest.mark.parametrize(
@@ -313,6 +370,12 @@ def test_the_fit_refuses_train_rows_it_cannot_scale():
         ({"mean": (math.nan,) * 29}, "every mean must be a finite number"),
         ({"mean": (10**400,) * 29}, "every mean must be a finite number"),
         ({"scale": (*(1.0,) * 28, -1.0)}, "every scale must be a finite number above 0"),
+        ({"max_amount": 0.0}, "max_amount must be a finite number above 0"),
+        ({"max_amount": "1"}, "max_amount must be a finite number above 0"),
+        ({"max_v_distance": (1.0,) * 29}, "max_v_distance must hold 28 numbers"),
+        ({"max_v_distance": (*(1.0,) * 27, 0.0)}, "every max_v_distance must be a finite number"),
+        ({"max_amount": 1e308}, "the train range is too large to bound"),
+        ({"max_v_distance": (*(1.0,) * 27, 1e308)}, "the train range is too large to bound"),
         ({"train_rows": True}, "train_rows must be an integer of 2 or more"),
         ({"split_id": SPLIT_ID.upper()}, "split_id must be 64 lowercase hexadecimal"),
         ({"feature_set": "Time"}, "feature_set must be one of"),
@@ -325,6 +388,8 @@ def test_a_transform_needs_a_finite_mean_and_a_positive_scale_for_each_feature(c
         "train_rows": 2,
         "mean": (0.0,) * 29,
         "scale": (1.0,) * 29,
+        "max_amount": 1.0,
+        "max_v_distance": (1.0,) * 28,
     }
     with pytest.raises(ValueError, match=message):
         FeatureTransform(**{**fields, **change})
@@ -384,12 +449,19 @@ def edit_body(body, path, value):
         (("feature_set",), "raw_amount", "its columns are not the feature set's"),
         (("features",), [*V_NAMES[::-1], "log1p_Amount"], "columns are not the feature"),
         (("input_columns",), list(FEATURE_COLUMNS[::-1]), "columns are not the feature set's"),
-        (("note",), "x", "needs exactly the fields of format 1"),
-        (("scale",), DELETE, "needs exactly the fields of format 1"),
+        (("note",), "x", "needs exactly the fields of format 2"),
+        (("scale",), DELETE, "needs exactly the fields of format 2"),
+        (("train_range",), DELETE, "needs exactly the fields of format 2"),
         (("fitted_on", "seed"), 1, "fitted_on needs exactly partition, split_id and rows"),
-        (("format",), 2, "not a transform of format 1"),
-        (("format",), True, "not a transform of format 1"),
-        (("format",), 1.0, "not a transform of format 1"),
+        (("train_range", "max_time"), 1.0, "train_range needs exactly max_amount and max_v"),
+        (("train_range",), [], "train_range needs exactly max_amount and max_v_distance"),
+        (("train_range", "max_amount"), 10, "the train range must be floats"),
+        (("train_range", "max_v_distance", 0), 1, "the train range must be floats"),
+        (("train_range", "max_v_distance"), [1.0], "max_v_distance must hold 28 numbers"),
+        (("train_range", "max_amount"), 0.0, "max_amount must be a finite number above 0"),
+        (("format",), 1, "not a transform of format 2"),
+        (("format",), True, "not a transform of format 2"),
+        (("format",), 2.0, "not a transform of format 2"),
         (("mean", 0), 0, "mean and scale must be lists of floats"),
         (("scale", 0), 0.0, "every scale must be a finite number above 0"),
         (("fitted_on", "partition"), "validation", "not fitted on a count of train rows"),
@@ -403,10 +475,17 @@ def edit_body(body, path, value):
         "raw columns out of order",
         "an extra field",
         "a missing field",
+        "no train range, as in format 1",
         "an extra fitted_on field",
-        "format 2",
+        "an extra train_range field",
+        "a train range that is not an object",
+        "an int max_amount",
+        "an int max_v_distance",
+        "too few V distances",
+        "a zero max_amount",
+        "format 1",
         "format true",
-        "format 1.0",
+        "format 2.0",
         "an int mean",
         "a zero scale",
         "fitted on validation",
@@ -471,7 +550,7 @@ def folder(file):
         (lambda file: file.write_text('{"format": 1, "format": 1}'), "not valid JSON"),
         (lambda file: file.write_bytes(b"\xff"), "not valid JSON of finite numbers"),
         (lambda file: file.write_text("[" * 50000), "not valid JSON of finite numbers"),
-        (lambda file: file.write_text("[]"), "needs exactly the fields of format 1"),
+        (lambda file: file.write_text("[]"), "needs exactly the fields of format 2"),
         (
             lambda file: file.write_text(" " * (MAX_TRANSFORM_BYTES + 1)),
             f"larger than {MAX_TRANSFORM_BYTES} bytes",

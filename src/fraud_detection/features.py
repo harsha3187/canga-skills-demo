@@ -12,6 +12,11 @@ Each output column is standardized with the mean and population standard deviati
 partition. A `FeatureTransform` holds those numbers. Training applies it to partition rows, and the
 endpoint applies it to one payload at a time, through the same code. It is saved as
 `feature_transform.json` and loaded only when its `transform_id` is the one the caller expects.
+
+The transform also holds the train range (#71, #109, D-123): the largest train `Amount`, and for
+each of `V1` to `V28` the largest distance of a train value from the train mean.
+`outside_train_range` finds raw rows with an `Amount` above `AMOUNT_MARGIN` times the first, or a V
+further than `V_MARGIN` times the second from the mean. The scoring contract refuses those rows.
 """
 
 import contextlib
@@ -46,21 +51,38 @@ FEATURE_SETS: tuple[FeatureSetName, ...] = get_args(FeatureSetName)
 RAW_COLUMNS: tuple[str, ...] = FEATURE_COLUMNS
 SECONDS_PER_DAY = 86400
 TRANSFORM_NAME = "feature_transform.json"
-TRANSFORM_FORMAT = 1
+TRANSFORM_FORMAT = 2
 MAX_TRANSFORM_BYTES = 1 << 16
+# The owner's bounds (#71, #109): a raw `Amount` up to 2 times the largest train `Amount`, and a V
+# up to 5 times its largest train distance from the train mean, on either side, are inside.
+AMOUNT_MARGIN = 2.0
+V_MARGIN = 5.0
 
 _TIME = RAW_COLUMNS.index("Time")
 _AMOUNT = RAW_COLUMNS.index("Amount")
 _V = slice(_TIME + 1, _AMOUNT)
 _V_NAMES = RAW_COLUMNS[_V]
+_N_V = len(_V_NAMES)
+# The order outside_train_range checks raw columns in: Amount, then V1 to V28.
+_BOUNDED = np.array([_AMOUNT, *range(_V.start, _V.stop)])
 _NAMES: dict[str, tuple[str, ...]] = {
     "raw_amount": (*_V_NAMES, "Amount"),
     "log_amount": (*_V_NAMES, "log1p_Amount"),
     "log_amount_daily_cycle": (*_V_NAMES, "log1p_Amount", "Time_day_sin", "Time_day_cos"),
 }
 _FLOAT32_MAX = float(np.finfo(np.float32).max)
-_KEYS = {"format", "feature_set", "input_columns", "features", "mean", "scale", "fitted_on"}
+_KEYS = {
+    "format",
+    "feature_set",
+    "input_columns",
+    "features",
+    "mean",
+    "scale",
+    "train_range",
+    "fitted_on",
+}
 _FITTED_ON_KEYS = {"partition", "split_id", "rows"}
+_TRAIN_RANGE_KEYS = {"max_amount", "max_v_distance"}
 
 
 class TransformRefused(ValueError):
@@ -179,6 +201,10 @@ def _check_id(expected_id: object) -> None:
 class FeatureTransform:
     """One feature set's standardization: per output column, the train mean and the train scale.
 
+    `max_amount` is the largest raw `Amount` among the train rows, and `max_v_distance` holds, for
+    each of `V1` to `V28`, the largest distance of a train value from its train mean: the train
+    range that `outside_train_range` checks.
+
     `split_id` and `train_rows` record what the fit was given. They are a claim, not proof. To prove
     a transform's origin, refit it from the verified train partition and compare `transform_id`.
     """
@@ -188,6 +214,8 @@ class FeatureTransform:
     train_rows: int
     mean: tuple[float, ...]
     scale: tuple[float, ...]
+    max_amount: float
+    max_v_distance: tuple[float, ...]
 
     def __post_init__(self) -> None:
         length = len(feature_names(self.feature_set))
@@ -197,6 +225,24 @@ class FeatureTransform:
             raise ValueError("train_rows must be an integer of 2 or more")
         object.__setattr__(self, "mean", _floats("mean", self.mean, length, positive=False))
         object.__setattr__(self, "scale", _floats("scale", self.scale, length, positive=True))
+        try:
+            (amount,) = _floats("max_amount", (self.max_amount,), 1, positive=True)
+        except ValueError:
+            raise ValueError("max_amount must be a finite number above 0") from None
+        object.__setattr__(self, "max_amount", amount)
+        distance = _floats("max_v_distance", self.max_v_distance, _N_V, positive=True)
+        object.__setattr__(self, "max_v_distance", distance)
+        # A bound that overflows to infinity would switch itself off.
+        largest, (lower, upper) = self._range()
+        if not (math.isfinite(largest) and np.isfinite(lower).all() and np.isfinite(upper).all()):
+            raise ValueError("the train range is too large to bound")
+
+    def _range(self) -> tuple[float, tuple[np.ndarray, np.ndarray]]:
+        # The largest Amount inside, and the lowest and highest V inside, as float64 numbers.
+        mean = np.array(self.mean[:_N_V])
+        with np.errstate(over="ignore", invalid="ignore"):
+            reach = V_MARGIN * np.array(self.max_v_distance)
+            return self.max_amount * AMOUNT_MARGIN, (mean - reach, mean + reach)
 
     @property
     def features(self) -> tuple[str, ...]:
@@ -214,6 +260,10 @@ class FeatureTransform:
             "features": list(self.features),
             "mean": list(self.mean),
             "scale": list(self.scale),
+            "train_range": {
+                "max_amount": self.max_amount,
+                "max_v_distance": list(self.max_v_distance),
+            },
             "fitted_on": {"partition": "train", "split_id": self.split_id, "rows": self.train_rows},
         }
 
@@ -244,6 +294,23 @@ class FeatureTransform:
         """`apply` to payloads, so a single payment gets the features its batch row would."""
         return self.apply(raw_features(payloads))
 
+    def outside_train_range(self, raw: ArrayLike) -> np.ndarray:
+        """Per raw row, the `RAW_COLUMNS` index of the value that puts it outside the train range.
+
+        A row inside gets -1. An `Amount` is outside above `AMOUNT_MARGIN` times `max_amount`. A V
+        is outside below its train mean minus `V_MARGIN` times its `max_v_distance`, or above the
+        mean plus that, with each endpoint worked out once in float64 and itself inside. `Amount` is
+        checked first, then `V1` to `V28`, and the first value outside names the row. `Time` has no
+        bound. Each row is checked on its own, so it gets the same answer alone or in a batch, and
+        malformed rows are refused as `apply` refuses them.
+        """
+        values = _check_raw(raw)
+        largest, (lower, upper) = self._range()
+        outside = np.column_stack(
+            [values[:, _AMOUNT] > largest, (values[:, _V] < lower) | (values[:, _V] > upper)]
+        )
+        return np.where(outside.any(axis=1), _BOUNDED[outside.argmax(axis=1)], -1)
+
     def to_json(self) -> str:
         """The text of `feature_transform.json`. The same transform always gives the same text."""
         body = {**self._body(), "transform_id": self.transform_id}
@@ -271,7 +338,9 @@ class FeatureTransform:
         except (ValueError, RecursionError):
             raise TransformRefused(f"{TRANSFORM_NAME}: not valid JSON of finite numbers") from None
         if not isinstance(body, dict) or set(body) != {*_KEYS, "transform_id"}:
-            raise TransformRefused(f"{TRANSFORM_NAME}: needs exactly the fields of format 1")
+            raise TransformRefused(
+                f"{TRANSFORM_NAME}: needs exactly the fields of format {TRANSFORM_FORMAT}"
+            )
         rest = {key: value for key, value in body.items() if key != "transform_id"}
         if body["transform_id"] != _digest(rest):
             raise TransformRefused(f"{TRANSFORM_NAME}: its content does not match its transform_id")
@@ -293,6 +362,16 @@ class FeatureTransform:
         lists = (body["mean"], body["scale"])
         if not all(isinstance(v, list) and all(type(x) is float for x in v) for v in lists):
             raise TransformRefused(f"{name}: mean and scale must be lists of floats")
+        train_range = body["train_range"]
+        if not isinstance(train_range, dict) or set(train_range) != _TRAIN_RANGE_KEYS:
+            raise TransformRefused(
+                f"{name}: train_range needs exactly max_amount and max_v_distance"
+            )
+        distance = train_range["max_v_distance"]
+        if type(train_range["max_amount"]) is not float or not (
+            isinstance(distance, list) and all(type(x) is float for x in distance)
+        ):
+            raise TransformRefused(f"{name}: the train range must be floats")
         try:
             return cls(
                 feature_set=feature_set,
@@ -300,6 +379,8 @@ class FeatureTransform:
                 train_rows=fitted_on["rows"],
                 mean=tuple(body["mean"]),
                 scale=tuple(body["scale"]),
+                max_amount=train_range["max_amount"],
+                max_v_distance=tuple(distance),
             )
         except ValueError as error:
             raise TransformRefused(f"{TRANSFORM_NAME}: {error}") from None
@@ -309,7 +390,8 @@ def fit_feature_transform(feature_set: FeatureSetName, train: PartitionData) -> 
     """Fit feature_set's standardization on the train partition, and refuse any other rows.
 
     Decision #7: the mean and population standard deviation of each output column come from all
-    train rows, fraud and legitimate. Validation, test and payloads are standardized with them.
+    train rows, fraud and legitimate. Validation, test and payloads are standardized with them. The
+    train range comes from the same rows, so every train row is inside it.
     train must come from `read_training_partitions`, which is the only way to get a
     `PartitionData` with role train. The same rows give the same bytes in any memory layout.
     """
@@ -322,7 +404,8 @@ def fit_feature_transform(feature_set: FeatureSetName, train: PartitionData) -> 
         raise TransformRefused("train features need one row of the 30 raw columns per row ID")
     # NumPy sums a Fortran-ordered column in another order, so without this the last bits of the
     # mean and scale, and so the transform_id, would depend on the input's memory layout.
-    engineered = np.ascontiguousarray(_engineer(feature_set, _check_raw(train.features)))
+    raw = _check_raw(train.features)
+    engineered = np.ascontiguousarray(_engineer(feature_set, raw))
     for index, name in enumerate(names):
         # Comparing values, because a constant column can still get a tiny nonzero std.
         if (engineered[:, index] == engineered[0, index]).all():
@@ -330,15 +413,22 @@ def fit_feature_transform(feature_set: FeatureSetName, train: PartitionData) -> 
     with np.errstate(all="ignore"):
         mean = engineered.mean(axis=0)
         scale = engineered.std(axis=0)
+        # A maximum is exact in any order, so the range doesn't depend on the memory layout either.
+        distance = np.abs(engineered[:, :_N_V] - mean[:_N_V]).max(axis=0)
     if not (np.isfinite(mean).all() and np.isfinite(scale).all() and (scale > 0).all()):
         raise TransformRefused("train features are too large to standardize")
-    return FeatureTransform(
-        feature_set=feature_set,
-        split_id=train.split_id,
-        train_rows=train.rows,
-        mean=tuple(mean.tolist()),
-        scale=tuple(scale.tolist()),
-    )
+    try:
+        return FeatureTransform(
+            feature_set=feature_set,
+            split_id=train.split_id,
+            train_rows=train.rows,
+            mean=tuple(mean.tolist()),
+            scale=tuple(scale.tolist()),
+            max_amount=float(raw[:, _AMOUNT].max()),
+            max_v_distance=tuple(distance.tolist()),
+        )
+    except ValueError as error:
+        raise TransformRefused(str(error)) from None
 
 
 def save_transform(transform: FeatureTransform, folder: Path) -> Path:
