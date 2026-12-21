@@ -3,6 +3,7 @@ import shutil
 
 import pytest
 
+from fraud_detection.pipelines import __main__ as cli
 from fraud_detection.pipelines import select
 from fraud_detection.pipelines.plan import APPROACHES, Config, planned, resolve, stage_runs
 from fraud_detection.pipelines.runs import RUN_FILES, RUN_NAME, Lineage
@@ -98,6 +99,8 @@ def test_freeze_writes_the_winner_and_copies_the_six_repeats(walk):
     assert frozen["winner"]["score_kind"] in ("logit", "reconstruction_error")
     assert set(frozen["scoring_seconds"].values()) == {1.0}
     assert {row["refused_rows"] for row in frozen["reports"]["freeze"]} == {0}
+    # The synthetic runs all meet the validation target, so none ranks lower for missing it.
+    assert {row["target_met"] for row in frozen["reports"]["freeze"]} == {True}
     repeats = [run.run_id for run in stage_runs("repeat")]
     assert sorted(frozen["scoring_seconds"]) == sorted(repeats)
     for run_id in repeats:
@@ -123,6 +126,32 @@ def test_freeze_logs_each_finalist_with_a_child_run_per_seed(walk):
             child = mlflow.runs[seeds[run_id]]
             assert child["name"] == f"finalist-{approach}-seed{planned(run_id).seed}"
             assert (child["status"], child["tags"]["report_complete"]) == ("FINISHED", "true")
+
+
+@pytest.mark.parametrize("met", [True, False])
+def test_the_freeze_command_warns_when_no_finalist_met_the_validation_target(
+    walk, tmp_path, monkeypatch, capsys, fake_mlflow, met
+):
+    frozen = record(walk.steps["freeze"], FROZEN_NAME)
+    for row in frozen["reports"]["freeze"]:
+        row["target_met"] = met
+    monkeypatch.setattr(cli, "use_job_threads", lambda: None)
+    monkeypatch.setattr(cli, "job_lineage", lambda *_: walk.lineage)
+    monkeypatch.setattr(cli, "run_step", lambda *_, **__: frozen)
+    folders = [f"--{role}={tmp_path / role}" for role in ("manifest", "train", "validation", "out")]
+    lineage = [f"--code-commit={'a' * 40}", f"--environment-sha256={'b' * 64}"]
+
+    assert cli.main(["select", "--step=freeze", *lineage, *folders], load=lambda: fake_mlflow) == 0
+
+    winner = frozen["winner"]
+    warning = (
+        "warning: no finalist met the validation target of 10 false alarms per 10,000 payments;"
+        " the winner is the best of the misses"
+    )
+    assert capsys.readouterr().out.splitlines() == [
+        f"winner: {winner['run_id']}; model {winner['model_version']}",
+        *([] if met else [warning]),
+    ]
 
 
 def test_each_training_stage_reads_the_selection_of_the_step_before_it(walk):

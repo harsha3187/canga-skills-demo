@@ -5,6 +5,7 @@ import re
 import numpy as np
 import pytest
 
+from fraud_detection.evaluation import LARGEST_SCORE
 from fraud_detection.reporting import log_finalist, log_test_result, log_validation_run
 from fraud_detection.selection import (
     PartitionRows,
@@ -108,8 +109,9 @@ def validation_scores(caught, threshold=10.0):
     return scores
 
 
-def make_run(approach, seed, caught, threshold=10.0):
-    scores = validation_scores(caught, threshold)
+def make_run(approach, seed, caught=None, threshold=10.0, scores=None):
+    if scores is None:
+        scores = validation_scores(caught, threshold)
     ticks = iter(range(100))
     return score_validation(
         approach=approach,
@@ -306,6 +308,7 @@ def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(
     assert tracker.metrics == pytest.approx(
         {
             "finalist_frozen_threshold": frozen,
+            "finalist_median_target_met": 1.0,
             "finalist_recall_min": 0.7,
             "finalist_recall_median": 0.75,
             "finalist_recall_max": 0.8,
@@ -334,6 +337,32 @@ def test_a_finalist_logs_its_median_seed_frozen_threshold_and_spread_over_seeds(
     assert best[0]["recall_interval"] == pytest.approx([0.583983, 0.919342], abs=1e-6)
     # make_run's clock gives seed s a scoring time of s + 1 seconds.
     assert [run["scoring_seconds"] for run in best] == [seed + 1.0 for seed in seeds]
+    assert [run["target_met"] for run in best] == [True, True, True]
+
+
+def test_a_finalist_whose_median_seed_missed_the_target_logs_the_miss():
+    # Seeds 1 and 2 flag every fraud row but 3 legitimate ones, where 2,000 rows allow 2, so they
+    # rank below seed 0 despite their recall, and seed 1, the faster, is the median.
+    overflowing = np.zeros(ROWS)
+    overflowing[: FRAUD + 3] = LARGEST_SCORE
+    finalist = summarize_finalist(
+        [
+            make_run("ae", 0, 15),
+            make_run("ae", 1, scores=overflowing),
+            make_run("ae", 2, scores=overflowing),
+        ]
+    )
+    tracker = StrictTracker()
+
+    log_finalist(tracker, finalist)
+
+    assert tracker.metrics["finalist_median_target_met"] == 0.0
+    best = tracker.artifacts["finalist_summary.json"]["runs_best_first"]
+    assert [(run["seed"], run["recall"], run["target_met"]) for run in best] == [
+        (0, 0.75, True),
+        (1, 1.0, False),
+        (2, 1.0, False),
+    ]
 
 
 def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):

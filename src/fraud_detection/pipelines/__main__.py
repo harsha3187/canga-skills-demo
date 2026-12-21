@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
+from fraud_detection.evaluation import FALSE_ALARM_TARGET_PER_10K
 from fraud_detection.features import TransformRefused
 from fraud_detection.ingestion.registration import AzureCallFailed, RegistrationRefused
 from fraud_detection.pipelines import driver
@@ -169,7 +170,14 @@ def _select(args: argparse.Namespace, load: Callable[[], Any]) -> int:
     if args.step == "freeze":
         with job_run(load(), lineage.to_json()) as payloads:
             record = run_step(args.step, payloads=payloads, **options)
-        print(f"winner: {record['winner']['run_id']}; model {record['winner']['model_version']}")
+        winner = record["winner"]
+        print(f"winner: {winner['run_id']}; model {winner['model_version']}")
+        row = next(row for row in record["reports"]["freeze"] if row["run_id"] == winner["run_id"])
+        if not row["target_met"]:
+            print(
+                f"warning: no finalist met the validation target of {FALSE_ALARM_TARGET_PER_10K}"
+                " false alarms per 10,000 payments; the winner is the best of the misses"
+            )
     else:
         record = run_step(args.step, **options)
         print(f"step: {args.step}; choices {json.dumps(record['choices'], sort_keys=True)}")
