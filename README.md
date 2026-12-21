@@ -380,14 +380,15 @@ it.
 
 Today every job runs as the cluster's one identity, and that identity can read and write the whole storage
 account. So a training job's code could open `test.csv` or the raw `creditcard.csv`, even though its job file
-mounts neither. `validate` and `render` always print this as an open item:
+mounts neither. `validate` prints this open item whenever the settings and the private file load, whatever the
+region, and `render` prints it when it writes the files:
 
 ```text
-open item: every job runs as one identity that can read all of storage, test and the raw file included; no job runs until #18 builds and checks #99's job identities
+open item: every job runs as one identity that can read all of storage, test and the raw file included; no job runs on real data until #18 builds and checks #99's job identities
 ```
 
-No job runs in Azure, ingest included, until the layout below is built and passes every check in this section
-(D-121).
+No job runs on real data in Azure, ingest included, until the layout below is built and passes every check in
+this section (D-121). The checks' own jobs use synthetic files only (D-125).
 
 **What the owner decided (#99).** One Azure ML workspace, a separate identity for each kind of job, and storage
 permissions that reach only what each job needs. Only preparation reads the raw file. Training and selection read
@@ -402,8 +403,10 @@ pending under #18 (#56 item 11). The layout, the quota, publication's access and
 **Identities and clusters.** A job can get a token for any identity attached to the cluster it runs on. For
 example, a training job on a cluster that also carries the evaluation identity can ask for that identity's token
 and read `test` with it. So each identity gets its own cluster. When storage takes identities only, Azure ML
-needs a user-assigned identity on the cluster for MLflow and model registration, so each cluster gets one
-user-assigned identity.
+needs a user-assigned identity on the cluster for MLflow and model registration. So each cluster carries exactly
+one identity: its own kind's user-assigned identity, and no system-assigned one. A job file can also name an
+identity. For example, `identity: {type: user_identity}` runs the job as the person who submitted it, and that
+person can read everything. So no job file or step names an identity, and each job runs as its cluster's.
 
 | Identity | Jobs | Cluster | Nodes |
 |---|---|---|---|
@@ -427,18 +430,23 @@ job's identity, never a key. The names are examples.
 | `fraud-records` | `test-claims/`, `evaluation/` and `publication/` | none | none | Contributor |
 
 Contributor is `Storage Blob Data Contributor` and Reader is `Storage Blob Data Reader`, each on that one
-container. Today the training runs' and selection steps' outputs have no path, so they land in the default
-datastore. The build gives each one a path in `fraud-training`.
+container. Today the 34 runs' outputs and the first three selection steps' outputs have no path, so they land in
+the default datastore, and the freeze step writes to `frozen/<split ID>/` there. The build gives each of them a
+path in `fraud-training`.
 
 **Azure ML's own containers.** The default datastore, `workspaceblobstore`, also holds every job's code, under
 `LocalUpload/`. All jobs run the same `src/` from the same commit, so the evaluation job reuses the copy that
 training's submission uploaded. So no job identity may write there. If training could, its code could change
 `evaluate.py` in that copy, and the evaluation job would then run it as the evaluation identity, with `test` in
 reach. MLflow is different: every job logs to it, so every job identity writes to its storage, and every job can
-read what is there. So no test row, and nothing built from test rows, goes to MLflow. Today the evaluation job logs
-only the test report and its precision-recall curve there. Both are totals, not rows, and they are logged after
-training has finished. #18 finds the exact containers and the smallest roles each identity needs in them with the
-probes below, and stops if a job identity needs write access where job code is kept.
+read what is there. So from test, MLflow gets totals only, nothing that shows a test row or one score per row.
+Today the evaluation job, or publication when it recovers one, logs the test report and its precision-recall
+curve there. The report is totals, such as the confusion matrix. The curve isn't: it has one point for each
+distinct test score, so it shows each test row's score and whether it was fraud. So before any job runs on real
+data, the full curve goes only to the evaluation's own output in `fraud-records`, and MLflow gets the report only
+(D-126). A coarser curve in MLflow needs the owner's review. #18 finds the exact containers and the smallest
+roles each identity needs in them with the probes below, and stops if a job identity needs write access where
+job code is kept.
 
 **Keys off.** A datastore that holds the account key or a SAS token uses it instead of the job's identity, so roles
 would change nothing. So:
@@ -453,13 +461,15 @@ resource group or anything above it. None may submit jobs, change a cluster or a
 example, an identity that could submit a job to the evaluation cluster could read `test` through that job.
 
 **Publication's exception.** Publication runs as the evaluation identity. So it could read `test` and write claims,
-even though its job file mounts neither. The other choices are worse or cost more: the training identity can't
-read the claims, the preparation identity reads the raw file, and a fourth identity needs a fourth cluster. #18's
-review accepts this or asks for a fourth identity.
+even though its job file doesn't mount `test` and mounts the claims folder read-only. The other choices are worse
+or cost more: the training identity can't read the claims, the preparation identity reads the raw file, and a
+fourth identity needs a fourth cluster. #18's review accepts this or asks for a fourth identity.
 
-**Where test data lives.** The test rows live in `fraud-test` only. The replay plan the evaluation job writes holds
-the features of held-out rows, so it lives in `fraud-records` only: in the claims folder, and in the evaluation
-and publication outputs. The registered model's bundle holds the test report, which is totals.
+**Where test data lives.** The split's `test.csv` lives in `fraud-test` only. The raw `creditcard.csv` holds the
+same rows, so it lives in `fraud-raw`, which only preparation reads. The replay plan the evaluation job writes
+holds the features of held-out rows, so it lives in `fraud-records` only: in the claims folder, and in the
+evaluation and publication outputs. The test report and the full curve stay there too. The registered model holds
+only the winner's run files and `frozen.json`, so no test report and no test row.
 
 **#73's part.** #73 protects final records with a write-once policy that lasts 30 days. Keeping final records in
 their own container lets it lock them without locking training's working files. #73 also covers three things this
@@ -469,28 +479,40 @@ layout leaves open:
   itself. #73 makes it a create-if-absent in storage.
 - The registered model is a new copy that the driver uploads to Azure ML's own storage, so a lock on
   `fraud-records` doesn't cover it. #73 names where those files live and protects them there.
-- A storage account can't be deleted while a write-once policy still holds a file in it. So deleting the
-  workspace after the demo waits up to 30 days after the last write. #54 decides the same for the raw file.
+- A storage account can't be deleted while a write-once policy still holds a file in it, nor while any container
+  in it has a locked policy, even an expired one. So deleting the workspace after the demo waits up to 30 days
+  after the last write. Then it deletes every file in the locked container, then the container itself through
+  Azure Resource Manager (`az storage container-rm delete`), and only then the account. #54 decides the same for
+  the raw file.
 
-**The checks before any job runs.** After the layout is built, and before any job runs, #18 checks all of these.
-It records pass or fail only, never an ID.
+**The checks before any job runs on real data.** After the layout is built, and before any job runs on real data,
+#18 checks all of these. The checks' own jobs use synthetic files only (D-125). #18 records pass or fail only,
+never an ID.
 
 1. Settings: shared key access is off on the storage account, the workspace's `system_datastores_auth_mode` is
    `identity`, and `az ml datastore list` shows no key or SAS token on any datastore.
-2. Roles: for each identity, list every role assignment at the container, the storage account, the workspace, the
+2. Clusters: `az ml compute show` shows each cluster with exactly one identity, its own kind's user-assigned one,
+   and no system-assigned identity.
+3. Roles: for each identity, list every role assignment at the container, the storage account, the workspace, the
    cluster, the resource group, the subscription, the management groups and the root (`/`). Include inherited
    ones, ones held through a group, and eligible (PIM) ones that someone could turn on later. The list must match
-   the table above exactly.
-3. Probes: with synthetic files only, one short job on each cluster tries every read and write in the table, both
-   through the datastore's `azureml://` path and with its identity's own token. Every one the table allows must
-   work, and every other must be refused. For example, training reading `fraud-test`, a Reader writing,
-   any identity writing under `LocalUpload/`, and any identity submitting a job must all be refused.
-4. Each job file names its own kind's cluster. A training job file that names the evaluation cluster is refused,
-   the way `render` refuses one that binds `test` today.
-5. One synthetic run of each job path works: its mounts and uploads, MLflow logging, the driver's model
-   registration, and #75's evaluation trigger once it exists.
+   the approved list exactly. That list is the table above, plus the roles Azure ML itself needs, each named and
+   approved in #18's review first: `AcrPull` on the container registry, which today's settings already grant,
+   and the smallest roles in Azure ML's own containers that the probes find.
+4. Probes: one short job on each cluster tries every read and write in the table, both through the datastore's
+   `azureml://` path and with its identity's own token. Every one the table allows must work, and every other must
+   be refused. For example, training reading `fraud-test`, a Reader writing, any identity writing under
+   `LocalUpload/`, and any identity submitting a job must all be refused. Each probe also asks for a token as each
+   of the other two identities, and each request must fail.
+5. Job files: each one names its own kind's cluster, and no job file or step names an identity. A training job
+   file that names the evaluation cluster, or any job file with an `identity` field, is refused, the way `render`
+   refuses one that binds `test` today.
+6. One synthetic run of each job path works: its mounts and uploads, MLflow logging, the driver's registration of
+   the checked CSV from `fraud-raw`, its model registration, and #75's evaluation trigger once it exists. The
+   evaluation run's MLflow files must be the same size whatever the number of test rows, so no per-row file
+   reaches MLflow.
 
-If any check fails, no job runs.
+If any check fails, no job runs on real data.
 
 **Cost.** This is the proposal's arithmetic for #18's review, not an estimate. `estimate` still prices one
 cluster.
@@ -500,16 +522,23 @@ cluster.
   new cluster idles 5 minutes after its jobs, and the probe jobs take a few minutes.
 - Quota: each cluster's maximum nodes count, even at zero nodes. So the three clusters need 48
   `standardDSv3Family` cores instead of 32, and 56 regional cores with the endpoint instead of 40.
-- Each cluster has its own load balancer and public IP address, so three of each instead of one, for 30 days.
+- Each cluster has its own load balancer, so three instead of one, for 30 days, each with a public IP address
+  counted as an allowance, the way [The estimate](#the-estimate) counts one today.
 
 Before the layout is built, #18 checks again that the region offers the size and has the quota free, and runs
 `estimate` once it prices three clusters.
 
 **Not built yet.** `azureml/workspace.toml` still has one cluster and the account-wide grant, and every job file
-names that one cluster and `workspaceblobstore`. Building the layout changes `azureml/workspace.toml` and its
-validator, `render`, `estimate`, the job graph in `fraud_detection.pipelines.graph` and its isolation check, and
-the driver's registration, which accepts `workspaceblobstore` paths only. It waits for the owner's review under
-#18, and it removes the open item.
+names that one cluster and `workspaceblobstore`. Building the layout changes:
+
+- `azureml/workspace.toml` and its validator, `render` and `estimate`;
+- the job graph in `fraud_detection.pipelines.graph` and its isolation check, which also refuses a job file or step
+  that names an identity;
+- `fraud_detection.reporting`, so the full test curve stays out of MLflow (D-126);
+- the driver's registration of `creditcardfraud`, which accepts `workspaceblobstore` paths only. It reads the
+  stored CSV with your own sign-in to check it, so whoever runs `prepare` needs read access to `fraud-raw`.
+
+It waits for the owner's review under #18, and it removes the open item.
 
 ### Who can call the scoring endpoint, for #28
 
@@ -857,9 +886,12 @@ Mounts too stop mistakes, not reads or writes. Today every job runs as the clust
 has `Storage Blob Data Contributor` on the whole workspace storage account (`azureml/workspace.toml`), and job
 outputs land in that account. So a training job's own code can read the `test` output or the raw
 `creditcardfraud` asset without mounting either, and can overwrite or delete other jobs' outputs, such as the
-`test-claims` ledger. Who may read what is #99's: see
+`test-claims` ledger. #99 decided who may read what: one workspace, a separate identity for each kind of job, and
+storage permissions that reach only what each job needs. Only preparation reads the raw file, training and
+selection read `train` and `validation` but never the raw file or `test`, and a separate evaluation identity reads
+`test`. The proposed layout is in
 [Job identities and storage access, for #18](#job-identities-and-storage-access-for-18). Protecting final records
-from writes is #73's. No job runs in Azure until #99's layout is built and checked.
+from writes is #73's. No job runs on real data in Azure until #99's layout is built and checked.
 
 ## Build the feature sets
 
@@ -942,6 +974,9 @@ Azure.
 
 - The workspace and the CPU cluster exist (#18), `.azureml/private.toml` names them, and you have signed in with
   `az login`.
+- #99's job identities and storage layout are built and pass every check in
+  [Job identities and storage access, for #18](#job-identities-and-storage-access-for-18). Until then, no job runs
+  on real data (D-121), and `validate` prints an open item that says so.
 - `KAGGLE_V3_SHA256` and `FROZEN_SPLIT_ID` are both pinned. See [Pin the digest first](#pin-the-digest-first)
   and [Pin the split ID second](#pin-the-split-id-second). Until then, every command refuses.
 - `src/` and `components/` are committed. The jobs upload those folders from your checkout and record the commit,
