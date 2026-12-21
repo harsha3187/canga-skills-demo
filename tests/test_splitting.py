@@ -206,6 +206,7 @@ def test_each_source_row_is_in_one_partition_once_with_its_cells_and_every_time_
         "shared_times": 0,
         "duplicate_groups": 0,
         "conflicting_label_groups": 0,
+        "same_inputs_other_time_groups": 0,
     }
 
 
@@ -260,6 +261,76 @@ def test_duplicates_and_conflicting_labels_are_kept_and_counted_and_test_rows_ar
     # The reader takes a frozen split with warnings, as the producer wrote it.
     loaded = load_manifest(split.outs["manifest_out"], split_id=manifest["split_id"])
     assert loaded.split_id == manifest["split_id"]
+
+
+def test_rows_that_differ_only_in_time_are_counted_and_only_reported(make_split, capsys):
+    # Train is Time 0 to 599, validation 600 to 799 and test 800 to 999.
+    rows = one_per_second((60, 50, 50))
+    # Same V1 to V28 and Amount at other Times. One group is in all three partitions, one is only in
+    # train and test, and one is in train and validation with another label: 3 groups, not 5 pairs.
+    # Each test row has -0.0 where its train row has 0.0, and still matches.
+    rows[100]["V1"] = 0.0
+    rows[650] = dict(rows[100], Time=650.0)
+    rows[950] = dict(rows[100], Time=950.0, V1=-0.0)
+    rows[150]["V1"] = 0.0
+    rows[960] = dict(rows[150], Time=960.0, V1=-0.0)
+    rows[700] = dict(rows[10], Time=700.0, Class=0)
+    # Inside train: a pair at two Times, and an exact copy, Time too, with a third row at another
+    # Time. The exact copy is counted the old way as well.
+    rows[201] = dict(rows[200], Time=201.0)
+    rows[301] = dict(rows[300])
+    rows[302] = dict(rows[300], Time=302.0)
+    split = make_split(rows)
+
+    assert split.cli() == 0
+
+    manifest = split.manifest()
+    assert (manifest["status"], manifest["review"], manifest["problems"]) == ("frozen", [], [])
+    assert manifest["cuts"] == {"validation_start_time": 600.0, "test_start_time": 800.0}
+    partitions = manifest["partitions"]
+    assert [partitions[role]["rows"] for role in ROLES] == [600, 200, 200]
+    assert [partitions[role]["same_inputs_other_time_groups"] for role in ROLES] == [2, 0, 0]
+    assert [partitions[role]["duplicate_groups"] for role in ROLES] == [1, 0, 0]
+    assert manifest["cross_partition"] == {
+        "shared_times": 0,
+        "duplicate_groups": 0,
+        "conflicting_label_groups": 0,
+        "same_inputs_other_time_groups": 3,
+    }
+    warning = (
+        "cross_partition: 3 groups of rows with the same V1 to V28 and Amount at different times"
+        " are in two or more partitions; kept, reported only"
+    )
+    assert manifest["warnings"] == [warning]
+    assert f"warning: {warning}" in capsys.readouterr().out.splitlines()
+    assert split.files() == [
+        f"manifest/{MANIFEST_NAME}",
+        "test/test.csv",
+        "train/train.csv",
+        "validation/validation.csv",
+    ]
+    loaded = load_manifest(split.outs["manifest_out"], split_id=manifest["split_id"])
+    assert loaded.split_id == manifest["split_id"]
+
+
+# A Time group is never split, so a real file can't put a time or an exact copy in two partitions.
+@pytest.mark.parametrize(
+    "key", ["shared_times", "duplicate_groups", "conflicting_label_groups", "a new count"]
+)
+def test_any_cross_partition_count_but_the_reported_one_still_fails_the_split(
+    make_split, monkeypatch, key
+):
+    count = split_module._cross_partition
+    monkeypatch.setattr(
+        split_module, "_cross_partition", lambda role_of, rows: {**count(role_of, rows), key: 1}
+    )
+    split = make_split(one_per_second((60, 50, 50)))
+
+    manifest = split().manifest
+
+    assert manifest["status"] == "failed"
+    assert manifest["problems"] == ["split: a time or an identical input is in two partitions"]
+    assert split.files() == [f"manifest/{MANIFEST_NAME}"]
 
 
 def test_two_runs_on_the_same_file_write_the_same_bytes(make_split):
