@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from fraud_detection import selection
-from fraud_detection.evaluation import evaluate
+from fraud_detection.evaluation import LARGEST_SCORE, evaluate
 from fraud_detection.selection import (
     FinalistRanking,
     PartitionRows,
@@ -48,6 +48,18 @@ def scores_for(caught, false_alarms=0, rest=7.0, threshold=10.0):
     return scores
 
 
+def overflowing(caught, false_alarms):
+    """Scores whose `caught` fraud and `false_alarms` legitimate rows score the largest float64.
+
+    Those rows are always flagged (D-22), so more than 10 false alarms in 10,000 rows miss the
+    target whatever the threshold, as an autoencoder whose reconstructions overflow would.
+    """
+    scores = np.zeros(ROWS)
+    scores[:caught] = LARGEST_SCORE
+    scores[FRAUD : FRAUD + false_alarms] = LARGEST_SCORE
+    return scores
+
+
 def ticking_clock(step):
     ticks = itertools.count(0.0, step)
     return lambda: next(ticks)
@@ -73,12 +85,11 @@ def make_run(
     rows=VALIDATION,
     params=None,
     threshold=10.0,
+    scores=None,
 ):
-    scorer = Scorer(
-        f"{approach}-seed-{seed}",
-        "logit",
-        CountingScore(scores_for(caught, false_alarms, rest, threshold)),
-    )
+    if scores is None:
+        scores = scores_for(caught, false_alarms, rest, threshold)
+    scorer = Scorer(f"{approach}-seed-{seed}", "logit", CountingScore(scores))
     return score_validation(
         approach=approach,
         seed=seed,
@@ -178,6 +189,78 @@ def test_finalists_rank_by_their_median_run_not_their_best_seed_or_mean(ranking)
     assert ranking.winner.median_run.model_version == "cnn-seed-1"
     reversed_input = rank_finalists(reversed(ranking.finalists))
     assert reversed_input == ranking
+    assert ranking.target_met
+
+
+def test_a_run_that_misses_the_target_ranks_below_every_run_that_meets_it_in_any_input_order():
+    expected = [
+        make_run("mlp", 0, caught=50),
+        make_run("mlp", 1, caught=40, false_alarms=5),
+        # Every fraud row caught, at 15 false alarms per 10,000 where 10 are allowed.
+        make_run("ae", 0, scores=overflowing(FRAUD, 15)),
+        # Among the misses the Decision #10 order holds: more fraud caught, then fewer false alarms.
+        make_run("ae", 1, scores=overflowing(90, 11)),
+        make_run("ae", 2, scores=overflowing(90, 12)),
+    ]
+    assert [run.evaluation.target_met for run in expected] == [True, True, False, False, False]
+    assert expected[2].evaluation.recall == 1.0
+
+    for order in itertools.permutations(expected):
+        assert rank_runs(order) == tuple(expected)
+
+
+def test_a_finalist_that_misses_the_target_loses_to_one_that_meets_it_despite_higher_recall():
+    # The example in #48: the autoencoder's overflowing rows catch every fraud row, but with 15
+    # false alarms per 10,000; the mlp catches 95 of 100 with none.
+    autoencoder = summarize_finalist(
+        make_run("ae", seed, scores=overflowing(FRAUD, 15)) for seed in (0, 1, 2)
+    )
+    mlp = make_finalist("mlp", (95, 95, 95))
+    assert autoencoder.median_run.evaluation.recall > mlp.median_run.evaluation.recall
+
+    ranking = rank_finalists([autoencoder, mlp])
+
+    assert [finalist.approach for finalist in ranking.finalists] == ["mlp", "ae"]
+    assert ranking.target_met
+    with pytest.raises(ValueError, match="ranking order"):
+        FinalistRanking((autoencoder, mlp))
+
+
+def test_when_no_finalist_meets_the_target_the_best_miss_still_wins_and_the_ranking_says_so():
+    cnn = summarize_finalist(
+        make_run("cnn", seed, scores=overflowing(90, 11)) for seed in (0, 1, 2)
+    )
+    autoencoder = summarize_finalist(
+        make_run("ae", seed, scores=overflowing(FRAUD, 15)) for seed in (0, 1, 2)
+    )
+
+    ranking = rank_finalists([cnn, autoencoder])
+
+    # By the Decision #10 order, more fraud caught wins over fewer false alarms.
+    assert [finalist.approach for finalist in ranking.finalists] == ["ae", "cnn"]
+    assert not ranking.target_met
+
+
+def test_a_seed_that_misses_the_target_is_the_median_run_only_when_two_of_the_three_miss():
+    one_miss = summarize_finalist(
+        [
+            make_run("ae", 0, scores=overflowing(FRAUD, 15)),
+            make_run("ae", 1, caught=50),
+            make_run("ae", 2, caught=40),
+        ]
+    )
+    two_misses = summarize_finalist(
+        [
+            make_run("ae", 0, scores=overflowing(FRAUD, 15)),
+            make_run("ae", 1, scores=overflowing(90, 11)),
+            make_run("ae", 2, caught=40),
+        ]
+    )
+
+    assert [run.seed for run in one_miss.runs] == [1, 2, 0]
+    assert one_miss.median_run.evaluation.target_met
+    assert [run.seed for run in two_misses.runs] == [2, 0, 1]
+    assert not two_misses.median_run.evaluation.target_met
 
 
 def test_a_run_must_be_built_from_the_validation_partition():
