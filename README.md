@@ -1036,11 +1036,25 @@ version for them. The owner keeps one and archives the others. This example arch
 az ml model archive --name fraud-detection --version 2 --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
 ```
 
-The driver doesn't list archived versions, so running the command again reuses the one that's left.
+The driver leaves out archived versions when it looks for this winner's, so running the command again reuses the
+one that's left.
 
-This check needs Azure ML to list a version as soon as it's created. If it lists one late, both commands can
-print `created`, each with its own version number. So if you started two at once, run one of them again after
-both finish. It reuses the version, or stops and names them all.
+Azure ML numbers versions in order, so the driver also notices a version it can't see yet. Say the other command
+got version 1 and this one got version 2, but Azure ML doesn't list version 1 yet. This command can't tell whose
+version 1 is, so it stops:
+
+```text
+model fraud-detection version 2: created
+error: fraud-detection version 2 was created, but version 1 is not listed yet; another command made it, maybe for this winner too, so wait a minute, then run again
+```
+
+Running it again stops and names both versions if version 1 is this winner's too, or reuses version 2 if it isn't.
+That needs Azure ML to list version 1 by then. If it still doesn't, the command reuses version 2 without checking
+version 1.
+
+If a create fails and listing the versions again fails too, the driver can't check, so it stops with
+`registering fraud-detection failed (HttpResponseError), and listing its versions again failed too, so run again
+to check that this winner has one version`. It names only the first error's type, here `HttpResponseError`.
 
 ### When the ingest job fails
 

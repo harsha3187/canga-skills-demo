@@ -52,6 +52,8 @@ class FakeJobs:
         self.node_statuses = {}
         self.outputs = {}
         self.model_versions = []
+        # Archived versions are listed only on request; unlisted ones are stored but listed late.
+        self.archived_models, self.unlisted_models = [], []
         compute = (settings or load_settings(SETTINGS)).compute
         self.live = Cluster(
             compute.size,
@@ -96,9 +98,9 @@ class FakeJobs:
     def cluster(self, name):
         return self.live
 
-    def models(self, name):
+    def models(self, name, archived=False):
         assert name == MODEL_NAME
-        return list(self.model_versions)
+        return list(self.model_versions) + (list(self.archived_models) if archived else [])
 
     def register_model(self, name, path, tags, description):
         self.registered.append((name, path, tags))
@@ -106,7 +108,8 @@ class FakeJobs:
         self.uploads.append(
             {file.name: file.read_text(encoding="utf-8") for file in Path(path).glob("*")}
         )
-        version = str(len(self.model_versions) + 1)
+        stored = self.model_versions + self.archived_models + self.unlisted_models
+        version = str(max((int(number) for number, _ in stored), default=0) + 1)
         self.model_versions.append((version, dict(tags)))
         return version
 
@@ -582,7 +585,8 @@ def test_two_commands_registering_one_winner_at_once_stop_and_name_both_versions
     with pytest.raises(DriverRefused, match=both):
         driver.publish(jobs, owner.target, owner.owner)
     assert len(jobs.registered) == 1, "a later command neither creates a third nor picks one"
-    # The owner keeps version 1 and archives version 2, which the workspace then stops listing.
+    # The owner keeps version 1 and archives version 2, which is then listed only on request.
+    jobs.archived_models = [entry for entry in jobs.model_versions if entry[0] == "2"]
     jobs.model_versions = [entry for entry in jobs.model_versions if entry[0] != "2"]
     driver.publish(jobs, owner.target, owner.owner)
     assert len(jobs.registered) == 1
@@ -604,6 +608,62 @@ def test_a_create_that_fails_after_storing_its_version_still_names_both(tmp_path
     jobs.model_versions, stored[:] = [], ["1", "2"]
     with pytest.raises(DriverRefused, match="more than one version for this winner: 1 and 2;"):
         register_model(jobs, TAGS, tmp_path)
+
+    def fail_to_list(name, archived=False):
+        raise ConnectionError("the network went down")
+
+    def fail_then_fail_to_list(name, path, tags, description):
+        jobs.models = fail_to_list
+        raise RuntimeError("Azure ML failed part way")
+
+    jobs.model_versions, jobs.register_model = [], fail_then_fail_to_list
+    could_not_check = (
+        r"^registering fraud-detection failed \(RuntimeError\), and listing its versions again"
+        " failed too, so run again to check that this winner has one version$"
+    )
+    with pytest.raises(AzureCallFailed, match=could_not_check):
+        register_model(jobs, TAGS, tmp_path)
+
+
+@pytest.mark.parametrize("same_winner", [True, False], ids=["this-winner", "another-winner"])
+def test_a_create_stops_when_a_version_given_out_before_it_is_not_listed_yet(
+    capsys, tmp_path, same_winner
+):
+    """Azure ML numbers versions in order, so a gap before the new one is another command's."""
+    jobs = FakeJobs()
+    # Archived, so the list of every version shows it and it isn't a gap.
+    jobs.archived_models = [("1", {**TAGS, "fingerprint": "9" * 64})]
+    other = dict(TAGS) if same_winner else {**TAGS, "fingerprint": "8" * 64}
+    create = jobs.register_model
+
+    def create_after_another_command(name, path, tags, description):
+        jobs.unlisted_models.append(("2", other))
+        return create(name, path, tags, description)
+
+    jobs.register_model = create_after_another_command
+    late = (
+        "^fraud-detection version 3 was created, but version 2 is not listed yet; another command"
+        " made it, maybe for this winner too, so wait a minute, then run again$"
+    )
+    with pytest.raises(DriverRefused, match=late):
+        register_model(jobs, TAGS, tmp_path)
+    assert "version 3: created" in capsys.readouterr().out
+    # A minute later Azure ML lists version 2, and the next command reads it.
+    jobs.model_versions += jobs.unlisted_models
+    jobs.register_model, jobs.unlisted_models = create, []
+    if same_winner:
+        with pytest.raises(DriverRefused, match="more than one version for this winner: 2 and 3;"):
+            register_model(jobs, TAGS, tmp_path)
+    else:
+        assert register_model(jobs, TAGS, tmp_path) == "3"
+    assert len(jobs.registered) == 1
+
+
+def test_numbers_below_an_archived_version_typed_in_by_hand_are_not_a_gap(tmp_path):
+    jobs = FakeJobs()
+    jobs.model_versions = [("1", {**TAGS, "fingerprint": "9" * 64})]
+    jobs.archived_models = [("20", {**TAGS, "fingerprint": "8" * 64})]
+    assert register_model(jobs, TAGS, tmp_path) == "21"
 
 
 def _git(repo, *args):
@@ -944,7 +1004,10 @@ def sdk(monkeypatch):
         "azure": {},
         "azure.ai": {},
         "azure.ai.ml": {"load_job": load_job},
-        "azure.ai.ml.constants": {"AssetTypes": SimpleNamespace(CUSTOM_MODEL="custom_model")},
+        "azure.ai.ml.constants": {
+            "AssetTypes": SimpleNamespace(CUSTOM_MODEL="custom_model"),
+            "ListViewType": SimpleNamespace(ACTIVE_ONLY="ActiveOnly", ALL="All"),
+        },
         "azure.ai.ml.entities": {"Model": Model},
         "azure.core": {},
         "azure.core.exceptions": {"ResourceNotFoundError": NotFound},
@@ -990,11 +1053,12 @@ def _print_as_the_sdk_does():
 class FakeModelOps:
     def __init__(self, missing=False):
         self.missing = missing
-        self.created = []
+        self.created, self.views = [], []
 
-    def list(self, name):
+    def list(self, name, list_view_type):
         if self.missing:
             raise NotFound
+        self.views.append(str(list_view_type))
         return [SimpleNamespace(version=3, tags={"fingerprint": "1"})]
 
     def create_or_update(self, model):
@@ -1016,6 +1080,8 @@ def test_the_adapter_reads_jobs_and_treats_only_not_found_as_absent(sdk, tmp_pat
     )
     assert client.jobs.downloaded == [("fraud-test-x", "evaluation", str(tmp_path))]
     assert jobs.models(MODEL_NAME) == [("3", {"fingerprint": "1"})]
+    assert jobs.models(MODEL_NAME, archived=True) == [("3", {"fingerprint": "1"})]
+    assert client.models.views == ["ActiveOnly", "All"]
     assert AzureMLJobs(SimpleNamespace(models=FakeModelOps(missing=True)), None).models("m") == []
     assert jobs.register_model(MODEL_NAME, tmp_path / "bundle", {"a": "b"}, "words") == "4"
     model = client.models.created[0]
