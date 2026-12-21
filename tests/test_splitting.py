@@ -266,13 +266,17 @@ def test_duplicates_and_conflicting_labels_are_kept_and_counted_and_test_rows_ar
 def test_rows_that_differ_only_in_time_are_counted_and_only_reported(make_split, capsys):
     # Train is Time 0 to 599, validation 600 to 799 and test 800 to 999.
     rows = one_per_second((60, 50, 50))
-    # Same V1 to V28 and Amount at another Time: train and test, train and validation with another
-    # label, and twice inside train.
-    rows[950] = dict(rows[100], Time=950.0)
+    # Same V1 to V28 and Amount at other Times. One group is in all three partitions, with a signed
+    # zero in test, and one is in train and validation with another label: 2 groups, not 4 pairs.
+    rows[100]["V1"] = 0.0
+    rows[650] = dict(rows[100], Time=650.0)
+    rows[950] = dict(rows[100], Time=950.0, V1=-0.0)
     rows[700] = dict(rows[10], Time=700.0, Class=0)
+    # Inside train: a pair at two Times, and an exact copy, Time too, with a third row at another
+    # Time. The exact copy is counted the old way as well.
     rows[201] = dict(rows[200], Time=201.0)
-    # An exact copy, Time too, is counted the old way only.
     rows[301] = dict(rows[300])
+    rows[302] = dict(rows[300], Time=302.0)
     split = make_split(rows)
 
     assert split.cli() == 0
@@ -282,7 +286,7 @@ def test_rows_that_differ_only_in_time_are_counted_and_only_reported(make_split,
     assert manifest["cuts"] == {"validation_start_time": 600.0, "test_start_time": 800.0}
     partitions = manifest["partitions"]
     assert [partitions[role]["rows"] for role in ROLES] == [600, 200, 200]
-    assert [partitions[role]["same_inputs_other_time_groups"] for role in ROLES] == [1, 0, 0]
+    assert [partitions[role]["same_inputs_other_time_groups"] for role in ROLES] == [2, 0, 0]
     assert [partitions[role]["duplicate_groups"] for role in ROLES] == [1, 0, 0]
     assert manifest["cross_partition"] == {
         "shared_times": 0,

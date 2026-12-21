@@ -789,10 +789,10 @@ How it cuts:
 - Duplicate rows are kept and counted. Identical inputs with different labels are kept too, counted for each
   partition, and listed as warnings. The manifest names their row IDs for train and validation, never for test.
 - Rows with the same V1 to V28 and `Amount` at different `Time` values are kept and only counted, whatever their
-  labels (#62). Two of the feature sets drop raw `Time`, so for them such rows are the same input. For example,
-  if row 1,204 in train and row 281,377 in test differ only in `Time`, the split still freezes, and the manifest
-  counts one such group across partitions and adds a warning. These counts never pause or fail the split, and
-  never name a row.
+  labels (#62). The `raw_amount` and `log_amount` feature sets use no `Time` at all, so for them such rows are the
+  same input. For example, if row 1,204 in train and row 281,377 in test differ only in `Time`, the split still
+  freezes, and the manifest counts one such group across partitions and adds a warning. These counts never pause
+  or fail the split, and never name a row.
 
 The split pauses for review when any of these is true. Its status is then `needs_review`, it exits with 1, and no
 partition is published:
