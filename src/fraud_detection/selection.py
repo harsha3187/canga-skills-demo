@@ -12,6 +12,7 @@ import numbers
 import re
 import statistics
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
@@ -132,17 +133,90 @@ class Scorer:
 
     `score` maps a feature matrix to one finite score per row, higher meaning more likely fraud,
     for example `logit` for the classifiers or `reconstruction_error` for the autoencoder.
+    `refused`, when given, maps the same matrix to one entry per row: the reason the scoring
+    contract refuses that row, or None. A refused row is never given to the model; it must score
+    high enough to be flagged for review at any threshold (D-124).
     """
 
     model_version: str
     score_kind: str
     score: Callable[[np.ndarray], ArrayLike]
+    refused: Callable[[np.ndarray], Iterable[str | None]] | None = None
 
     def __post_init__(self) -> None:
         _check_text("model_version", self.model_version)
         _check_name("score_kind", self.score_kind)
         if not callable(self.score):
             raise TypeError("score must be callable")
+        if self.refused is not None and not callable(self.refused):
+            raise TypeError("refused must be callable")
+
+
+def _is_count_of(value: object, minimum: int) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= minimum
+
+
+@dataclass(frozen=True)
+class Refusals:
+    """The rows of a partition that the scoring contract refused, in all, by class and by reason.
+
+    A refused row scores the largest score, so the evaluation counts it as flagged; these counts
+    say how many of the flagged rows the model never scored (D-124). `reasons` maps each refusal
+    reason to its number of rows, sorted by reason, and is stored read-only.
+    """
+
+    rows: int = 0
+    fraud: int = 0
+    legitimate: int = 0
+    reasons: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in ("rows", "fraud", "legitimate"):
+            if not _is_count_of(getattr(self, name), 0):
+                raise ValueError(f"refused {name} must be an integer of 0 or more")
+        if self.fraud + self.legitimate != self.rows:
+            raise ValueError("refused fraud and legitimate rows must add up to the refused rows")
+        reasons = self.reasons
+        if (
+            not isinstance(reasons, Mapping)
+            or not all(isinstance(r, str) and r and _is_count_of(n, 1) for r, n in reasons.items())
+            or sum(reasons.values()) != self.rows
+        ):
+            raise ValueError(
+                "reasons must give each refusal reason its number of rows, adding up to the rows"
+            )
+        object.__setattr__(self, "reasons", MappingProxyType(dict(sorted(reasons.items()))))
+
+
+def _refusals(
+    scorer: Scorer, features: np.ndarray, labels: np.ndarray
+) -> tuple[Refusals, np.ndarray]:
+    """The scorer's refusals of these rows, and which rows they are. Calls `refused` once."""
+    if scorer.refused is None:
+        return Refusals(), np.zeros(labels.shape, dtype=bool)
+    reasons = list(scorer.refused(features))
+    if len(reasons) != labels.size or not all(
+        reason is None or (isinstance(reason, str) and reason) for reason in reasons
+    ):
+        raise ValueError("the scorer must give one refusal reason or None per row")
+    refused = np.array([reason is not None for reason in reasons], dtype=bool)
+    rows, fraud = int(refused.sum()), int(labels[refused].sum())
+    counts = Counter(reason for reason in reasons if reason is not None)
+    return Refusals(rows, fraud, rows - fraud, counts), refused
+
+
+def _check_refused_flagged(scores: np.ndarray, refused: np.ndarray, threshold: float) -> None:
+    if (scores[refused] < threshold).any():
+        raise ValueError("a refused row must score at or above the threshold, so it is reviewed")
+
+
+def _check_refusals(refusals: object, evaluation: Evaluation) -> None:
+    if not isinstance(refusals, Refusals):
+        raise TypeError("refusals must be a Refusals")
+    if refusals.fraud > evaluation.true_positives or (
+        refusals.legitimate > evaluation.false_positives
+    ):
+        raise ValueError("every refused row must be counted as flagged in the evaluation")
 
 
 def _check_seed(seed: object) -> None:
@@ -177,7 +251,10 @@ def _checked_versions(versions: Mapping[str, str]) -> Mapping[str, str]:
 
 @dataclass(frozen=True)
 class RunResult:
-    """One seed's checkpoint scored on the validation partition, at its own review threshold."""
+    """One seed's checkpoint scored on the validation partition, at its own review threshold.
+
+    `refusals` counts the validation rows the scoring contract refused, all flagged (D-124).
+    """
 
     approach: str
     seed: int
@@ -189,6 +266,7 @@ class RunResult:
     scoring_seconds: float
     params: Mapping[str, ParamValue]
     versions: Mapping[str, str]
+    refusals: Refusals
 
     def __post_init__(self) -> None:
         _check_name("approach", self.approach)
@@ -207,6 +285,7 @@ class RunResult:
         labels_hashes = {self.threshold_choice.labels_sha256, self.evaluation.labels_sha256}
         if labels_hashes != {rows.labels_sha256}:
             raise ValueError("the threshold and evaluation must use the rows record's labels")
+        _check_refusals(self.refusals, self.evaluation)
         seconds = self.scoring_seconds
         if isinstance(seconds, bool) or not isinstance(seconds, numbers.Real):
             raise TypeError(f"scoring_seconds must be a number, got {seconds!r}")
@@ -258,7 +337,8 @@ def score_validation(
     """Score one seed's checkpoint on validation, choose its threshold and evaluate it there.
 
     The first call warms the scorer up and gives the scores. The scoring time is the median of
-    `timing_repeats` more calls, each over the whole validation set.
+    `timing_repeats` more calls, each over the whole validation set. The scorer's refusals are
+    counted once, and every refused row must be flagged at the chosen threshold.
     """
     if not isinstance(rows, PartitionRows) or rows.partition != "validation":
         raise ValueError("score_validation scores the validation partition only")
@@ -273,12 +353,14 @@ def score_validation(
         raise ValueError(f"timing_repeats must be a positive integer, got {timing_repeats!r}")
 
     scores = _scores(scorer, features, rows.rows)
+    refusals, refused = _refusals(scorer, features, rows.labels)
     durations = []
     for _ in range(timing_repeats):
         start = clock()
         scorer.score(features)
         durations.append(clock() - start)
     choice = choose_review_threshold(rows.labels, scores)
+    _check_refused_flagged(scores, refused, choice.threshold)
     return RunResult(
         approach=approach,
         seed=seed,
@@ -290,6 +372,7 @@ def score_validation(
         scoring_seconds=statistics.median(durations),
         params=params,
         versions=versions,
+        refusals=refusals,
     )
 
 
@@ -469,6 +552,7 @@ class TestResult:
     score_kind: str
     test_rows: PartitionRows
     evaluation: Evaluation
+    refusals: Refusals
     # Not stored, so dataclasses.replace cannot carry it over to an altered copy.
     _issued_by: InitVar[object] = None
 
@@ -485,6 +569,7 @@ class TestResult:
             raise ValueError("the test evaluation must be at the winner's frozen threshold")
         if evaluation.labels_sha256 != self.test_rows.labels_sha256:
             raise ValueError("the test evaluation must use the test rows record's labels")
+        _check_refusals(self.refusals, evaluation)
 
     @property
     def frozen(self) -> RunResult:
@@ -514,19 +599,23 @@ def evaluate_winner_on_test(
     """Score the winner's median checkpoint once on the locked test rows at its frozen threshold.
 
     Every check runs before the scorer is called, so a refused request never scores test rows.
-    The threshold is never retuned here; a target miss is reported, not fixed.
+    The threshold is never retuned here; a target miss is reported, not fixed. The scorer's
+    refusals are counted once, and every refused row must be flagged.
     """
     if not isinstance(scorer, Scorer):
         raise TypeError("scorer must be a Scorer")
     frozen = _check_test_request(ranking, scorer.model_version, scorer.score_kind, rows)
     features = _check_feature_rows(features, feature_row_ids, rows)
     scores = _scores(scorer, features, rows.rows)
+    refusals, refused = _refusals(scorer, features, rows.labels)
     threshold = frozen.threshold_choice.threshold
+    _check_refused_flagged(scores, refused, threshold)
     return TestResult(
         ranking=ranking,
         model_version=scorer.model_version,
         score_kind=scorer.score_kind,
         test_rows=rows,
         evaluation=evaluate(rows.labels, scores, threshold, partition="test"),
+        refusals=refusals,
         _issued_by=_ISSUE,
     )

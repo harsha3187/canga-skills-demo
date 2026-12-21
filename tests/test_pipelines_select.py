@@ -97,6 +97,7 @@ def test_freeze_writes_the_winner_and_copies_the_six_repeats(walk):
     }
     assert frozen["winner"]["score_kind"] in ("logit", "reconstruction_error")
     assert set(frozen["scoring_seconds"].values()) == {1.0}
+    assert {row["refused_rows"] for row in frozen["reports"]["freeze"]} == {0}
     repeats = [run.run_id for run in stage_runs("repeat")]
     assert sorted(frozen["scoring_seconds"]) == sorted(repeats)
     for run_id in repeats:

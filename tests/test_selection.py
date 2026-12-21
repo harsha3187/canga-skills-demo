@@ -9,6 +9,7 @@ from fraud_detection.evaluation import evaluate
 from fraud_detection.selection import (
     FinalistRanking,
     PartitionRows,
+    Refusals,
     Scorer,
     Spread,
     TestResult,
@@ -363,14 +364,15 @@ def test_a_test_result_is_issued_only_by_evaluate_winner_on_test(ranking):
         "score_kind": "logit",
         "test_rows": TEST,
         "evaluation": result.evaluation,
+        "refusals": result.refusals,
     }
 
     with pytest.raises(ValueError, match="issued only by"):
         TestResult(**fields)
     with pytest.raises(ValueError, match="issued only by"):
         dataclasses.replace(result, evaluation=result.evaluation)
-    # Even holding the token, a test-tuned threshold, another seed's threshold or a claim of
-    # another checkpoint is refused.
+    # Even holding the token, a test-tuned threshold, another seed's threshold, a claim of
+    # another checkpoint or a refused row the evaluation did not flag is refused.
     retuned = evaluate(LABELS, np.zeros(ROWS), 0.0, partition="test")
     with pytest.raises(ValueError, match="frozen threshold"):
         TestResult(**{**fields, "evaluation": retuned}, _issued_by=selection._ISSUE)
@@ -379,6 +381,86 @@ def test_a_test_result_is_issued_only_by_evaluate_winner_on_test(ranking):
         TestResult(**{**fields, "evaluation": best_seeds}, _issued_by=selection._ISSUE)
     with pytest.raises(ValueError, match="winner's median checkpoint"):
         TestResult(**{**fields, "model_version": "mlp-seed-1"}, _issued_by=selection._ISSUE)
+    unflagged = Refusals(1, 1, 0, {"V1 is too far out": 1})
+    with pytest.raises(ValueError, match="counted as flagged"):
+        TestResult(**{**fields, "refusals": unflagged}, _issued_by=selection._ISSUE)
+
+
+class Refusing:
+    """A scorer's `refused`: one reason or None per row, counting its calls."""
+
+    def __init__(self, reasons):
+        self.reasons = [None] * ROWS
+        self.reasons[: len(reasons)] = reasons
+        self.calls = 0
+
+    def at(self, position, reason):
+        self.reasons[position] = reason
+        return self
+
+    def __call__(self, features):
+        self.calls += 1
+        return self.reasons
+
+
+def score_refusing(refused, false_alarms=2):
+    """Validate 50 of 100 fraud caught at 10.0, and the first false_alarms legitimate rows."""
+    return score_validation(
+        approach="mlp",
+        seed=0,
+        scorer=Scorer("mlp-seed-0", "logit", CountingScore(scores_for(50, false_alarms)), refused),
+        features=FEATURES,
+        feature_row_ids=VALIDATION.row_ids,
+        rows=VALIDATION,
+        params={},
+        versions={"input": "manifest-1"},
+    )
+
+
+def test_refused_rows_are_counted_once_by_class_and_by_reason():
+    refused = Refusing(["V1 is too far out"] * 2).at(FRAUD, "Amount is too large")
+
+    run = score_refusing(refused)
+
+    assert refused.calls == 1
+    assert (run.refusals.rows, run.refusals.fraud, run.refusals.legitimate) == (3, 2, 1)
+    assert dict(run.refusals.reasons) == {"Amount is too large": 1, "V1 is too far out": 2}
+    assert list(run.refusals.reasons) == sorted(run.refusals.reasons)
+    with pytest.raises(TypeError):
+        run.refusals.reasons["V2"] = 1
+    assert score_refusing(None).refusals == Refusals()
+
+
+@pytest.mark.parametrize(
+    ("refused", "match"),
+    [
+        (Refusing([]).at(FRAUD - 1, "V1 is too far out"), "at or above the threshold"),
+        (Refusing(["V1 is too far out"]).at(FRAUD + 2, "V2"), "at or above the threshold"),
+        (lambda _: [None] * (ROWS - 1), "one refusal reason or None per row"),
+        (lambda _: [""] * ROWS, "one refusal reason or None per row"),
+        (lambda _: [False] * ROWS, "one refusal reason or None per row"),
+    ],
+)
+def test_a_refused_row_must_be_flagged_and_named_by_a_reason(refused, match):
+    with pytest.raises(ValueError, match=match):
+        score_refusing(refused)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"rows": -1, "legitimate": -1},
+        {"rows": True, "fraud": True, "reasons": {"a": 1}},
+        {"rows": 2, "fraud": 1, "reasons": {"a": 2}},
+        {"rows": 1, "fraud": 1, "reasons": {}},
+        {"rows": 1, "fraud": 1, "reasons": {"": 1}},
+        {"rows": 2, "fraud": 2, "reasons": {"a": 2, "b": 0}},
+        {"rows": 1, "fraud": 1, "reasons": [("a", 1)]},
+    ],
+)
+def test_refusals_must_add_up_by_class_and_by_reason(fields):
+    with pytest.raises(ValueError, match=r"refused|reasons"):
+        Refusals(**fields)
 
 
 @pytest.mark.parametrize(

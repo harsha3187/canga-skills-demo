@@ -112,9 +112,9 @@ def predict_anomaly_scores(
     An overflow inside the network doesn't always get that far. ReLU turns -inf into 0, so a row can
     overflow in a hidden layer and still get a finite reconstruction; it then scores its real error,
     which can be low. So this score alone doesn't make sure an extreme row goes to review. Bounding
-    the features before scoring does: the scoring contract refuses a row with a feature beyond
-    `scoring.MAX_STANDARDIZED` before the model sees it, and the caller sends any payment it
-    couldn't score to review (#41).
+    the features before scoring does: the scoring contract refuses a row outside the train range
+    (D-123, #109), or with a feature beyond `scoring.MAX_STANDARDIZED`, before the model sees it,
+    and the caller sends any payment it couldn't score to review (#41).
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be 1 or more, got {batch_size}")

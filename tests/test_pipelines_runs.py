@@ -121,6 +121,7 @@ def test_a_loaded_run_scores_validation_exactly_as_its_job_did(screened, frozen)
     assert again.model_version == record["model"]["version"]
     assert again.evaluation.average_precision == record["validation"]["average_precision"]
     assert again.threshold_choice.threshold == record["validation"]["threshold"]
+    assert record["validation"]["refused_rows"] == again.refusals.rows == 0
     assert not loaded.model.training
 
 

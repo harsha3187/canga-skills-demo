@@ -355,6 +355,7 @@ def _report(results: Sequence[RunResult], labels: Mapping[str, str]) -> list[dic
             "recall": result.evaluation.recall,
             "average_precision": result.evaluation.average_precision,
             "threshold": result.threshold_choice.threshold,
+            "refused_rows": result.refusals.rows,
             "scoring_seconds": result.scoring_seconds,
         }
         for rank, result in enumerate(results, start=1)

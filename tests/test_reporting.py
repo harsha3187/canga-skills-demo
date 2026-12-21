@@ -206,6 +206,9 @@ def test_a_seed_run_logs_every_agreed_metric_its_crossing_params_and_artifacts(m
         "validation_crossing_false_alarms_per_10k_after": 15.0,
         "validation_crossing_recall_before": 0.75,
         "validation_crossing_recall_after": 0.9,
+        "validation_refused_rows": 0,
+        "validation_refused_fraud_rows": 0,
+        "validation_refused_legitimate_rows": 0,
     }
     assert tracker.metrics == pytest.approx(expected, abs=1e-4)
     assert {f"validation_{name}" for name in METRIC_NAMES} <= set(tracker.metrics)
@@ -241,6 +244,7 @@ def test_a_seed_run_logs_every_agreed_metric_its_crossing_params_and_artifacts(m
         "recall_before": 0.75,
         "recall_after": 0.9,
     }
+    assert report["refusals"] == {"rows": 0, "fraud": 0, "legitimate": 0, "reasons": {}}
     curve = tracker.artifacts["validation_pr_curve.json"]
     assert curve["thresholds"] == [10.5, 10.25, 8.0, 0.0, -1.0]
     assert curve["recall"] == [0.0, 0.75, 0.9, 0.9, 1.0]
@@ -341,9 +345,12 @@ def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):
     scores[14:16] = 9.5
     scores[16:18] = 9.0
     scores[FRAUD : FRAUD + 3] = 11.0
+    # Two flagged rows, one of each class, were refused by the scoring contract.
+    reasons = [None] * ROWS
+    reasons[0], reasons[FRAUD] = "Amount is too large", "V3 is too far out"
     result = evaluate_winner_on_test(
         ranking,
-        scorer=Scorer("mlp-seed-0", "logit", lambda _features: scores),
+        scorer=Scorer("mlp-seed-0", "logit", lambda _features: scores, lambda _: reasons),
         features=FEATURES,
         feature_row_ids=TEST.row_ids,
         rows=TEST,
@@ -368,7 +375,9 @@ def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):
         "version_model": "mlp-seed-0",
         "ranked_approaches": "mlp,cnn",
     }
-    assert set(tracker.metrics) == {f"test_{name}" for name in METRIC_NAMES}
+    refused = ("test_refused_rows", "test_refused_fraud_rows", "test_refused_legitimate_rows")
+    assert set(tracker.metrics) == {f"test_{name}" for name in METRIC_NAMES} | set(refused)
+    assert [tracker.metrics[name] for name in refused] == [2.0, 1.0, 1.0]
     missed = {name: tracker.metrics[f"test_{name}"] for name in METRIC_NAMES}
     assert missed["target_met"] == 0.0
     assert (missed["threshold"], missed["false_alarms_per_10k"]) == (10.25, 15.0)
@@ -388,6 +397,12 @@ def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):
         TEST.sha256,
     )
     assert report["target"]["met"] is False
+    assert report["refusals"] == {
+        "rows": 2,
+        "fraud": 1,
+        "legitimate": 1,
+        "reasons": {"Amount is too large": 1, "V3 is too far out": 1},
+    }
     assert tracker.artifacts["test_pr_curve.json"]["thresholds"] == [
         11.0,
         10.25,

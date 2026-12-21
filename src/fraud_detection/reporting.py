@@ -12,7 +12,7 @@ import json
 from typing import Any, Protocol
 
 from fraud_detection.evaluation import FALSE_ALARM_TARGET_PER_10K, Evaluation, TargetCrossing
-from fraud_detection.selection import FinalistSummary, RunResult, TestResult
+from fraud_detection.selection import FinalistSummary, Refusals, RunResult, TestResult
 
 
 class Tracker(Protocol):
@@ -136,6 +136,25 @@ def _versions(run: RunResult) -> dict[str, str]:
     }
 
 
+def refusals_report(refusals: Refusals) -> dict[str, Any]:
+    """The rows the scoring contract refused: scored as flagged, never seen by the model."""
+    return {
+        "rows": refusals.rows,
+        "fraud": refusals.fraud,
+        "legitimate": refusals.legitimate,
+        "reasons": dict(refusals.reasons),
+    }
+
+
+def refusals_metrics(partition: str, refusals: Refusals) -> dict[str, float]:
+    """The refused row counts as floats keyed `<partition>_refused_<rows|fraud_rows|...>`."""
+    return {
+        f"{partition}_refused_rows": float(refusals.rows),
+        f"{partition}_refused_fraud_rows": float(refusals.fraud),
+        f"{partition}_refused_legitimate_rows": float(refusals.legitimate),
+    }
+
+
 def log_validation_run(tracker: Tracker, run: RunResult) -> None:
     """Log one seed's validation run: its params, every metric, its crossing and its curve."""
     if not isinstance(run, RunResult):
@@ -151,6 +170,7 @@ def log_validation_run(tracker: Tracker, run: RunResult) -> None:
         "scoring_seconds": run.scoring_seconds,
         **evaluation_report(run.evaluation),
         "crossing": _crossing(crossing),
+        "refusals": refusals_report(run.refusals),
     }
     _log_dict(tracker, report, "validation_report.json")
     _log_dict(tracker, _pr_curve(run.evaluation), "validation_pr_curve.json")
@@ -166,6 +186,7 @@ def log_validation_run(tracker: Tracker, run: RunResult) -> None:
     )
     metrics = evaluation_metrics(run.evaluation)
     metrics["validation_scoring_seconds"] = run.scoring_seconds
+    metrics.update(refusals_metrics("validation", run.refusals))
     if crossing is not None:
         for name in _CROSSING:
             metrics[f"validation_crossing_{name}"] = float(getattr(crossing, name))
@@ -252,6 +273,7 @@ def log_test_result(tracker: Tracker, result: TestResult) -> None:
         "validation_rows_sha256": frozen.validation_rows.sha256,
         "test_rows_sha256": result.test_rows.sha256,
         **evaluation_report(result.evaluation),
+        "refusals": refusals_report(result.refusals),
     }
     _log_dict(tracker, report, "test_report.json")
     _log_dict(tracker, _pr_curve(result.evaluation), "test_pr_curve.json")
@@ -265,6 +287,11 @@ def log_test_result(tracker: Tracker, result: TestResult) -> None:
             "ranked_approaches": ",".join(ranked),
         }
     )
-    tracker.log_metrics(evaluation_metrics(result.evaluation))
+    tracker.log_metrics(
+        {
+            **evaluation_metrics(result.evaluation),
+            **refusals_metrics("test", result.refusals),
+        }
+    )
     tracker.set_tags({"partition": "test"})
     tracker.set_tags({"report_complete": "true"})

@@ -244,7 +244,8 @@ def predict_logits(model: nn.Module, features: ArrayLike, *, batch_size: int = 4
     row far outside anything it was trained on, so such a row gets LARGEST_SCORE instead: above
     every real logit, and so flagged for review at any threshold. An extreme row can still give a
     finite logit, even a strongly negative one, so this does not make such rows safe; the scoring
-    contract does that by refusing features beyond scoring.MAX_STANDARDIZED.
+    contract does that by refusing rows outside the train range (D-123) and features beyond
+    scoring.MAX_STANDARDIZED before the model sees them.
     """
     logits = _logits(model, features, batch_size)
     return np.nan_to_num(logits, nan=LARGEST_SCORE, posinf=LARGEST_SCORE, neginf=LARGEST_SCORE)
