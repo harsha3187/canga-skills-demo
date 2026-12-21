@@ -13,7 +13,7 @@ import pytest
 
 from fraud_detection import scoring
 from fraud_detection.evaluation import LARGEST_SCORE
-from fraud_detection.features import FEATURE_SETS, fit_feature_transform
+from fraud_detection.features import FEATURE_SETS, V_MARGIN, fit_feature_transform
 from fraud_detection.scoring import (
     NOT_SCORED,
     REPLAY_TOLERANCE,
@@ -239,6 +239,8 @@ def test_an_amount_far_past_the_train_range_is_refused_under_every_feature_set(f
 
     assert answer(model, body(Amount=1e300)) == (400, {"error": outside("Amount")})
     assert score.calls == []
+    assert answer(model, body())[0] == 200
+    assert len(score.calls) == 1
 
 
 def test_an_amount_of_twice_the_largest_train_amount_is_scored_and_the_next_float_is_not():
@@ -248,6 +250,19 @@ def test_an_amount_of_twice_the_largest_train_amount_is_scored_and_the_next_floa
     assert answer(make_model(), body(Amount=math.nextafter(largest, math.inf))) == (
         400,
         {"error": outside("Amount")},
+    )
+
+
+@pytest.mark.parametrize("column", ["V1", "V28"])
+@pytest.mark.parametrize("side", [-1.0, 1.0], ids=["below", "above"])
+def test_a_v_at_the_edge_of_its_train_range_is_scored_and_the_next_float_out_is_not(column, side):
+    index = int(column[1:]) - 1
+    edge = TRANSFORM.mean[index] + side * (V_MARGIN * TRANSFORM.max_v_distance[index])
+
+    assert answer(make_model(), body(**{column: edge}))[0] == 200
+    assert answer(make_model(), body(**{column: math.nextafter(edge, side * math.inf)})) == (
+        400,
+        {"error": outside(column)},
     )
 
 
