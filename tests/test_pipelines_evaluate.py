@@ -1,10 +1,13 @@
+import dataclasses
 import hashlib
 import json
 import shutil
 
+import numpy as np
 import pytest
 import torch
 
+from fraud_detection.features import FEATURE_COLUMNS
 from fraud_detection.pipelines import evaluate as evaluation
 from fraud_detection.pipelines.evaluate import (
     BUNDLE_FOLDER,
@@ -25,6 +28,9 @@ from fraud_detection.pipelines.runs import MODEL_NAME, RUN_FILES
 from fraud_detection.pipelines.select import FROZEN_NAME, RUNS_FOLDER
 from fraud_detection.pipelines.tracking import job_run
 from fraud_detection.scoring import PLAN_NAME, ReplayRefused
+from fraud_detection.splitting.partitions import _read_partition
+
+AMOUNT = FEATURE_COLUMNS.index("Amount")
 
 
 class Evaluations:
@@ -103,6 +109,7 @@ def test_the_frozen_winner_is_tested_once_and_published(evaluations, walk, fake_
     assert evaluated.report["model_version"] == winner["model_version"]
     assert evaluated.report["partition"] == "test"
     assert evaluated.report["rows"]["total"] == 400
+    assert evaluated.report["refusals"] == {"rows": 0, "fraud": 0, "legitimate": 0, "reasons": {}}
     bundle = evaluations.out() / BUNDLE_FOLDER
     for name in RUN_FILES:
         assert (bundle / name).read_bytes() == (walk.runs[winner["run_id"]] / name).read_bytes()
@@ -344,6 +351,41 @@ def test_a_refused_replay_plan_fails_the_job_after_the_report_is_published(
     evaluations.take_test_away()
     with pytest.raises(EvaluationRefused, match="no replay plan"):
         evaluations.run()
+
+
+def test_test_rows_outside_the_train_range_are_reported_apart_and_never_replayed(
+    evaluations, monkeypatch
+):
+    # The synthetic test rows all sit inside the train range, so narrow the winner's Amount
+    # range until the 5 largest test Amounts fall outside it (D-123, #71).
+    evaluate_with_reference, refused_ids = evaluation.evaluate_with_reference, set()
+
+    def narrowed(manifest, test_folder, *, ranking, model):
+        test = _read_partition(manifest, "test", test_folder)
+        amounts = test.features[:, AMOUNT]
+        max_amount = np.sort(amounts)[-6] / 2
+        refused_ids.update(test.row_ids[amounts > 2 * max_amount].tolist())
+        transform = dataclasses.replace(model.transform, max_amount=max_amount)
+        model = dataclasses.replace(model, transform=transform)
+        return evaluate_with_reference(manifest, test_folder, ranking=ranking, model=model)
+
+    monkeypatch.setattr(evaluation, "evaluate_with_reference", narrowed)
+    evaluated = evaluations.run()
+
+    refusals = evaluated.report["refusals"]
+    assert (refusals["rows"], refusals["fraud"] + refusals["legitimate"], len(refused_ids)) == (
+        5,
+        5,
+        5,
+    )
+    assert refusals["reasons"] == {"Amount is more than 2 times the largest train Amount": 5}
+    assert evaluated.report["rows"]["total"] == 400
+    run = evaluations.mlflow.runs[evaluated.mlflow_run_id]
+    assert run["metrics"]["test_refused_rows"] == 5.0
+    assert run["artifacts"][REPORT_NAME]["refusals"] == refusals
+    plan = json.loads((evaluations.claims / PLAN_NAME).read_text())
+    assert plan["plan_id"] == evaluated.replay_plan_id
+    assert not refused_ids & {case["row_id"] for case in plan["cases"]}
 
 
 def test_the_output_folder_must_be_new_and_apart(evaluations, walk):

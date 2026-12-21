@@ -13,7 +13,7 @@ import pytest
 
 from fraud_detection import scoring
 from fraud_detection.evaluation import LARGEST_SCORE
-from fraud_detection.features import fit_feature_transform
+from fraud_detection.features import FEATURE_SETS, fit_feature_transform
 from fraud_detection.scoring import (
     NOT_SCORED,
     REPLAY_TOLERANCE,
@@ -36,17 +36,15 @@ from fraud_detection.splitting.partitions import PartitionData, evaluate_held_ou
 from fraud_detection.synthetic import FEATURE_COLUMNS, make_transactions
 
 TRAIN = make_transactions(600, fraud_count=60, seed=3)
-TRANSFORM = fit_feature_transform(
-    "log_amount",
-    PartitionData(
-        role="train",
-        split_id="ab" * 32,
-        row_ids=np.arange(len(TRAIN)),
-        features=np.array([[row[c] for c in FEATURE_COLUMNS] for row in TRAIN], dtype=np.float64),
-        labels=np.array([row["Class"] for row in TRAIN], dtype=np.uint8),
-        _issued_by=partitions._ISSUE,
-    ),
+TRAIN_PARTITION = PartitionData(
+    role="train",
+    split_id="ab" * 32,
+    row_ids=np.arange(len(TRAIN)),
+    features=np.array([[row[c] for c in FEATURE_COLUMNS] for row in TRAIN], dtype=np.float64),
+    labels=np.array([row["Class"] for row in TRAIN], dtype=np.uint8),
+    _issued_by=partitions._ISSUE,
 )
+TRANSFORM = fit_feature_transform("log_amount", TRAIN_PARTITION)
 DELETE = object()
 MARK = 123.456
 
@@ -179,11 +177,31 @@ class Recorded:
 
 
 def unit_v5():
-    """TRANSFORM with V5's train mean 0 and scale 1, so a raw V5 is its standardized value."""
+    """TRANSFORM with V5's train mean 0 and scale 1, so a raw V5 is its standardized value.
+
+    V5's train range is so wide that only the 1000-deviation backstop can refuse a V5 (D-45).
+    """
     index = TRANSFORM.features.index("V5")
-    mean, scale = list(TRANSFORM.mean), list(TRANSFORM.scale)
-    mean[index], scale[index] = 0.0, 1.0
-    return dataclasses.replace(TRANSFORM, mean=tuple(mean), scale=tuple(scale))
+    mean, scale, distance = (
+        list(TRANSFORM.mean),
+        list(TRANSFORM.scale),
+        list(TRANSFORM.max_v_distance),
+    )
+    mean[index], scale[index], distance[index] = 0.0, 1.0, 1e300
+    return dataclasses.replace(
+        TRANSFORM, mean=tuple(mean), scale=tuple(scale), max_v_distance=tuple(distance)
+    )
+
+
+def outside(column):
+    """The reason a payment with column outside the train range is refused (D-123)."""
+    if column == "Amount":
+        return "Amount is more than 2 times the largest train Amount"
+    return f"{column} is more than 5 times its largest train distance from the train mean"
+
+
+def beyond_1000(feature):
+    return f"{feature} is more than 1000 train standard deviations from the train mean"
 
 
 JUST_OVER_1000 = math.nextafter(1000.0, math.inf)
@@ -197,32 +215,77 @@ def test_a_feature_exactly_1000_train_deviations_out_is_scored(value):
     assert len(score.calls) == 1
 
 
-@pytest.mark.parametrize(
-    ("transform", "value"),
-    [
-        (unit_v5(), JUST_OVER_1000),
-        (unit_v5(), -JUST_OVER_1000),
-        (TRANSFORM, standardized_out("V5", 1001.0)),
-        (TRANSFORM, standardized_out("V5", -1001.0)),
-    ],
-)
-def test_a_feature_more_than_1000_train_deviations_out_is_refused_naming_it(transform, value):
+@pytest.mark.parametrize("value", [JUST_OVER_1000, -JUST_OVER_1000, 1001.0, -1001.0])
+def test_a_feature_more_than_1000_train_deviations_out_is_refused_naming_it(value):
     score = Recorded()
 
-    status, text = handle_request(make_model(score, transform=transform), body(V5=value))
+    status, text = handle_request(make_model(score, transform=unit_v5()), body(V5=value))
 
-    assert (status, json.loads(text)) == (
-        400,
-        {"error": "V5 is more than 1000 train standard deviations from the train mean"},
-    )
+    assert (status, json.loads(text)) == (400, {"error": beyond_1000("V5")})
     assert score.calls == []
 
 
 def test_a_feature_too_large_for_float32_once_standardized_is_refused():
-    assert answer(make_model(), body(V5=1e300)) == (
+    assert answer(make_model(transform=unit_v5()), body(V5=1e300)) == (
         400,
         {"error": "a standardized feature is too large for float32"},
     )
+
+
+@pytest.mark.parametrize("feature_set", FEATURE_SETS)
+def test_an_amount_far_past_the_train_range_is_refused_under_every_feature_set(feature_set):
+    score = Recorded()
+    model = make_model(score, transform=fit_feature_transform(feature_set, TRAIN_PARTITION))
+
+    assert answer(model, body(Amount=1e300)) == (400, {"error": outside("Amount")})
+    assert score.calls == []
+
+
+def test_an_amount_of_twice_the_largest_train_amount_is_scored_and_the_next_float_is_not():
+    largest = 2 * TRANSFORM.max_amount
+
+    assert answer(make_model(), body(Amount=largest))[0] == 200
+    assert answer(make_model(), body(Amount=math.nextafter(largest, math.inf))) == (
+        400,
+        {"error": outside("Amount")},
+    )
+
+
+@pytest.mark.parametrize("column", [f"V{i}" for i in range(1, 29)])
+def test_a_v_800_train_deviations_below_its_mean_is_refused_naming_it(column):
+    score = Recorded()
+
+    status, data = answer(make_model(score), body(**{column: standardized_out(column, -800.0)}))
+
+    assert (status, data) == (400, {"error": outside(column)})
+    assert score.calls == []
+
+
+def test_the_train_range_is_checked_before_the_1000_deviation_backstop_amount_first():
+    model = make_model()
+
+    assert answer(model, body(V5=standardized_out("V5", 1001.0))) == (
+        400,
+        {"error": outside("V5")},
+    )
+    assert answer(model, body(V1=standardized_out("V1", -800.0), Amount=1e300)) == (
+        400,
+        {"error": outside("Amount")},
+    )
+
+
+def test_time_has_no_train_range():
+    model = make_model(transform=fit_feature_transform("log_amount_daily_cycle", TRAIN_PARTITION))
+
+    assert answer(model, body(Time=1e300))[0] == 200
+
+
+def recorded_mlp():
+    from fraud_detection.models import build_model
+    from fraud_detection.training import predict_logits
+
+    network = build_model("mlp", TRANSFORM.n_features, dropout=0.0, seed=7)
+    return Recorded(lambda features: predict_logits(network, features))
 
 
 @pytest.mark.parametrize(
@@ -231,47 +294,60 @@ def test_a_feature_too_large_for_float32_once_standardized_is_refused():
     ids=["all plus", "all minus", "alternating", "half and half"],
 )
 def test_the_payments_from_issue_41_are_refused_before_the_network_sees_them(signs):
-    from fraud_detection.models import build_model
-    from fraud_detection.training import predict_logits
-
-    network = build_model("mlp", TRANSFORM.n_features, dropout=0.0, seed=7)
-    score = Recorded(lambda features: predict_logits(network, features))
+    score = recorded_mlp()
     model = make_model(score)
     extreme = {f"V{i}": sign * 3.4e38 for i, sign in enumerate(signs, start=1)}
 
-    assert answer(model, body(**extreme)) == (
-        400,
-        {"error": "V1 is more than 1000 train standard deviations from the train mean"},
-    )
+    assert answer(model, body(**extreme)) == (400, {"error": outside("V1")})
     assert score.calls == []
     assert answer(model, body())[0] == 200
     assert len(score.calls) == 1
 
 
-def test_a_batch_with_a_row_beyond_the_bound_is_refused_naming_the_feature_and_rows():
+@pytest.mark.parametrize(
+    "signs", [[-1] * 28, [1, -1] * 14], ids=["all at -800", "alternating at 800"]
+)
+def test_the_payments_from_issue_109_are_refused_before_the_network_sees_them(signs):
+    score = recorded_mlp()
+    extreme = {
+        f"V{i}": standardized_out(f"V{i}", sign * 800.0) for i, sign in enumerate(signs, start=1)
+    }
+
+    assert answer(make_model(score), body(**extreme)) == (400, {"error": outside("V1")})
+    assert score.calls == []
+
+
+def test_a_batch_scores_each_refused_row_as_the_largest_score_unseen_by_the_model():
+    score = Recorded()
+    model = make_model(score, transform=unit_v5())
     raw = np.array([[TRAIN[i][c] for c in FEATURE_COLUMNS] for i in range(5)])
-    raw[3, FEATURE_COLUMNS.index("V9")] = standardized_out("V9", 1001.0)
+    raw[1, FEATURE_COLUMNS.index("V5")] = 2000.0
+    raw[2, FEATURE_COLUMNS.index("V9")] = standardized_out("V9", -800.0)
+    raw[4, FEATURE_COLUMNS.index("Amount")] = 1e300
 
-    with pytest.raises(PaymentRefused) as refused:
-        make_model().score_raw(raw)
+    scores = model.score_raw(raw)
 
-    assert str(refused.value) == (
-        "V9 is more than 1000 train standard deviations from the train mean in 1 of 5 rows"
-    )
+    reasons = (None, beyond_1000("V5"), outside("V9"), None, outside("Amount"))
+    assert len(score.calls) == 1
+    assert np.array_equal(score.calls[0], model.transform.apply(raw[[0, 3]]))
+    assert scores[[1, 2, 4]].tolist() == [LARGEST_SCORE] * 3
+    assert model.refused_rows(raw) == reasons
+    for row, reason, batch_score in zip(raw.tolist(), reasons, scores.tolist(), strict=True):
+        fields = dict(zip(FEATURE_COLUMNS, row, strict=True))
+        status, data = answer(model, json.dumps({"transaction_id": "t", **fields}))
+        if reason is None:
+            assert (status, data["score"]) == (200, batch_score)
+        else:
+            assert (status, data) == (400, {"error": reason})
 
 
-def test_a_batch_refusal_counts_rows_for_the_feature_it_names_and_all_refused_rows():
-    raw = np.array([[TRAIN[i][c] for c in FEATURE_COLUMNS] for i in range(5)])
-    raw[1, FEATURE_COLUMNS.index("V1")] = standardized_out("V1", 1001.0)
-    raw[3, FEATURE_COLUMNS.index("V2")] = standardized_out("V2", 1001.0)
+def test_a_batch_with_every_row_refused_never_calls_the_model():
+    score = Recorded()
+    raw = np.array([[TRAIN[i][c] for c in FEATURE_COLUMNS] for i in range(3)])
+    raw[:, FEATURE_COLUMNS.index("Amount")] = 1e300
 
-    with pytest.raises(PaymentRefused) as refused:
-        make_model().score_raw(raw)
-
-    assert str(refused.value) == (
-        "V1 is more than 1000 train standard deviations from the train mean in 1 of 5 rows; "
-        "2 rows have a feature that far out"
-    )
+    assert make_model(score).score_raw(raw).tolist() == [LARGEST_SCORE] * 3
+    assert score.calls == []
 
 
 def test_a_score_at_the_threshold_is_flagged_and_one_just_below_it_is_not():
@@ -430,11 +506,51 @@ def test_the_reference_scores_are_the_ones_the_held_out_evaluation_used(setup):
     test = reference.evaluation.test
     assert reference.evaluation.result.evaluation == direct.result.evaluation
     assert np.array_equal(reference.scores, setup.model().score_raw(test.features))
+    assert not reference.refused.any()
     assert not reference.scores.flags.writeable
+    assert not reference.refused.flags.writeable
     with pytest.raises(ValueError, match="WRITEABLE"):
         reference.scores.setflags(write=True)
     with pytest.raises(ValueError, match="issued only by evaluate_with_reference"):
-        ReferenceScores(reference.evaluation, reference.model, reference.scores)
+        ReferenceScores(reference.evaluation, reference.model, reference.scores, reference.refused)
+
+
+def narrowed(setup, refused):
+    """The setup's model, its train Amount range narrowed so it refuses that many test rows."""
+    test = partitions._read_partition(setup.frozen.manifest(), "test", setup.frozen.folders["test"])
+    amounts = np.sort(test.features[:, FEATURE_COLUMNS.index("Amount")])
+    transform = dataclasses.replace(setup.transform, max_amount=amounts[-refused - 1] / 2)
+    return setup.model(transform=transform)
+
+
+def test_test_rows_outside_the_train_range_are_counted_flagged_and_never_replayed(setup):
+    model = narrowed(setup, 50)
+
+    reference = setup.reference(model)
+
+    test, result = reference.evaluation.test, reference.evaluation.result
+    amounts = test.features[:, FEATURE_COLUMNS.index("Amount")]
+    assert np.array_equal(reference.refused, amounts > 2 * model.transform.max_amount)
+    assert reference.refused.sum() == 50
+    assert np.all(reference.scores[reference.refused] == LARGEST_SCORE)
+    fraud = int(test.labels[reference.refused].sum())
+    assert (result.refusals.rows, result.refusals.fraud, result.refusals.legitimate) == (
+        50,
+        fraud,
+        50 - fraud,
+    )
+    assert dict(result.refusals.reasons) == {outside("Amount"): 50}
+    plan = replay_plan(reference)
+    refused_ids = set(test.row_ids[reference.refused].tolist())
+    assert not refused_ids & {case.row_id for case in plan.cases}
+    assert compare_replay(plan, [handle_request(model, case.body) for case in plan.cases]).passed
+
+
+def test_a_replay_is_refused_when_the_model_scored_too_few_test_rows(setup):
+    reference = setup.reference(narrowed(setup, 301))
+
+    with pytest.raises(ReplayRefused, match="the model scored 99 test rows, fewer than 100"):
+        replay_plan(reference)
 
 
 def test_a_model_without_the_frozen_threshold_or_split_is_refused_before_test_is_read(setup):

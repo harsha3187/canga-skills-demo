@@ -477,6 +477,7 @@ def validation_summary(result: RunResult) -> dict[str, Any]:
         "true_positives": evaluation.true_positives,
         "false_positives": evaluation.false_positives,
         "average_precision": evaluation.average_precision,
+        "refused_rows": result.refusals.rows,
         "scoring_seconds": result.scoring_seconds,
     }
 

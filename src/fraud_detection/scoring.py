@@ -1,13 +1,17 @@
 """The payment scoring contract of Decision #12, and the replay that checks a deployed endpoint.
 
 A request is one JSON payment: a nonempty `transaction_id` and the 30 raw columns, `Time`, `V1` to
-`V28` and `Amount`, as numbers. Anything else is refused, `Class` included. The answer is the same
+`V28` and `Amount`, as numbers. Anything else is refused, `Class` included. So is a payment with an
+`Amount` or a V outside the train range its transform holds (D-123), or, behind that, a feature
+more than 1000 train standard deviations from the train mean (D-45). The answer is the same
 transaction ID, the model version, the model's risk score and a review flag, set when the score is
 at or above the frozen threshold. Nothing here authorizes a payment; a flag only asks for review.
 
 `handle_request` answers 200 with the score, 400 with a reason that never quotes the request, or 500
 when the model fails. Any answer other than 200 means the payment was not scored, and the caller
-sends it to review.
+sends it to review. Offline, `score_raw` gives a row the contract refuses the largest score, so it
+is flagged as the endpoint's caller would review it, and `refused_rows` says which rows and why, so
+the reports count them apart (D-124).
 
 After the final evaluation, `evaluate_with_reference` records the score of every test row, and
 `replay_plan` picks 100 of them, both classes and the 20 closest to the threshold. #28 sends them
@@ -30,7 +34,14 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from fraud_detection.evaluation import LARGEST_SCORE
-from fraud_detection.features import RAW_COLUMNS, FeatureTransform, _digest
+from fraud_detection.features import (
+    AMOUNT_MARGIN,
+    RAW_COLUMNS,
+    V_MARGIN,
+    FeatureTransform,
+    _digest,
+    raw_features,
+)
 from fraud_detection.selection import FinalistRanking, Scorer, _check_name, _check_text
 from fraud_detection.splitting.partitions import (
     HeldOutEvaluation,
@@ -45,6 +56,7 @@ from fraud_detection.splitting.replay import _order
 MAX_BODY_BYTES = 16_384
 MAX_ANSWER_BYTES = 65_536
 MAX_PLAN_BYTES = 4_194_304
+# A backstop behind the train range (D-123): a row inside it may still be refused here (D-45).
 # Train rows can't be more than about 412 standard deviations out, and real rows reach about 102.
 MAX_STANDARDIZED = 1_000.0
 REPLAY_SIZE = 100
@@ -273,27 +285,37 @@ class ScoringModel:
             raise TypeError("score_features must be callable")
 
     @staticmethod
-    def _standardize(apply: Callable[[], np.ndarray]) -> np.ndarray:
+    def _as_refusal(call: Callable[[], np.ndarray]) -> np.ndarray:
         try:
-            return apply()
+            return call()
         except ValueError as error:
             raise PaymentRefused(str(error)) from None
 
-    def _score_standardized(self, features: np.ndarray) -> np.ndarray:
-        rows = len(features)
+    def _screen(self, raw: ArrayLike) -> tuple[list[str | None], np.ndarray, np.ndarray]:
+        """Each raw row's refusal reason or None, then the rows to score and their features.
+
+        A row is refused when a value is outside the train range (D-123), else when a
+        standardized feature is more than `MAX_STANDARDIZED` from the train mean (D-45). A table
+        that isn't raw rows, or features too large for float32, refuse the whole call.
+        """
+        transform = self.transform
+        outside = self._as_refusal(lambda: transform.outside_train_range(raw))
+        reasons: list[str | None] = [_range_reason(int(column)) for column in outside]
+        kept = np.flatnonzero(outside < 0)
+        if not len(kept):
+            return reasons, kept, np.empty((0, transform.n_features))
+        features = self._as_refusal(lambda: transform.apply(np.asarray(raw)[kept]))
         beyond = np.abs(features) > MAX_STANDARDIZED
-        if beyond.any():
-            index = int(np.argmax(beyond.any(axis=0)))
-            message = (
-                f"{self.transform.features[index]} is more than 1000 train standard deviations "
-                "from the train mean"
+        far = beyond.any(axis=1)
+        for position, row in zip(kept[far].tolist(), beyond[far], strict=True):
+            reasons[position] = (
+                f"{transform.features[int(np.argmax(row))]} is more than 1000 train standard "
+                "deviations from the train mean"
             )
-            if rows > 1:
-                named, refused = int(beyond[:, index].sum()), int(beyond.any(axis=1).sum())
-                message += f" in {named} of {rows} rows"
-                if refused > named:
-                    message += f"; {refused} rows have a feature that far out"
-            raise PaymentRefused(message)
+        return reasons, kept[~far], features[~far]
+
+    def _score_features(self, features: np.ndarray) -> np.ndarray:
+        rows = len(features)
         try:
             scores = np.array(self.score_features(features), dtype=np.float64)
         except PaymentRefused:
@@ -305,23 +327,50 @@ class ScoringModel:
         return np.nan_to_num(scores, nan=LARGEST_SCORE, posinf=LARGEST_SCORE, neginf=LARGEST_SCORE)
 
     def score_raw(self, raw: ArrayLike) -> np.ndarray:
-        """Scores of raw rows in `RAW_COLUMNS` order, as the test evaluation takes them."""
-        return self._score_standardized(self._standardize(lambda: self.transform.apply(raw)))
+        """Scores of raw rows in `RAW_COLUMNS` order, as the test evaluation takes them.
+
+        A row the contract refuses, as `refused_rows` says, is never given to the model and
+        scores `LARGEST_SCORE`, so it is flagged for review at any threshold (D-124). The other
+        rows go to the model together. Each gets the score `score_payment` gives it alone, up to
+        the float rounding a batched model call can change; `replay_plan` checks that (D-46).
+        """
+        reasons, kept, features = self._screen(raw)
+        scores = np.full(len(reasons), LARGEST_SCORE)
+        if len(kept):
+            scores[kept] = self._score_features(features)
+        return scores
+
+    def refused_rows(self, raw: ArrayLike) -> tuple[str | None, ...]:
+        """Per raw row, the reason `score_payment` would refuse it alone, or None."""
+        return tuple(self._screen(raw)[0])
 
     def scorer(self) -> Scorer:
-        return Scorer(self.model_version, self.score_kind, self.score_raw)
+        return Scorer(self.model_version, self.score_kind, self.score_raw, self.refused_rows)
 
     def score_payment(self, body: str | bytes) -> ScoreResponse:
         """Score one JSON payment, or refuse it with `PaymentRefused`."""
         payment = parse_payment(body)
-        features = self._standardize(lambda: self.transform.apply_payloads([payment.fields()]))
-        score = float(self._score_standardized(features)[0])
+        raw = self._as_refusal(lambda: raw_features([payment.fields()]))
+        (reason,), _, features = self._screen(raw)
+        if reason is not None:
+            raise PaymentRefused(reason)
+        score = float(self._score_features(features)[0])
         return ScoreResponse(
             transaction_id=payment.transaction_id,
             model_version=self.model_version,
             score=score,
             review_flag=score >= self.threshold,
         )
+
+
+def _range_reason(column: int) -> str | None:
+    """Why a raw row is outside the train range, from `outside_train_range`'s column for it."""
+    if column < 0:
+        return None
+    name = RAW_COLUMNS[column]
+    if name == "Amount":
+        return f"Amount is more than {AMOUNT_MARGIN:g} times the largest train Amount"
+    return f"{name} is more than {V_MARGIN:g} times its largest train distance from the train mean"
 
 
 def handle_request(model: ScoringModel, body: object) -> tuple[int, str]:
@@ -350,11 +399,14 @@ class ReferenceScores:
     """The score of every test row, recorded during the one held-out evaluation.
 
     Only `evaluate_with_reference` issues them, so they are the scores that evaluation used.
+    `refused` marks the test rows the contract refused, which scored `LARGEST_SCORE` unseen by
+    the model; replay never picks them, as the endpoint answers them 400, not a score (D-124).
     """
 
     evaluation: HeldOutEvaluation
     model: ScoringModel
     scores: np.ndarray
+    refused: np.ndarray
     # Not stored, so dataclasses.replace cannot carry it over to an altered copy.
     _issued_by: InitVar[object] = None
 
@@ -368,8 +420,16 @@ class ReferenceScores:
         scores = np.array(self.scores, dtype=np.float64)
         if scores.shape != (self.evaluation.test.rows,):
             raise ValueError("need one recorded score per test row")
+        refused = np.asarray(self.refused)
+        if refused.dtype != np.bool_ or refused.shape != scores.shape:
+            raise ValueError("need one recorded refusal flag per test row")
+        if int(refused.sum()) != self.evaluation.result.refusals.rows:
+            raise ValueError("the refused rows must be the ones the evaluation counted")
+        if (scores[refused] != LARGEST_SCORE).any():
+            raise ValueError("a refused row must have the largest score")
         # Backed by immutable bytes, so the recorded scores can't be made writable and edited.
         object.__setattr__(self, "scores", np.frombuffer(scores.tobytes(), np.float64))
+        object.__setattr__(self, "refused", np.frombuffer(refused.tobytes(), np.bool_))
 
 
 def evaluate_with_reference(
@@ -378,7 +438,8 @@ def evaluate_with_reference(
     """Run `evaluate_held_out_test` with model, and record the score it gave each test row.
 
     The model must hold the winner's frozen threshold and a transform fitted on this split. Both
-    are checked before `test.csv` is read, and the test rows are scored once.
+    are checked before `test.csv` is read, and the test rows are scored once. The rows the model
+    refuses are recorded as well, from one call of `refused_rows`.
     """
     manifest = _check_manifest(manifest)
     if not isinstance(ranking, FinalistRanking):
@@ -390,6 +451,7 @@ def evaluate_with_reference(
     if model.transform.split_id != manifest.split_id:
         raise ReplayRefused("the model's feature transform was not fitted on this split")
     recorded: list[np.ndarray] = []
+    refusals: list[tuple[str | None, ...]] = []
 
     def score(raw: np.ndarray) -> np.ndarray:
         if recorded:
@@ -398,11 +460,18 @@ def evaluate_with_reference(
         recorded.append(scores.copy())
         return scores
 
-    scorer = Scorer(model.model_version, model.score_kind, score)
+    def refused(raw: np.ndarray) -> tuple[str | None, ...]:
+        if refusals:
+            raise ReplayRefused("the test rows' refusals are read only once")
+        refusals.append(model.refused_rows(raw))
+        return refusals[0]
+
+    scorer = Scorer(model.model_version, model.score_kind, score, refused)
     evaluation = evaluate_held_out_test(manifest, test_folder, ranking=ranking, scorer=scorer)
-    if len(recorded) != 1:
+    if len(recorded) != 1 or len(refusals) != 1:
         raise ReplayRefused("the test rows must be scored exactly once")
-    return ReferenceScores(evaluation, model, recorded[0], _issued_by=_ISSUE)
+    mask = np.array([reason is not None for reason in refusals[0]], dtype=bool)
+    return ReferenceScores(evaluation, model, recorded[0], mask, _issued_by=_ISSUE)
 
 
 @dataclass(frozen=True)
@@ -635,8 +704,9 @@ def replay_plan(
 ) -> ReplayPlan:
     """Pick size test rows to replay against the endpoint, and their recorded answers.
 
-    Every case is scored again, alone, through `score_payment`, and the plan is refused if any
-    answer's flag differs or its score differs by more than `REPLAY_TOLERANCE`.
+    Only rows the contract scored are picked, never one it refused (D-124). Every case is scored
+    again, alone, through `score_payment`, and the plan is refused if any answer's flag differs
+    or its score differs by more than `REPLAY_TOLERANCE`.
     """
     if not isinstance(reference, ReferenceScores):
         raise TypeError("replay_plan needs the ReferenceScores from evaluate_with_reference")
@@ -649,15 +719,24 @@ def replay_plan(
         raise ReplayRefused(f"the test partition has {test.rows} rows, fewer than {size}")
     if test.labels.all() or not test.labels.any():
         raise ReplayRefused("the test rows need both classes")
-    picks = _pick(
-        test.row_ids,
-        test.labels,
-        reference.scores,
-        model.threshold,
-        test.split_id,
-        size=size,
-        near=near,
-    )
+    scored = np.flatnonzero(~reference.refused)
+    if scored.size < size:
+        raise ReplayRefused(f"the model scored {scored.size} test rows, fewer than {size}")
+    labels = test.labels[scored]
+    if labels.all() or not labels.any():
+        raise ReplayRefused("the test rows the model scored need both classes")
+    picks = [
+        (int(scored[position]), near_threshold)
+        for position, near_threshold in _pick(
+            test.row_ids[scored],
+            labels,
+            reference.scores[scored],
+            model.threshold,
+            test.split_id,
+            size=size,
+            near=near,
+        )
+    ]
     cases = []
     for number, (position, near_threshold) in enumerate(picks):
         transaction_id = f"replay-{number:03d}"
@@ -683,7 +762,12 @@ def replay_plan(
         cases=tuple(cases),
     )
     for number, case in enumerate(plan.cases):
-        answer = model.score_payment(case.body)
+        try:
+            answer = model.score_payment(case.body)
+        except PaymentRefused:
+            raise ReplayRefused(
+                f"case {number} ({case.transaction_id}): scored alone, the model refuses it"
+            ) from None
         difference = abs(answer.score - case.expected.score)
         if answer.review_flag != case.expected.review_flag or not difference <= REPLAY_TOLERANCE:
             raise ReplayRefused(
