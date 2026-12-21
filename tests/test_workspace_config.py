@@ -580,7 +580,7 @@ def _cli_paths(private):
 # Until #99's job identities are built, every job can read test and the raw file (#99).
 ONE_IDENTITY_ITEM = (
     "every job runs as one identity that can read all of storage, test and the raw file included;"
-    " no job runs until #18 builds and checks #99's job identities"
+    " no job runs on real data until #18 builds and checks #99's job identities"
 )
 
 
@@ -612,7 +612,17 @@ def test_cli_validate_reports_pending_and_stop(tmp_path, capsys):
     assert "region: pending" in pending_out
     assert stop_code == 1
     assert "Nothing was substituted" in stop_out
-    for out in (pending_out, stop_out):
+
+
+def test_cli_validate_prints_the_storage_item_whatever_the_region(tmp_path, capsys):
+    pending = _cli_paths(_private(tmp_path / "pending"))
+    stop = _cli_paths(_private(tmp_path / "stop", _check("eastus2", size_supported=False)))
+    chosen = _cli_paths(_private(tmp_path / "chosen", _check("eastus2")))
+
+    outputs = [_run(capsys, "validate", *paths)[1] for paths in (pending, stop, chosen)]
+
+    assert "region: eastus2" in outputs[2]
+    for out in outputs:
         assert f"open item: {ONE_IDENTITY_ITEM}" in out
 
 

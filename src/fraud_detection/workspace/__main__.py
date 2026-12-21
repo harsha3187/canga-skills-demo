@@ -48,7 +48,7 @@ AUDIT_ITEM = "endpoint access beyond the approved callers is unchecked until #28
 # Printed until #99's job identities and storage layout are built; the build removes it.
 STORAGE_ITEM = (
     "every job runs as one identity that can read all of storage, test and the raw file included;"
-    " no job runs until #18 builds and checks #99's job identities"
+    " no job runs on real data until #18 builds and checks #99's job identities"
 )
 
 
