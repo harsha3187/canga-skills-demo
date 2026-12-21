@@ -2,8 +2,8 @@
 
 `load_manifest` trusts a manifest only when its recomputed ID is the pinned `FROZEN_SPLIT_ID`, and
 then checks the split's own guardrails again: the method this code writes, no review reasons or
-problems, every cross-partition count 0, and the share and fraud-row limits. Each partition file is
-then checked against the SHA-256 and size that manifest gives it before any row is returned.
+problems, every checked cross-partition count 0, and the share and fraud-row limits. Each partition
+file is then checked against the SHA-256 and size that manifest gives it before any row is returned.
 `read_training_partitions` reads train and validation and refuses any folder that holds `test.csv`.
 Test rows are read only inside `evaluate_held_out_test`, after the ranking and scorer are checked,
 and scored once through `selection.evaluate_winner_on_test`. Only these two make a `PartitionData`,
@@ -40,6 +40,8 @@ from fraud_detection.selection import (
     evaluate_winner_on_test,
 )
 from fraud_detection.splitting.split import (
+    CROSS_PARTITION_CHECKS,
+    CROSS_PARTITION_REPORTS,
     FROZEN_SPLIT_ID,
     MANIFEST_FORMAT,
     MANIFEST_NAME,
@@ -58,10 +60,6 @@ _TIME = PARTITION_COLUMNS.index("Time") - 1
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _ROW_ID = re.compile(r"0|[1-9][0-9]{0,18}")
 _INT64_MAX = 2**63 - 1
-# The counts `split._cross_partition` writes. A frozen split has exactly these, each 0.
-_CROSS_PARTITION_COUNTS = frozenset(
-    {"shared_times", "duplicate_groups", "conflicting_label_groups"}
-)
 # Only this module holds it, so only load_manifest, the split reader (`_read_partition`) and
 # evaluate_held_out_test issue their results.
 _ISSUE = object()
@@ -199,12 +197,18 @@ def _check_guardrails(
     ):
         raise SplitRefused(f"{MANIFEST_NAME}: it lists review reasons or problems")
     cross = manifest.get("cross_partition")
+    # A frozen split has exactly the counts `split._cross_partition` writes: each checked one 0,
+    # and each reported one any count.
     if (
         not isinstance(cross, dict)
-        or set(cross) != _CROSS_PARTITION_COUNTS
-        or not all(_is_zero(count) for count in cross.values())
+        or set(cross) != {*CROSS_PARTITION_CHECKS, *CROSS_PARTITION_REPORTS}
+        or not all(_is_zero(cross[key]) for key in CROSS_PARTITION_CHECKS)
+        or not all(_is_count(cross[key]) for key in CROSS_PARTITION_REPORTS)
     ):
-        raise SplitRefused(f"{MANIFEST_NAME}: cross_partition must hold its three counts, all 0")
+        raise SplitRefused(
+            f"{MANIFEST_NAME}: cross_partition must hold its four counts, its three checked"
+            " counts 0"
+        )
     counts = {}
     for role, entry in entries.items():
         legitimate = manifest["partitions"][role].get("legitimate_rows")
@@ -226,11 +230,11 @@ def load_manifest(folder: Path, *, split_id: str | None = FROZEN_SPLIT_ID) -> Sp
 
     The default is the ID pinned in code; while none is pinned, a call without split_id refuses
     every manifest. A manifest with the right ID is still refused unless it keeps the split's
-    guardrails: the method this code writes, no review reasons or problems, every cross-partition
-    count 0, consistent counts, each share within its limit, fraud in train and enough of it in
-    validation and test, and legitimate rows in every partition. This catches a split made under
-    other rules or by other code; it does not vouch for a forged one, so callers still pass the
-    pinned ID.
+    guardrails: the method this code writes, no review reasons or problems, every checked
+    cross-partition count 0, consistent counts, each share within its limit, fraud in train and
+    enough of it in validation and test, and legitimate rows in every partition. This catches a
+    split made under other rules or by other code; it does not vouch for a forged one, so callers
+    still pass the pinned ID.
     """
     if split_id is None:
         raise SplitRefused(

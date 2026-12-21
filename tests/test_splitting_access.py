@@ -151,7 +151,7 @@ def with_counts(**changes):
 
 REVIEW = "it lists review reasons or problems"
 METHOD = "its method is not the one this code writes"
-CROSS = "cross_partition must hold its three counts, all 0"
+CROSS = "cross_partition must hold its four counts, its three checked counts 0"
 GUARDRAILS = "breaks the split's guardrails: "
 
 
@@ -199,9 +199,19 @@ GUARDRAILS = "breaks the split's guardrails: "
         ),
         pytest.param(lambda m: m.update(cross_partition={}), CROSS, id="no cross counts"),
         pytest.param(
-            lambda m: m["cross_partition"].update(same_inputs_other_time_groups=0),
+            lambda m: m["cross_partition"].update(other_groups=0),
             CROSS,
             id="an extra cross count 0",
+        ),
+        pytest.param(
+            lambda m: m["cross_partition"].pop("same_inputs_other_time_groups"),
+            CROSS,
+            id="no reported cross count",
+        ),
+        pytest.param(
+            lambda m: m["cross_partition"].update(same_inputs_other_time_groups=-1),
+            CROSS,
+            id="a reported cross count -1",
         ),
         pytest.param(
             lambda m: m["source"].update(rows=2000.0),

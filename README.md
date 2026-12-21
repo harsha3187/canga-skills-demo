@@ -788,6 +788,11 @@ How it cuts:
   the 31 source columns with their text unchanged.
 - Duplicate rows are kept and counted. Identical inputs with different labels are kept too, counted for each
   partition, and listed as warnings. The manifest names their row IDs for train and validation, never for test.
+- Rows with the same V1 to V28 and `Amount` at different `Time` values are kept and only counted, whatever their
+  labels (#62). Two of the feature sets drop raw `Time`, so for them such rows are the same input. For example,
+  if row 1,204 in train and row 281,377 in test differ only in `Time`, the split still freezes, and the manifest
+  counts one such group across partitions and adds a warning. These counts never pause or fail the split, and
+  never name a row.
 
 The split pauses for review when any of these is true. Its status is then `needs_review`, it exits with 1, and no
 partition is published:
@@ -813,9 +818,12 @@ first, so an old manifest never outlives the run.
 - `source`: the asset name and version, and the source file's SHA-256, size and counts;
 - `cuts`: the first `Time` of validation and the first `Time` of test;
 - `partitions`: for each partition, its rows, fraud and legitimate rows, prevalence, share, first and last
-  `Time`, duplicate and conflicting-label counts, `records_sha256` over its row IDs and labels, and its file's
-  SHA-256 and size;
-- `cross_partition`: `Time` values, duplicates and conflicting inputs found in two partitions. All are 0;
+  `Time`, duplicate and conflicting-label counts, `same_inputs_other_time_groups` (groups with the same V1 to V28
+  and `Amount` at more than one `Time`), `records_sha256` over its row IDs and labels, and its file's SHA-256 and
+  size;
+- `cross_partition`: `Time` values, duplicates and conflicting inputs found in two partitions, which are all 0,
+  and `same_inputs_other_time_groups`: groups with the same V1 to V28 and `Amount` found in two or more
+  partitions, at different times. That last count is only reported, and a non-zero value adds a warning;
 - `split_id`: the SHA-256 of the rest of the manifest.
 
 Two runs on the same file write the same bytes, so they give the same `split_id`. To see the command's options:
@@ -885,10 +893,12 @@ only inside the error line, `split: this split's ID <new> is not the pinned FROZ
    change if you can: until the new ID is pinned, every split run fails, and the changed reader may refuse the
    old split too.
 
-If the change adds a `cross_partition` count, the reader must accept it too. Add the count to
-`_CROSS_PARTITION_COUNTS` in `src/fraud_detection/splitting/partitions.py`, in the same change. `load_manifest`
-accepts exactly the counts in that set, so without it a re-pinned split still won't load: step 4 stops with
-`cross_partition must hold its three counts, all 0`.
+If the change adds a `cross_partition` count, add it in the same change to one of two lists in
+`src/fraud_detection/splitting/split.py`: `CROSS_PARTITION_CHECKS` when the split must fail unless it's 0, or
+`CROSS_PARTITION_REPORTS` when it's only reported. The split fails on any non-zero count that isn't in
+`CROSS_PARTITION_REPORTS`, and `load_manifest` accepts exactly the counts in the two lists. So a count left out of
+both stops a re-pinned split from loading: step 4 stops with
+`cross_partition must hold its four counts, its three checked counts 0`.
 
 ### Reading the split, for training and evaluation
 
@@ -896,8 +906,8 @@ Read the split through `fraud_detection.splitting.partitions`, never by opening 
 
 - `load_manifest(folder)` trusts `manifest.json` only if its recomputed ID is `FROZEN_SPLIT_ID`. It then checks
   the split's guardrails again, so a manifest with the right ID is still refused if its `method` is not the one
-  this code writes, it lists review reasons or problems, a `cross_partition` count is missing or not 0, a
-  partition's counts don't add up, a share is more than 1 point from its target, train has no fraud,
+  this code writes, it lists review reasons or problems, a `cross_partition` count is missing, a checked one is
+  not 0, a partition's counts don't add up, a share is more than 1 point from its target, train has no fraud,
   validation or test has fewer than 50 fraud rows, or a partition has no legitimate rows. For example, a split
   frozen by code that needed only 1 fraud row is refused under its own ID for its `method`. Set the method back
   to 50 and load it under the new ID that gives, and it is refused for its 2 fraud rows in validation. Warnings

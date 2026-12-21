@@ -2,8 +2,10 @@
 
 Every row with the same `Time` lands in one partition, and the two cuts are placed as near
 60/20/20 by row count as those groups allow. Duplicated rows are kept and counted, and groups of
-identical inputs with different labels are reported. The partitions are published only when the
-split is frozen; otherwise only the manifest is written, saying why it needs review.
+identical inputs with different labels are reported. Rows whose inputs match apart from `Time` are
+kept too, and only counted, inside each partition and across partitions. The partitions are
+published only when the split is frozen; otherwise only the manifest is written, saying why it needs
+review.
 
 The file is checked as a private local copy against the pinned digest, so the bytes split are the
 bytes verified. Outputs from an earlier run are removed first, each output appears under its final
@@ -67,6 +69,11 @@ FROZEN_SPLIT_ID: str | None = None
 OUTPUT_CONFLICT = (
     "the four output folders must be different, none inside another, and none holding --data"
 )
+# The cross-partition counts that fail the split unless each is 0.
+CROSS_PARTITION_CHECKS = ("shared_times", "duplicate_groups", "conflicting_label_groups")
+# Cross-partition counts that are only reported, whatever their value (#62). Any other count fails
+# the split unless it is 0.
+CROSS_PARTITION_REPORTS = ("same_inputs_other_time_groups",)
 _TIME = COLUMNS.index("Time")
 
 
@@ -259,17 +266,23 @@ def _verified_local_copy(
 
 @dataclass(frozen=True)
 class _Rows:
-    """What the split needs from each data row, by row ID."""
+    """What the split needs from each data row, by row ID.
+
+    `inputs` keys every column but `Class`. `untimed_inputs` also leaves out `Time`, so it keys V1
+    to V28 and Amount: the inputs of the feature sets that drop raw `Time`.
+    """
 
     times: list[float]
     labels: bytes
     inputs: list[bytes]
+    untimed_inputs: list[bytes]
 
 
 def _read_rows(path: Path) -> _Rows:
     times: list[float] = []
     labels = bytearray()
     inputs: list[bytes] = []
+    untimed_inputs: list[bytes] = []
     with path.open(encoding="utf-8", newline="") as text:
         reader = csv.reader(text, strict=True)
         next(reader)
@@ -278,7 +291,8 @@ def _read_rows(path: Path) -> _Rows:
             times.append(values[_TIME])
             labels.append(int(row[-1]))
             inputs.append(_row_key(values))
-    return _Rows(times, bytes(labels), inputs)
+            untimed_inputs.append(_row_key(values[:_TIME] + values[_TIME + 1 :]))
+    return _Rows(times, bytes(labels), inputs, untimed_inputs)
 
 
 def _summarize(role: str, members: list[int], rows: _Rows, total: int) -> dict[str, Any]:
@@ -286,8 +300,10 @@ def _summarize(role: str, members: list[int], rows: _Rows, total: int) -> dict[s
     fraud = labels.count(1)
     copies = Counter(rows.inputs[i] + bytes([rows.labels[i]]) for i in members)
     labels_by_input: dict[bytes, set[int]] = {}
+    times_by_untimed_input: dict[bytes, set[float]] = {}
     for i in members:
         labels_by_input.setdefault(rows.inputs[i], set()).add(rows.labels[i])
+        times_by_untimed_input.setdefault(rows.untimed_inputs[i], set()).add(rows.times[i])
     conflicting = {key for key, seen in labels_by_input.items() if len(seen) > 1}
     conflicting_ids = [i for i in members if rows.inputs[i] in conflicting]
     times = [rows.times[i] for i in members]
@@ -304,6 +320,10 @@ def _summarize(role: str, members: list[int], rows: _Rows, total: int) -> dict[s
         "duplicate_groups": sum(1 for count in copies.values() if count > 1),
         "conflicting_label_groups": len(conflicting),
         "conflicting_label_rows": len(conflicting_ids),
+        # Groups with the same V1 to V28 and Amount, whatever their label, at more than one Time.
+        "same_inputs_other_time_groups": sum(
+            1 for seen in times_by_untimed_input.values() if len(seen) > 1
+        ),
         # Every consumer reads the manifest, so held-out rows are never named in it.
         "conflicting_row_ids": None if role == "test" else conflicting_ids[:MAX_LISTED_ROW_IDS],
         "records_sha256": records_sha256(members, labels),
@@ -314,17 +334,24 @@ def _summarize(role: str, members: list[int], rows: _Rows, total: int) -> dict[s
 
 
 def _cross_partition(role_of: bytes, rows: _Rows) -> dict[str, int]:
-    """Count times and identical inputs found in more than one partition. All should be 0."""
+    """Count times and inputs found in more than one partition.
+
+    Each count in CROSS_PARTITION_CHECKS should be 0. `same_inputs_other_time_groups` counts groups
+    with the same V1 to V28 and Amount, whatever their label, in two or more partitions. A `Time`
+    group is never split, so their rows are at different times. It is only reported.
+    """
     roles_by_time: dict[float, set[int]] = {}
     roles_by_copy: dict[bytes, set[int]] = {}
     roles_by_input: dict[bytes, set[int]] = {}
     labels_by_input: dict[bytes, set[int]] = {}
+    roles_by_untimed_input: dict[bytes, set[int]] = {}
     for i, role in enumerate(role_of):
         key = rows.inputs[i]
         roles_by_time.setdefault(rows.times[i], set()).add(role)
         roles_by_copy.setdefault(key + bytes([rows.labels[i]]), set()).add(role)
         roles_by_input.setdefault(key, set()).add(role)
         labels_by_input.setdefault(key, set()).add(rows.labels[i])
+        roles_by_untimed_input.setdefault(rows.untimed_inputs[i], set()).add(role)
     return {
         "shared_times": sum(1 for roles in roles_by_time.values() if len(roles) > 1),
         "duplicate_groups": sum(1 for roles in roles_by_copy.values() if len(roles) > 1),
@@ -332,6 +359,9 @@ def _cross_partition(role_of: bytes, rows: _Rows) -> dict[str, int]:
             1
             for key, roles in roles_by_input.items()
             if len(roles) > 1 and len(labels_by_input[key]) > 1
+        ),
+        "same_inputs_other_time_groups": sum(
+            1 for roles in roles_by_untimed_input.values() if len(roles) > 1
         ),
     }
 
@@ -474,7 +504,7 @@ def split_dataset(
             total = len(role_of)
             partitions = {role: _summarize(role, members[role], rows, total) for role in ROLES}
             cross = _cross_partition(role_of, rows)
-            if any(cross.values()):
+            if any(count for key, count in cross.items() if key not in CROSS_PARTITION_REPORTS):
                 problems.append("split: a time or an identical input is in two partitions")
             review = _review_reasons(partitions, total)
             for role in ROLES:
@@ -484,6 +514,11 @@ def split_dataset(
                         f" ({partitions[role]['conflicting_label_rows']} rows); kept, flagged for"
                         " review"
                     )
+            if groups := cross["same_inputs_other_time_groups"]:
+                warnings.append(
+                    f"cross_partition: {groups} groups of rows with the same V1 to V28 and Amount"
+                    " at different times are in two or more partitions; kept, reported only"
+                )
 
         hidden = validation.problem_count - len(validation.problems) if validation else 0
         status = "failed" if problems or hidden else "needs_review" if review else "frozen"
