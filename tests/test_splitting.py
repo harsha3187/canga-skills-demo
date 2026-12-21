@@ -266,11 +266,14 @@ def test_duplicates_and_conflicting_labels_are_kept_and_counted_and_test_rows_ar
 def test_rows_that_differ_only_in_time_are_counted_and_only_reported(make_split, capsys):
     # Train is Time 0 to 599, validation 600 to 799 and test 800 to 999.
     rows = one_per_second((60, 50, 50))
-    # Same V1 to V28 and Amount at other Times. One group is in all three partitions, with a signed
-    # zero in test, and one is in train and validation with another label: 2 groups, not 4 pairs.
+    # Same V1 to V28 and Amount at other Times. One group is in all three partitions, one is only in
+    # train and test, and one is in train and validation with another label: 3 groups, not 5 pairs.
+    # Each test row has -0.0 where its train row has 0.0, and still matches.
     rows[100]["V1"] = 0.0
     rows[650] = dict(rows[100], Time=650.0)
     rows[950] = dict(rows[100], Time=950.0, V1=-0.0)
+    rows[150]["V1"] = 0.0
+    rows[960] = dict(rows[150], Time=960.0, V1=-0.0)
     rows[700] = dict(rows[10], Time=700.0, Class=0)
     # Inside train: a pair at two Times, and an exact copy, Time too, with a third row at another
     # Time. The exact copy is counted the old way as well.
@@ -292,10 +295,10 @@ def test_rows_that_differ_only_in_time_are_counted_and_only_reported(make_split,
         "shared_times": 0,
         "duplicate_groups": 0,
         "conflicting_label_groups": 0,
-        "same_inputs_other_time_groups": 2,
+        "same_inputs_other_time_groups": 3,
     }
     warning = (
-        "cross_partition: 2 groups of rows with the same V1 to V28 and Amount at different times"
+        "cross_partition: 3 groups of rows with the same V1 to V28 and Amount at different times"
         " are in two or more partitions; kept, reported only"
     )
     assert manifest["warnings"] == [warning]
