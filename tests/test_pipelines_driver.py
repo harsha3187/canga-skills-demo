@@ -555,6 +555,40 @@ def test_register_model_keeps_one_version_per_winner(capsys, tmp_path):
         register_model(jobs, TAGS, tmp_path)
 
 
+@pytest.mark.parametrize("other_first", [True, False], ids=["before-this-create", "after-it"])
+def test_two_commands_registering_one_winner_at_once_stop_and_name_both_versions(
+    owner, monkeypatch, capsys, other_first
+):
+    """Another `run publish` lists no version too, and its create lands next to this one's."""
+    monkeypatch.setattr(driver, "model_tags", lambda folder, lineage: dict(TAGS))
+    jobs = FakeJobs(training=[COMPLETED], evaluation=["Failed"])
+    _stored_output(jobs, PUBLICATIONS[0])
+    create = jobs.register_model
+
+    def create_beside_the_other_command(name, path, tags, description):
+        if other_first:
+            jobs.model_versions.append(("1", dict(tags)))
+        version = create(name, path, tags, description)
+        if not other_first:
+            jobs.model_versions.append(("2", dict(tags)))
+        return version
+
+    jobs.register_model = create_beside_the_other_command
+    both = "has more than one version for this winner: 1 and 2; ask the owner which one to keep,"
+    with pytest.raises(DriverRefused, match=both):
+        driver.publish(jobs, owner.target, owner.owner)
+    created = "2" if other_first else "1"
+    assert f"model {MODEL_NAME} version {created}: created" in capsys.readouterr().out
+    with pytest.raises(DriverRefused, match=both):
+        driver.publish(jobs, owner.target, owner.owner)
+    assert len(jobs.registered) == 1, "a later command neither creates a third nor picks one"
+    # The owner keeps version 1 and archives version 2, which the workspace then stops listing.
+    jobs.model_versions = [entry for entry in jobs.model_versions if entry[0] != "2"]
+    driver.publish(jobs, owner.target, owner.owner)
+    assert len(jobs.registered) == 1
+    assert f"model {MODEL_NAME} version 1: reused" in capsys.readouterr().out
+
+
 def _git(repo, *args):
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],

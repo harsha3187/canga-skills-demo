@@ -1017,6 +1017,27 @@ when it starts; see [Serve it from Azure ML, for #28](#serve-it-from-azure-ml-fo
 Running `run evaluate` or `run publish` again reuses that version. A version for the same winner with other tags
 is refused.
 
+Listing the versions and creating one are two steps, so two commands at once can each find no version and each
+create one. For example, the owner starts `run publish`, then starts it again in a second terminal before the
+first one finishes. So after it creates a version, the driver lists the versions again. If this winner now has
+more than one, it stops and names them all, for example:
+
+```text
+model fraud-detection version 2: created
+error: fraud-detection has more than one version for this winner: 1 and 2; ask the owner which one to keep, archive the others, then run again
+```
+
+Every later `run evaluate` and `run publish` stops the same way until the owner chooses, so no command picks a
+version for them. The owner keeps one and archives the others. This example archives version 2, with
+`SUBSCRIPTION_ID`, `RESOURCE_GROUP` and `WORKSPACE_NAME` set from `target.json` as in
+[Applying the files](#applying-the-files-for-18):
+
+```sh
+az ml model archive --name fraud-detection --version 2 --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+```
+
+The driver doesn't list archived versions, so running the command again reuses the one that's left.
+
 ### When the ingest job fails
 
 The ingest job uses KaggleHub without a sign-in. If Kaggle starts asking for one, the job fails and its report

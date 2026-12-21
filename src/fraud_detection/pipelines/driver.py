@@ -725,10 +725,18 @@ def model_tags(folder: Path, lineage: Lineage) -> dict[str, str]:
 
 
 def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
-    """Upload the checked bundle as a new version of `fraud-detection`, once per winner."""
-    for version, existing in jobs.models(MODEL_NAME):
-        if existing.get("fingerprint") != tags["fingerprint"]:
-            continue
+    """Upload the checked bundle as a new version of `fraud-detection`, once per winner.
+
+    Listing the versions and creating one are two calls, so two commands at once, for example
+    `run publish` in two terminals, can each find none and each create one (#113). So the driver
+    lists again after it creates. If this winner then has more than one version, it stops and names
+    them all, and every later command does too, until the owner archives all but one.
+    """
+    found = _winner_versions(jobs, tags)
+    if len(found) > 1:
+        raise _several_versions(found)
+    if found:
+        ((version, existing),) = found.items()
         if any(existing.get(key) != value for key, value in tags.items()):
             raise DriverRefused(
                 f"{MODEL_NAME} has a version for this winner with other tags; ask the owner"
@@ -742,4 +750,25 @@ def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
     )
     version = jobs.register_model(MODEL_NAME, bundle, dict(tags), description)
     print(f"model {MODEL_NAME} version {version}: created")
+    versions = {*_winner_versions(jobs, tags), version}
+    if len(versions) > 1:
+        raise _several_versions(versions)
     return version
+
+
+def _winner_versions(jobs: Jobs, tags: Mapping[str, str]) -> dict[str, dict[str, str]]:
+    """The listed versions of `fraud-detection` with this winner's fingerprint, and their tags."""
+    return {
+        version: existing
+        for version, existing in jobs.models(MODEL_NAME)
+        if existing.get("fingerprint") == tags["fingerprint"]
+    }
+
+
+def _several_versions(versions: Iterable[str]) -> DriverRefused:
+    # Shorter first, so numbered versions read in order: 2 before 10.
+    named = sorted(versions, key=lambda version: (len(version), version))
+    return DriverRefused(
+        f"{MODEL_NAME} has more than one version for this winner: {', '.join(named[:-1])} and"
+        f" {named[-1]}; ask the owner which one to keep, archive the others, then run again"
+    )
