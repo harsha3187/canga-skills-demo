@@ -39,7 +39,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from fraud_detection.ingestion.ingest import REPORT_NAME
 from fraud_detection.ingestion.registration import (
@@ -151,6 +151,9 @@ class Cluster:
     idle_time_before_scale_down: int
 
 
+ModelView = Literal["active", "all", "archived"]
+
+
 class Jobs(Protocol):
     """What the driver needs from the workspace. `AzureMLJobs` is the real one."""
 
@@ -164,8 +167,8 @@ class Jobs(Protocol):
 
     def cluster(self, name: str) -> Cluster: ...
 
-    def models(self, name: str, archived: bool = False) -> list[tuple[str, dict[str, str]]]:
-        """Each version of the model and its tags; `archived=True` lists archived ones too."""
+    def models(self, name: str, view: ModelView = "active") -> list[tuple[str, dict[str, str]]]:
+        """The model's active, archived or all versions, each with its tags."""
         ...
 
     def register_model(
@@ -239,15 +242,19 @@ class AzureMLJobs:
             idle_time_before_scale_down=int(compute.idle_time_before_scale_down),
         )
 
-    def models(self, name: str, archived: bool = False) -> list[tuple[str, dict[str, str]]]:
+    def models(self, name: str, view: ModelView = "active") -> list[tuple[str, dict[str, str]]]:
         from azure.ai.ml.constants import ListViewType
         from azure.core.exceptions import ResourceNotFoundError
 
-        view = ListViewType.ALL if archived else ListViewType.ACTIVE_ONLY
+        list_view_type = {
+            "active": ListViewType.ACTIVE_ONLY,
+            "all": ListViewType.ALL,
+            "archived": ListViewType.ARCHIVED_ONLY,
+        }[view]
         try:
             return [
                 (str(model.version), {**(model.tags or {})})
-                for model in self._client.models.list(name=name, list_view_type=view)
+                for model in self._client.models.list(name=name, list_view_type=list_view_type)
             ]
         except ResourceNotFoundError:
             return []
@@ -742,13 +749,27 @@ def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
     stops and names them all. Every later command does too, until the owner archives all but one.
     Azure ML numbers versions in order, so if it gives this command version 3 after the first list
     showed version 1, version 2 is another command's. If version 2 isn't listed yet, the driver
-    stops and names it too, rather than trust a list that is late.
+    stops and names it too, rather than trust a list that is late. It leaves out a version for this
+    winner only once Azure ML lists it as archived. A failed create gives no version number to
+    check, so after one the driver asks the user to wait and run again.
     """
     # Listed first, so a version created after this list has a higher number than any it shows.
-    before = {version for version, _ in jobs.models(MODEL_NAME, archived=True)}
+    listed = jobs.models(MODEL_NAME, view="all")
+    before = {version for version, _ in listed}
     found = _winner_versions(jobs.models(MODEL_NAME), tags)
     if len(found) > 1:
         raise _several_versions(found)
+    # The checks after the create skip this winner's versions in the first list, so each must be
+    # the active one, which is reused, or archived. The active list can be late too.
+    hidden = _winner_versions(listed, tags).keys() - found.keys()
+    if hidden:
+        hidden -= {version for version, _ in jobs.models(MODEL_NAME, view="archived")}
+    if hidden:
+        one = len(hidden) == 1
+        raise DriverRefused(
+            f"{MODEL_NAME} lists {'version' if one else 'versions'} {_named(hidden)} for this"
+            " winner, but not as active or archived yet; wait a minute, then run again"
+        )
     if found:
         ((version, existing),) = found.items()
         if any(existing.get(key) != value for key, value in tags.items()):
@@ -766,9 +787,10 @@ def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
         version = jobs.register_model(MODEL_NAME, bundle, dict(tags), description)
     except Exception as error:
         # Azure ML can store the version and then fail, for example while it marks the upload done,
-        # so a version another command created at the same time is named here too.
+        # so a version another command created at the same time is named here too. The failure
+        # gives no version number, so a version listed late can't be ruled out.
         try:
-            after = jobs.models(MODEL_NAME, archived=True)
+            after = jobs.models(MODEL_NAME, view="all")
         except Exception:
             raise AzureCallFailed(
                 f"registering {MODEL_NAME} failed ({type(error).__name__}), and listing its"
@@ -777,13 +799,17 @@ def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
         new = _winner_versions(after, tags).keys() - before
         if len(new) > 1:
             raise _several_versions(new) from None
-        raise
+        raise AzureCallFailed(
+            f"registering {MODEL_NAME} failed ({type(error).__name__}), but it may have stored a"
+            " version anyway, and Azure ML can list a version late, so wait a minute, then run"
+            " again to check that this winner has one version"
+        ) from None
     print(f"model {MODEL_NAME} version {version}: created")
-    after = jobs.models(MODEL_NAME, archived=True)
+    after = jobs.models(MODEL_NAME, view="all")
     versions = {*(_winner_versions(after, tags).keys() - before), version}
     if len(versions) > 1:
         raise _several_versions(versions)
-    unlisted = _unlisted(before, version, {listed for listed, _ in after})
+    unlisted = _unlisted(before, version, {number for number, _ in after})
     if unlisted:
         one = len(unlisted) == 1
         raise DriverRefused(

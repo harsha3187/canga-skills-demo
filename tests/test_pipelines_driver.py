@@ -52,8 +52,9 @@ class FakeJobs:
         self.node_statuses = {}
         self.outputs = {}
         self.model_versions = []
-        # Archived versions are listed only on request; unlisted ones are stored but listed late.
-        self.archived_models, self.unlisted_models = [], []
+        # Archived versions are listed only on request; unlisted ones are stored but listed late,
+        # and pending ones only in the list of every version so far.
+        self.archived_models, self.unlisted_models, self.pending_models = [], [], []
         compute = (settings or load_settings(SETTINGS)).compute
         self.live = Cluster(
             compute.size,
@@ -98,9 +99,14 @@ class FakeJobs:
     def cluster(self, name):
         return self.live
 
-    def models(self, name, archived=False):
+    def models(self, name, view="active"):
         assert name == MODEL_NAME
-        return list(self.model_versions) + (list(self.archived_models) if archived else [])
+        if view == "active":
+            return list(self.model_versions)
+        if view == "archived":
+            return list(self.archived_models)
+        assert view == "all"
+        return self.model_versions + self.archived_models + self.pending_models
 
     def register_model(self, name, path, tags, description):
         self.registered.append((name, path, tags))
@@ -108,7 +114,9 @@ class FakeJobs:
         self.uploads.append(
             {file.name: file.read_text(encoding="utf-8") for file in Path(path).glob("*")}
         )
-        stored = self.model_versions + self.archived_models + self.unlisted_models
+        stored = (
+            self.model_versions + self.archived_models + self.unlisted_models + self.pending_models
+        )
         version = str(max((int(number) for number, _ in stored), default=0) + 1)
         self.model_versions.append((version, dict(tags)))
         return version
@@ -595,21 +603,27 @@ def test_two_commands_registering_one_winner_at_once_stop_and_name_both_versions
 
 def test_a_create_that_fails_after_storing_its_version_still_names_both(tmp_path):
     jobs = FakeJobs()
-    stored = ["1"]
+    stored = ["2"]
 
     def store_then_fail(name, path, tags, description):
         jobs.model_versions.extend((version, dict(tags)) for version in stored)
         raise RuntimeError("Azure ML stored the version, then failed")
 
-    jobs.register_model = store_then_fail
-    with pytest.raises(RuntimeError, match="stored the version, then failed"):
+    # Another command's version 1 isn't listed yet, and this one's version 2 is.
+    jobs.register_model, jobs.unlisted_models = store_then_fail, [("1", dict(TAGS))]
+    maybe = (
+        r"^registering fraud-detection failed \(RuntimeError\), but it may have stored a version"
+        " anyway, and Azure ML can list a version late, so wait a minute, then run again to check"
+        " that this winner has one version$"
+    )
+    with pytest.raises(AzureCallFailed, match=maybe):
         register_model(jobs, TAGS, tmp_path)
-    # Another command's version 1, then this one's version 2.
-    jobs.model_versions, stored[:] = [], ["1", "2"]
+    # Another command's version 1, then this one's version 2, both listed.
+    jobs.model_versions, jobs.unlisted_models, stored[:] = [], [], ["1", "2"]
     with pytest.raises(DriverRefused, match="more than one version for this winner: 1 and 2;"):
         register_model(jobs, TAGS, tmp_path)
 
-    def fail_to_list(name, archived=False):
+    def fail_to_list(name, view="active"):
         raise ConnectionError("the network went down")
 
     def fail_then_fail_to_list(name, path, tags, description):
@@ -664,6 +678,30 @@ def test_numbers_below_an_archived_version_typed_in_by_hand_are_not_a_gap(tmp_pa
     jobs.model_versions = [("1", {**TAGS, "fingerprint": "9" * 64})]
     jobs.archived_models = [("20", {**TAGS, "fingerprint": "8" * 64})]
     assert register_model(jobs, TAGS, tmp_path) == "21"
+
+
+@pytest.mark.parametrize("later", ["active", "archived"])
+def test_a_version_listed_in_full_but_not_yet_as_active_or_archived_stops_the_driver(
+    tmp_path, later
+):
+    """Another command's version 1 for this winner is in the list of every version first."""
+    jobs = FakeJobs()
+    jobs.pending_models = [("1", dict(TAGS))]
+    late = (
+        "^fraud-detection lists version 1 for this winner, but not as active or archived yet;"
+        " wait a minute, then run again$"
+    )
+    with pytest.raises(DriverRefused, match=late):
+        register_model(jobs, TAGS, tmp_path)
+    assert jobs.registered == []
+    # A minute later Azure ML lists it as active, and it's reused, or as archived, and left out.
+    (jobs.model_versions if later == "active" else jobs.archived_models).extend(jobs.pending_models)
+    jobs.pending_models = []
+    assert register_model(jobs, TAGS, tmp_path) == ("1" if later == "active" else "2")
+    # An active version is not reused while another for this winner is listed only in full.
+    jobs.pending_models = [("3", dict(TAGS))]
+    with pytest.raises(DriverRefused, match="lists version 3 for this winner, but not as active"):
+        register_model(jobs, TAGS, tmp_path)
 
 
 def _git(repo, *args):
@@ -1006,7 +1044,9 @@ def sdk(monkeypatch):
         "azure.ai.ml": {"load_job": load_job},
         "azure.ai.ml.constants": {
             "AssetTypes": SimpleNamespace(CUSTOM_MODEL="custom_model"),
-            "ListViewType": SimpleNamespace(ACTIVE_ONLY="ActiveOnly", ALL="All"),
+            "ListViewType": SimpleNamespace(
+                ACTIVE_ONLY="ActiveOnly", ALL="All", ARCHIVED_ONLY="ArchivedOnly"
+            ),
         },
         "azure.ai.ml.entities": {"Model": Model},
         "azure.core": {},
@@ -1080,8 +1120,9 @@ def test_the_adapter_reads_jobs_and_treats_only_not_found_as_absent(sdk, tmp_pat
     )
     assert client.jobs.downloaded == [("fraud-test-x", "evaluation", str(tmp_path))]
     assert jobs.models(MODEL_NAME) == [("3", {"fingerprint": "1"})]
-    assert jobs.models(MODEL_NAME, archived=True) == [("3", {"fingerprint": "1"})]
-    assert client.models.views == ["ActiveOnly", "All"]
+    assert jobs.models(MODEL_NAME, view="all") == [("3", {"fingerprint": "1"})]
+    assert jobs.models(MODEL_NAME, view="archived") == [("3", {"fingerprint": "1"})]
+    assert client.models.views == ["ActiveOnly", "All", "ArchivedOnly"]
     assert AzureMLJobs(SimpleNamespace(models=FakeModelOps(missing=True)), None).models("m") == []
     assert jobs.register_model(MODEL_NAME, tmp_path / "bundle", {"a": "b"}, "words") == "4"
     model = client.models.created[0]

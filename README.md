@@ -1037,7 +1037,13 @@ az ml model archive --name fraud-detection --version 2 --subscription "$SUBSCRIP
 ```
 
 The driver leaves out archived versions when it looks for this winner's, so running the command again reuses the
-one that's left.
+one that's left. It leaves out a version only once Azure ML lists it as archived. Azure ML can show a new version
+in the list of every version before it shows it as active, so if the driver finds one for this winner in that list
+but not yet as active or archived, it stops rather than guess:
+
+```text
+error: fraud-detection lists version 2 for this winner, but not as active or archived yet; wait a minute, then run again
+```
 
 Azure ML numbers versions in order, so the driver also notices a version it can't see yet. Say the other command
 got version 1 and this one got version 2, but Azure ML doesn't list version 1 yet. This command can't tell whose
@@ -1052,9 +1058,18 @@ Running it again stops and names both versions if version 1 is this winner's too
 That needs Azure ML to list version 1 by then. If it still doesn't, the command reuses version 2 without checking
 version 1.
 
-If a create fails and listing the versions again fails too, the driver can't check, so it stops with
-`registering fraud-detection failed (HttpResponseError), and listing its versions again failed too, so run again
-to check that this winner has one version`. It names only the first error's type, here `HttpResponseError`.
+A failed create doesn't say which version number it got, so the driver can't look for a missing number below it.
+If listing the versions again shows more than one for this winner, it names them as above. Otherwise it stops,
+because Azure ML may have stored a version anyway, or may list another command's version late:
+
+```text
+error: registering fraud-detection failed (HttpResponseError), but it may have stored a version anyway, and Azure ML can list a version late, so wait a minute, then run again to check that this winner has one version; details are hidden
+```
+
+If listing the versions again fails too, it stops with `registering fraud-detection failed (HttpResponseError),
+and listing its versions again failed too, so run again to check that this winner has one version`. Both name only
+the first error's type, here `HttpResponseError`. As above, the run after either stop checks only what Azure ML
+lists by then.
 
 ### When the ingest job fails
 
