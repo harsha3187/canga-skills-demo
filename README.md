@@ -141,8 +141,11 @@ fewer per 10,000 transactions. On 2,000 rows that allows 2 false alarms, so a th
 thresholds catch the same fraud, the higher one wins, so no false alarm is spent for nothing. Rows that score
 the largest float64, such as an autoencoder row whose reconstruction error is NaN or infinite, are always
 flagged; if they alone break the target, the report says the target was missed. The test partition reuses that
-threshold without changing it. Each `log_*` function in `reporting.py` takes the tracker as an argument, so the
-job passes in the `mlflow` module and the tests pass in a fake. The package doesn't depend on MLflow.
+threshold without changing it. A row outside the train range (see [Score a payment](#score-a-payment)) never
+reaches the model: it scores the largest float64 too, so it's flagged, and each report counts it apart, in a
+`refusals` section and as `validation_refused_rows` or `test_refused_rows` in MLflow. Each `log_*` function in
+`reporting.py` takes the tracker as an argument, so the job passes in the `mlflow` module and the tests pass in
+a fake. The package doesn't depend on MLflow.
 
 Tests use synthetic rows from `fraud_detection.synthetic.make_transactions`, which have the same columns as the
 Kaggle dataset. Git ignores the real dataset, MLflow runs, trained models and Azure or Kaggle credentials, and
@@ -766,9 +769,17 @@ train_model(
 ```
 
 `save_transform` writes `feature_transform.json`, which holds the feature set, its columns, the means and
-scales, and the split ID and row count of the train rows it was fitted on. Two fits on the same rows write the
-same bytes, whatever the memory layout of the rows' array (C or Fortran order). `.gitignore` keeps the file out
-of Git, because its numbers come from the data.
+scales, the train range, and the split ID and row count of the train rows it was fitted on. Two fits on the same
+rows write the same bytes, whatever the memory layout of the rows' array (C or Fortran order). `.gitignore` keeps
+the file out of Git, because its numbers come from the data.
+
+The train range is the largest train `Amount`, and for each of `V1` to `V28` the largest distance of a train
+value from the train mean (D-123). `transform.outside_train_range(raw)` gives, for each raw row, the index in
+`RAW_COLUMNS` of the first value outside, `Amount` first and then `V1` to `V28`, or -1 when the row is inside.
+For example, if the largest train `Amount` is 25,000, an `Amount` of 50,000 is inside and 50,000.01 is outside.
+If `V1`'s train mean is 0 and its train values reach 40 from it, a `V1` between -200 and 200 is inside. `Time`
+has no bound. The file's format is 2; a format 1 file, saved before the train range existed, is refused, so fit
+the transform again.
 
 Its `transform_id` is a SHA-256 of all the other fields, written as compact JSON with sorted keys. It names the
 transform and catches accidental damage. It doesn't prove who made the file: anyone who edits the file can
@@ -1111,16 +1122,36 @@ and the 30 raw columns `Time`, `V1` to `V28` and `Amount`, as numbers. For examp
 | 500 | `{"error": "the payment was not scored"}` | The model failed. The details aren't sent or logged. |
 
 A payment is refused when it holds `Class`, an unknown, missing or repeated field, a value that isn't a finite
-number, or a `Time` or `Amount` below 0. It is also refused when a feature lands more than 1000 train standard
-deviations from the train mean, because the model never saw anything like it (D-45). Any answer other than 200
-means the payment was not scored, so the caller sends it to review (D-44). A score that isn't a number counts
-as the largest score, so it's flagged. A flag only asks for review; nothing here approves or blocks a payment.
+number, or a `Time` or `Amount` below 0. It is also refused when it lies outside the train range, because the
+model never saw anything like it (D-123, #71, #109):
+
+- `Amount` above 2 times the largest train `Amount`, with the answer
+  `Amount is more than 2 times the largest train Amount`;
+- any of `V1` to `V28` more than 5 times its largest train distance from the train mean, on either side, for
+  example `V3 is more than 5 times its largest train distance from the train mean`.
+
+`Amount` is checked first, then `V1` to `V28`, so a payment with both a huge `Amount` and a huge `V3` names
+`Amount`. As a backstop, a payment inside that range is still refused when a standardized feature lands more
+than 1000 train standard deviations from the train mean (D-45). Any answer other than 200 means the payment was
+not scored, so the caller sends it to review (D-44). A score that isn't a number counts as the largest score, so
+it's flagged. A flag only asks for review; nothing here approves or blocks a payment.
+
+A batch is screened row by row (D-124). `model.score_raw(raw)` gives each refused row the largest float64, so
+it's flagged, and sends the other rows to the model together. Each gets the score it would get alone, up to the
+float rounding a batched model call can change, which the replay plan below allows for. Whether a row is
+refused never depends on the batch. `model.refused_rows(raw)` gives each row's reason, or None. One refused row
+never stops the rest of the batch; only a table that isn't raw rows, or features too large for float32, refuse
+the whole call.
 
 For the final evaluation, call `evaluate_with_reference(manifest, test_folder, ranking=..., model=...)` in
 place of `evaluate_held_out_test`. It runs the one held-out test evaluation and records the score it gave each
-test row. Before it reads `test.csv`, it checks that the model holds the winner's frozen threshold and a
-transform fitted on this split. Then `replay_plan(reference)` picks 100 test rows to send to the endpoint
-(D-46):
+test row, and which rows it refused. Before it reads `test.csv`, it checks that the model holds the winner's
+frozen threshold and a transform fitted on this split. A refused test row counts as flagged, at the same frozen
+threshold, and the report counts it apart: `test_report.json` gets a `refusals` section with the rows, how many
+were fraud or legitimate and each reason, and MLflow gets `test_refused_rows`, `test_refused_fraud_rows` and
+`test_refused_legitimate_rows`. Validation does the same with `validation_`. Nothing is tuned on test: the
+bounds come from train only. Then `replay_plan(reference)` picks 100 of the test rows the model scored to send
+to the endpoint (D-46); a refused row is never picked:
 
 - both classes, about half fraud;
 - 20 near cases: the 10 rows just below the threshold and the 10 just above it, where there are enough. Rows
