@@ -589,6 +589,23 @@ def test_two_commands_registering_one_winner_at_once_stop_and_name_both_versions
     assert f"model {MODEL_NAME} version 1: reused" in capsys.readouterr().out
 
 
+def test_a_create_that_fails_after_storing_its_version_still_names_both(tmp_path):
+    jobs = FakeJobs()
+    stored = ["1"]
+
+    def store_then_fail(name, path, tags, description):
+        jobs.model_versions.extend((version, dict(tags)) for version in stored)
+        raise RuntimeError("Azure ML stored the version, then failed")
+
+    jobs.register_model = store_then_fail
+    with pytest.raises(RuntimeError, match="stored the version, then failed"):
+        register_model(jobs, TAGS, tmp_path)
+    # Another command's version 1, then this one's version 2.
+    jobs.model_versions, stored[:] = [], ["1", "2"]
+    with pytest.raises(DriverRefused, match="more than one version for this winner: 1 and 2;"):
+        register_model(jobs, TAGS, tmp_path)
+
+
 def _git(repo, *args):
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],

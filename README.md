@@ -1019,8 +1019,8 @@ is refused.
 
 Listing the versions and creating one are two steps, so two commands at once can each find no version and each
 create one. For example, the owner starts `run publish`, then starts it again in a second terminal before the
-first one finishes. So after it creates a version, the driver lists the versions again. If this winner now has
-more than one, it stops and names them all, for example:
+first one finishes. So after it creates a version, or fails part way through creating one, the driver lists the
+versions again. If this winner now has more than one, it stops and names them all, for example:
 
 ```text
 model fraud-detection version 2: created
@@ -1037,6 +1037,10 @@ az ml model archive --name fraud-detection --version 2 --subscription "$SUBSCRIP
 ```
 
 The driver doesn't list archived versions, so running the command again reuses the one that's left.
+
+This check needs Azure ML to list a version as soon as it's created. If it lists one late, both commands can
+print `created`, each with its own version number. So if you started two at once, run one of them again after
+both finish. It reuses the version, or stops and names them all.
 
 ### When the ingest job fails
 

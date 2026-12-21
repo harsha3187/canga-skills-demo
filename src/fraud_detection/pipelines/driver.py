@@ -729,8 +729,8 @@ def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
 
     Listing the versions and creating one are two calls, so two commands at once, for example
     `run publish` in two terminals, can each find none and each create one (#113). So the driver
-    lists again after it creates. If this winner then has more than one version, it stops and names
-    them all, and every later command does too, until the owner archives all but one.
+    lists again after it creates, or fails to. If this winner then has more than one version, it
+    stops and names them all. Every later command does too, until the owner archives all but one.
     """
     found = _winner_versions(jobs, tags)
     if len(found) > 1:
@@ -748,7 +748,15 @@ def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
         " Load it with fraud_detection.pipelines.evaluate.load_scoring_model(bundle, tags), where"
         " tags are this version's tags; it refuses a bundle that differs from them."
     )
-    version = jobs.register_model(MODEL_NAME, bundle, dict(tags), description)
+    try:
+        version = jobs.register_model(MODEL_NAME, bundle, dict(tags), description)
+    except Exception:
+        # Azure ML can store the version and then fail, for example while it marks the upload done,
+        # so a version another command created at the same time is named here too.
+        found = _winner_versions(jobs, tags)
+        if len(found) > 1:
+            raise _several_versions(found) from None
+        raise
     print(f"model {MODEL_NAME} version {version}: created")
     versions = {*_winner_versions(jobs, tags), version}
     if len(versions) > 1:
