@@ -133,8 +133,10 @@ def test_the_freeze_command_warns_when_no_finalist_met_the_validation_target(
     walk, tmp_path, monkeypatch, capsys, fake_mlflow, met
 ):
     frozen = record(walk.steps["freeze"], FROZEN_NAME)
+    winner = frozen["winner"]
+    # Every other seed differs from the winner's median run, so only the winner's row decides.
     for row in frozen["reports"]["freeze"]:
-        row["target_met"] = met
+        row["target_met"] = met if row["run_id"] == winner["run_id"] else not met
     monkeypatch.setattr(cli, "use_job_threads", lambda: None)
     monkeypatch.setattr(cli, "job_lineage", lambda *_: walk.lineage)
     monkeypatch.setattr(cli, "run_step", lambda *_, **__: frozen)
@@ -143,7 +145,6 @@ def test_the_freeze_command_warns_when_no_finalist_met_the_validation_target(
 
     assert cli.main(["select", "--step=freeze", *lineage, *folders], load=lambda: fake_mlflow) == 0
 
-    winner = frozen["winner"]
     warning = (
         "warning: no finalist met the validation target of 10 false alarms per 10,000 payments;"
         " the winner is the best of the misses"
