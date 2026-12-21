@@ -376,6 +376,141 @@ the checks' target and the fingerprint, so run the read-only checks, `validate`,
 approval again. If the group was left by an earlier attempt that failed, ask its owner before reusing or deleting
 it.
 
+### Job identities and storage access, for #18
+
+Today every job runs as the cluster's one identity, and that identity can read and write the whole storage
+account. So a training job's code could open `test.csv` or the raw `creditcard.csv`, even though its job file
+mounts neither. `validate` and `render` always print this as an open item:
+
+```text
+open item: every job runs as one identity that can read all of storage, test and the raw file included; no job runs until #18 builds and checks #99's job identities
+```
+
+No job runs in Azure, ingest included, until the layout below is built and passes every check in this section
+(D-121).
+
+**What the owner decided (#99).** One Azure ML workspace, a separate identity for each kind of job, and storage
+permissions that reach only what each job needs. Only preparation reads the raw file. Training and selection read
+train and validation, never the raw file or test. A separate evaluation identity reads test. Each job writes only
+its required outputs, and #73 protects the final records. Before training, #18 checks the permissions each
+identity really has, inherited ones included. Compute, cost and permissions are reviewed under #18. Nothing is
+provisioned.
+
+Everything else in this section is a proposal for that review, not an approval (D-122). The owner's review is
+pending under #18 (#56 item 11). The layout, the quota, publication's access and the cost can all change.
+
+**Identities and clusters.** A job can get a token for any identity attached to the cluster it runs on. For
+example, a training job on a cluster that also carries the evaluation identity can ask for that identity's token
+and read `test` with it. So each identity gets its own cluster. When storage takes identities only, Azure ML
+needs a user-assigned identity on the cluster for MLflow and model registration, so each cluster gets one
+user-assigned identity.
+
+| Identity | Jobs | Cluster | Nodes |
+|---|---|---|---|
+| preparation | ingest, split | a new preparation cluster | 0 to 1 `Standard_D8s_v3` |
+| training | the 34 runs and the 4 selection steps | `cpu-d8s-v3`, as today | 0 to 4 `Standard_D8s_v3` |
+| evaluation | evaluation, publication | a new evaluation cluster | 0 to 1 `Standard_D8s_v3` |
+
+All three use the one size Decision #9 approves. One node is enough for preparation and evaluation, because their
+jobs run one at a time, on one node each.
+
+**Containers and grants.** Azure's storage roles reach down to one container, not to one folder. So the project's
+folders move into containers grouped by who reads them. Each container is an Azure ML datastore that uses the
+job's identity, never a key. The names are examples.
+
+| Container | Holds | preparation | training | evaluation |
+|---|---|---|---|---|
+| `fraud-raw` | `ingest/<digest>/`: the checked `creditcard.csv` and its report | Contributor | none | none |
+| `fraud-split` | `manifest`, `train` and `validation` of each split | Contributor | Reader | Reader |
+| `fraud-test` | `test` of each split | Contributor | none | Reader |
+| `fraud-training` | each run's and selection step's outputs, and `frozen/<split ID>/` | none | Contributor | Reader |
+| `fraud-records` | `test-claims/`, `evaluation/` and `publication/` | none | none | Contributor |
+
+Contributor is `Storage Blob Data Contributor` and Reader is `Storage Blob Data Reader`, each on that one
+container. Today the training runs' and selection steps' outputs have no path, so they land in the default
+datastore. The build gives each one a path in `fraud-training`.
+
+**Azure ML's own containers.** The default datastore, `workspaceblobstore`, also holds every job's code, under
+`LocalUpload/`. All jobs run the same `src/` from the same commit, so the evaluation job reuses the copy that
+training's submission uploaded. So no job identity may write there. If training could, its code could change
+`evaluate.py` in that copy, and the evaluation job would then run it as the evaluation identity, with `test` in
+reach. MLflow is different: every job logs to it, so every job identity writes to its storage, and every job can
+read what is there. So no test row, and nothing built from test rows, goes to MLflow. Today the evaluation job logs
+only the test report and its precision-recall curve there. Both are totals, not rows, and they are logged after
+training has finished. #18 finds the exact containers and the smallest roles each identity needs in them with the
+probes below, and stops if a job identity needs write access where job code is kept.
+
+**Keys off.** A datastore that holds the account key or a SAS token uses it instead of the job's identity, so roles
+would change nothing. So:
+
+- the workspace's `system_datastores_auth_mode` is `identity`, set when it is created or later with
+  `az ml workspace update --system-datastores-auth-mode identity`;
+- shared key access is turned off on the storage account;
+- no datastore holds a key or a SAS token, Azure ML's own datastores included.
+
+**No other roles.** No job identity gets a role on the whole storage account, the workspace, a cluster, the
+resource group or anything above it. None may submit jobs, change a cluster or a datastore, or grant roles. For
+example, an identity that could submit a job to the evaluation cluster could read `test` through that job.
+
+**Publication's exception.** Publication runs as the evaluation identity. So it could read `test` and write claims,
+even though its job file mounts neither. The other choices are worse or cost more: the training identity can't
+read the claims, the preparation identity reads the raw file, and a fourth identity needs a fourth cluster. #18's
+review accepts this or asks for a fourth identity.
+
+**Where test data lives.** The test rows live in `fraud-test` only. The replay plan the evaluation job writes holds
+the features of held-out rows, so it lives in `fraud-records` only: in the claims folder, and in the evaluation
+and publication outputs. The registered model's bundle holds the test report, which is totals.
+
+**#73's part.** #73 protects final records with a write-once policy that lasts 30 days. Keeping final records in
+their own container lets it lock them without locking training's working files. #73 also covers three things this
+layout leaves open:
+
+- The evaluation job creates the claim with an exclusive create on a mounted folder, not in the storage service
+  itself. #73 makes it a create-if-absent in storage.
+- The registered model is a new copy that the driver uploads to Azure ML's own storage, so a lock on
+  `fraud-records` doesn't cover it. #73 names where those files live and protects them there.
+- A storage account can't be deleted while a write-once policy still holds a file in it. So deleting the
+  workspace after the demo waits up to 30 days after the last write. #54 decides the same for the raw file.
+
+**The checks before any job runs.** After the layout is built, and before any job runs, #18 checks all of these.
+It records pass or fail only, never an ID.
+
+1. Settings: shared key access is off on the storage account, the workspace's `system_datastores_auth_mode` is
+   `identity`, and `az ml datastore list` shows no key or SAS token on any datastore.
+2. Roles: for each identity, list every role assignment at the container, the storage account, the workspace, the
+   cluster, the resource group, the subscription, the management groups and the root (`/`). Include inherited
+   ones, ones held through a group, and eligible (PIM) ones that someone could turn on later. The list must match
+   the table above exactly.
+3. Probes: with synthetic files only, one short job on each cluster tries every read and write in the table, both
+   through the datastore's `azureml://` path and with its identity's own token. Every one the table allows must
+   work, and every other must be refused. For example, training reading `fraud-test`, a Reader writing,
+   any identity writing under `LocalUpload/`, and any identity submitting a job must all be refused.
+4. Each job file names its own kind's cluster. A training job file that names the evaluation cluster is refused,
+   the way `render` refuses one that binds `test` today.
+5. One synthetic run of each job path works: its mounts and uploads, MLflow logging, the driver's model
+   registration, and #75's evaluation trigger once it exists.
+
+If any check fails, no job runs.
+
+**Cost.** This is the proposal's arithmetic for #18's review, not an estimate. `estimate` still prices one
+cluster.
+
+- Identities and containers cost nothing. Stored data doesn't grow, but write-once files stay up to 30 days.
+- Node-hours barely change: ingest, split, evaluation and publication already run in the 6 overhead hours. Each
+  new cluster idles 5 minutes after its jobs, and the probe jobs take a few minutes.
+- Quota: each cluster's maximum nodes count, even at zero nodes. So the three clusters need 48
+  `standardDSv3Family` cores instead of 32, and 56 regional cores with the endpoint instead of 40.
+- Each cluster has its own load balancer and public IP address, so three of each instead of one, for 30 days.
+
+Before the layout is built, #18 checks again that the region offers the size and has the quota free, and runs
+`estimate` once it prices three clusters.
+
+**Not built yet.** `azureml/workspace.toml` still has one cluster and the account-wide grant, and every job file
+names that one cluster and `workspaceblobstore`. Building the layout changes `azureml/workspace.toml` and its
+validator, `render`, `estimate`, the job graph in `fraud_detection.pipelines.graph` and its isolation check, and
+the driver's registration, which accepts `workspaceblobstore` paths only. It waits for the owner's review under
+#18, and it removes the open item.
+
 ### Who can call the scoring endpoint, for #28
 
 The endpoint takes Microsoft Entra tokens only: `auth_mode = "aad_token"` in `[hosting]`, and the tool refuses
@@ -718,12 +853,13 @@ These functions stop mistakes, not people: any job that can read the test folder
   folder in place of `manifest.json` or a partition file. `--data` may be a link, because its copy must match
   the pinned digest whatever it points at.
 
-Mounts too stop mistakes, not reads or writes. The cluster's managed identity has
-`Storage Blob Data Contributor` on the whole workspace storage account (`azureml/workspace.toml`), and job
-outputs land in that account. So a training job that runs as that identity can read the `test` output or the raw
+Mounts too stop mistakes, not reads or writes. Today every job runs as the cluster's one managed identity, which
+has `Storage Blob Data Contributor` on the whole workspace storage account (`azureml/workspace.toml`), and job
+outputs land in that account. So a training job's own code can read the `test` output or the raw
 `creditcardfraud` asset without mounting either, and can overwrite or delete other jobs' outputs, such as the
-`test-claims` ledger. Training jobs need an identity or datastore that can read neither the `test` output nor
-the raw `creditcardfraud` asset, and can't write outside their own outputs. That choice is #25's.
+`test-claims` ledger. Who may read what is #99's: see
+[Job identities and storage access, for #18](#job-identities-and-storage-access-for-18). Protecting final records
+from writes is #73's. No job runs in Azure until #99's layout is built and checked.
 
 ## Build the feature sets
 
@@ -948,6 +1084,9 @@ The training job never gets `test` or the raw `creditcardfraud` file. The public
 either, and it mounts the claims folder read-only, so it reads the stored result but never writes a claim. `render`
 checks every job file before it writes it, and refuses one that binds anything else. For example, a training file
 that names the test folder is never written, and neither is a publication file that names it.
+
+These are the folders each job mounts. Which storage each job's identity can reach is #99's; see
+[Job identities and storage access, for #18](#job-identities-and-storage-access-for-18).
 
 ### Testing once
 

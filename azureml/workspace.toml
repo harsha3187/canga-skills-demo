@@ -52,7 +52,10 @@ max_hours = 2
 auth_mode = "aad_token"
 
 # Role assignments for the cluster's managed identity, granted in #18. Only data-plane roles on
-# resources the workspace owns are allowed.
+# resources the workspace owns are allowed. These are today's grants for the one cluster identity:
+# the storage grant reaches the whole account, test and the raw file included. #99 replaces it with
+# one identity per job kind and per-container grants before any job runs (see "Job identities and
+# storage access, for #18" in the README); `validate` and `render` print an open item until then.
 [[roles]]
 principal = "compute_identity"
 role = "Storage Blob Data Contributor"
