@@ -45,6 +45,11 @@ STOP_MESSAGE = (
     " Nothing was substituted; a GPU or another size needs separate approval (Decision #9)."
 )
 AUDIT_ITEM = "endpoint access beyond the approved callers is unchecked until #28 audits it"
+# Printed until #99's job identities and storage layout are built; the build removes it.
+STORAGE_ITEM = (
+    "every job runs as one identity that can read all of storage, test and the raw file included;"
+    " no job runs until #18 builds and checks #99's job identities"
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -150,6 +155,7 @@ def _validate(args: argparse.Namespace) -> int:
     )
     for item in _endpoint_items(private):
         print(f"open item: {item}")
+    print(f"open item: {STORAGE_ITEM}")
     for region in candidate_regions(settings, private):
         print(f"checks target for {region}: {check_target(settings, private, region)}")
     for note in choice.notes:
@@ -177,6 +183,7 @@ def _render(args: argparse.Namespace) -> int:
     print("Apply them in #18 only after approval; see the README.")
     for item in choice.open_items:
         print(f"open item: {item}")
+    print(f"open item: {STORAGE_ITEM}")
     return 0
 
 

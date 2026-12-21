@@ -577,6 +577,13 @@ def _cli_paths(private):
     return ["--settings", str(SETTINGS), "--private", str(private)]
 
 
+# Until #99's job identities are built, every job can read test and the raw file (#99).
+ONE_IDENTITY_ITEM = (
+    "every job runs as one identity that can read all of storage, test and the raw file included;"
+    " no job runs until #18 builds and checks #99's job identities"
+)
+
+
 @pytest.mark.parametrize("command", ["validate", "render", "estimate"])
 def test_cli_never_prints_private_values(tmp_path, capsys, prices, command):
     good = _cli_paths(_private(tmp_path / "good", _check("eastus2")))
@@ -605,6 +612,8 @@ def test_cli_validate_reports_pending_and_stop(tmp_path, capsys):
     assert "region: pending" in pending_out
     assert stop_code == 1
     assert "Nothing was substituted" in stop_out
+    for out in (pending_out, stop_out):
+        assert f"open item: {ONE_IDENTITY_ITEM}" in out
 
 
 def test_cli_render_writes_the_files(tmp_path, capsys):
@@ -615,6 +624,7 @@ def test_cli_render_writes_the_files(tmp_path, capsys):
 
     assert code == 0
     assert "rendered compute.yml, target.json, workspace.yml for eastus2" in out
+    assert f"open item: {ONE_IDENTITY_ITEM}" in out
     assert sorted(path.name for path in out_dir.iterdir()) == [
         "compute.yml",
         "target.json",
