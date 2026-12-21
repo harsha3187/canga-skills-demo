@@ -1017,6 +1017,66 @@ when it starts; see [Serve it from Azure ML, for #28](#serve-it-from-azure-ml-fo
 Running `run evaluate` or `run publish` again reuses that version. A version for the same winner with other tags
 is refused.
 
+Listing the versions and creating one are two steps, so two commands at once can each find no version and each
+create one. For example, the owner starts `run publish`, then starts it again in a second terminal before the
+first one finishes. So after it creates a version, or fails part way through creating one, the driver lists the
+versions again. If this winner now has more than one, it stops and names them all, for example:
+
+```text
+model fraud-detection version 2: created
+error: fraud-detection has more than one version for this winner: 1 and 2; ask the owner which one to keep, archive the others, then run again
+```
+
+Every later `run evaluate` and `run publish` stops the same way until the owner chooses, so no command picks a
+version for them. The owner keeps one and archives the others. This example archives version 2, with
+`SUBSCRIPTION_ID`, `RESOURCE_GROUP` and `WORKSPACE_NAME` set from `target.json` as in
+[Applying the files](#applying-the-files-for-18):
+
+```sh
+az ml model archive --name fraud-detection --version 2 --subscription "$SUBSCRIPTION_ID" --resource-group="$RESOURCE_GROUP" --workspace-name "$WORKSPACE_NAME"
+```
+
+The driver leaves out archived versions when it looks for this winner's, so running the command again reuses the
+one that's left. It leaves out a version only once Azure ML lists it as archived. Azure ML can show a new version
+in the list of every version before it shows it as active, so if the driver finds one for this winner in that list
+but not yet as active or archived, it stops rather than guess:
+
+```text
+error: fraud-detection lists version 2 for this winner, but not as active or archived yet; wait a minute, then run again
+```
+
+Azure ML numbers versions in order, so the driver also notices a version it can't see yet. Say the other command
+got version 1 and this one got version 2, but Azure ML doesn't list version 1 yet. This command can't tell whose
+version 1 is, so it stops:
+
+```text
+model fraud-detection version 2: created
+error: fraud-detection version 2 was created, but version 1 is not listed yet; another command made it, maybe for this winner too, so wait a minute, then run again
+```
+
+Running it again stops and names both versions if version 1 is this winner's too, or reuses version 2 if it isn't.
+That needs Azure ML to list version 1 by then. If it still doesn't, the command reuses version 2 without checking
+version 1.
+
+This check looks only at numbers above the highest one in the first list, so it assumes Azure ML lists versions in
+number order. Say another command made version 1 for this winner, then a third command made version 2 for
+another winner. If Azure ML lists version 2 but not yet version 1, this command creates version 3 and doesn't
+notice version 1. The first later command that sees version 1 stops and names both.
+
+A failed create doesn't say which version number it got, so the driver can't look for a missing number below it.
+If listing the versions again shows more than one for this winner, it names them as above. Otherwise it stops,
+because Azure ML may have stored a version anyway, or may list another command's version late:
+
+```text
+error: registering fraud-detection failed (HttpResponseError), but it may have stored a version anyway, and Azure ML can list a version late, so wait a minute, then run again to check that this winner has one version; details are hidden
+```
+
+If listing the versions again fails, after a failed create or a successful one, the driver can't check, so it
+stops and says so. For example: `fraud-detection version 2 was created, but listing its versions again failed
+(HttpResponseError), so run again to check that this winner has one version`. These messages name only an error's
+type, here `HttpResponseError`. As above, the run after any of these stops checks only what Azure ML lists by
+then.
+
 ### When the ingest job fails
 
 The ingest job uses KaggleHub without a sign-in. If Kaggle starts asking for one, the job fails and its report
