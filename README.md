@@ -1058,6 +1058,11 @@ Running it again stops and names both versions if version 1 is this winner's too
 That needs Azure ML to list version 1 by then. If it still doesn't, the command reuses version 2 without checking
 version 1.
 
+This check looks only at numbers above the highest one in the first list, so it assumes Azure ML lists versions in
+number order. Say another command made version 1 for this winner, then a third command made version 2 for
+another winner. If Azure ML lists version 2 but not yet version 1, this command creates version 3 and doesn't
+notice version 1. The first later command that sees version 1 stops and names both.
+
 A failed create doesn't say which version number it got, so the driver can't look for a missing number below it.
 If listing the versions again shows more than one for this winner, it names them as above. Otherwise it stops,
 because Azure ML may have stored a version anyway, or may list another command's version late:
@@ -1066,10 +1071,11 @@ because Azure ML may have stored a version anyway, or may list another command's
 error: registering fraud-detection failed (HttpResponseError), but it may have stored a version anyway, and Azure ML can list a version late, so wait a minute, then run again to check that this winner has one version; details are hidden
 ```
 
-If listing the versions again fails too, it stops with `registering fraud-detection failed (HttpResponseError),
-and listing its versions again failed too, so run again to check that this winner has one version`. Both name only
-the first error's type, here `HttpResponseError`. As above, the run after either stop checks only what Azure ML
-lists by then.
+If listing the versions again fails, after a failed create or a successful one, the driver can't check, so it
+stops and says so. For example: `fraud-detection version 2 was created, but listing its versions again failed
+(HttpResponseError), so run again to check that this winner has one version`. These messages name only an error's
+type, here `HttpResponseError`. As above, the run after any of these stops checks only what Azure ML lists by
+then.
 
 ### When the ingest job fails
 

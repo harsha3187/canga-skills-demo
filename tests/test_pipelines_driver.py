@@ -623,11 +623,8 @@ def test_a_create_that_fails_after_storing_its_version_still_names_both(tmp_path
     with pytest.raises(DriverRefused, match="more than one version for this winner: 1 and 2;"):
         register_model(jobs, TAGS, tmp_path)
 
-    def fail_to_list(name, view="active"):
-        raise ConnectionError("the network went down")
-
     def fail_then_fail_to_list(name, path, tags, description):
-        jobs.models = fail_to_list
+        jobs.models = _fail_to_list
         raise RuntimeError("Azure ML failed part way")
 
     jobs.model_versions, jobs.register_model = [], fail_then_fail_to_list
@@ -637,6 +634,28 @@ def test_a_create_that_fails_after_storing_its_version_still_names_both(tmp_path
     )
     with pytest.raises(AzureCallFailed, match=could_not_check):
         register_model(jobs, TAGS, tmp_path)
+
+
+def test_a_create_says_so_when_listing_again_after_it_fails(capsys, tmp_path):
+    jobs = FakeJobs()
+    create = jobs.register_model
+
+    def create_then_fail_to_list(name, path, tags, description):
+        jobs.models = _fail_to_list
+        return create(name, path, tags, description)
+
+    jobs.register_model = create_then_fail_to_list
+    unchecked = (
+        r"^fraud-detection version 1 was created, but listing its versions again failed"
+        r" \(ConnectionError\), so run again to check that this winner has one version$"
+    )
+    with pytest.raises(AzureCallFailed, match=unchecked):
+        register_model(jobs, TAGS, tmp_path)
+    assert "version 1: created" in capsys.readouterr().out
+
+
+def _fail_to_list(name, view="active"):
+    raise ConnectionError("the network went down")
 
 
 @pytest.mark.parametrize("same_winner", [True, False], ids=["this-winner", "another-winner"])

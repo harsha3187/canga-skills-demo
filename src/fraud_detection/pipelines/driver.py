@@ -749,9 +749,10 @@ def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
     stops and names them all. Every later command does too, until the owner archives all but one.
     Azure ML numbers versions in order, so if it gives this command version 3 after the first list
     showed version 1, version 2 is another command's. If version 2 isn't listed yet, the driver
-    stops and names it too, rather than trust a list that is late. It leaves out a version for this
-    winner only once Azure ML lists it as archived. A failed create gives no version number to
-    check, so after one the driver asks the user to wait and run again.
+    stops and names it too, rather than trust a list that is late. That assumes Azure ML lists
+    versions in number order: a version below the first list's highest isn't looked for. It leaves
+    out a version for this winner only once Azure ML lists it as archived. A failed create gives
+    no version number to check, so after one the driver asks the user to wait and run again.
     """
     # Listed first, so a version created after this list has a higher number than any it shows.
     listed = jobs.models(MODEL_NAME, view="all")
@@ -805,7 +806,13 @@ def register_model(jobs: Jobs, tags: Mapping[str, str], bundle: Path) -> str:
             " again to check that this winner has one version"
         ) from None
     print(f"model {MODEL_NAME} version {version}: created")
-    after = jobs.models(MODEL_NAME, view="all")
+    try:
+        after = jobs.models(MODEL_NAME, view="all")
+    except Exception as error:
+        raise AzureCallFailed(
+            f"{MODEL_NAME} version {version} was created, but listing its versions again failed"
+            f" ({type(error).__name__}), so run again to check that this winner has one version"
+        ) from None
     versions = {*(_winner_versions(after, tags).keys() - before), version}
     if len(versions) > 1:
         raise _several_versions(versions)
