@@ -508,9 +508,12 @@ never an ID.
    file that names the evaluation cluster, or any job file with an `identity` field, is refused, the way `render`
    refuses one that binds `test` today.
 6. One synthetic run of each job path works: its mounts and uploads, MLflow logging, the driver's registration of
-   the checked CSV from `fraud-raw`, its model registration, and #75's evaluation trigger once it exists. The
-   evaluation run's MLflow files must be the same size whatever the number of test rows, so no per-row file
-   reaches MLflow.
+   the checked CSV from `fraud-raw`, its model registration, and #75's evaluation trigger once it exists. Today
+   ingest fetches the Kaggle file and registration checks the pinned digest, so the build adds a path for
+   synthetic files only, with its own split ID, asset name and digest. It never registers `creditcardfraud`
+   version 1 or claims the pinned split, and the real checks stay as they are. In the evaluation and publication
+   runs, MLflow holds only the approved files and fields, such as the test report's totals, and no curve. The
+   full curve is only in `fraud-records`.
 
 If any check fails, no job runs on real data.
 
@@ -536,7 +539,8 @@ names that one cluster and `workspaceblobstore`. Building the layout changes:
   that names an identity;
 - `fraud_detection.reporting`, so the full test curve stays out of MLflow (D-126);
 - the driver's registration of `creditcardfraud`, which accepts `workspaceblobstore` paths only. It reads the
-  stored CSV with your own sign-in to check it, so whoever runs `prepare` needs read access to `fraud-raw`.
+  stored CSV with your own sign-in to check it, so whoever runs `prepare` needs read access to `fraud-raw`;
+- a preparation path for synthetic files only, with its own split ID, asset name and digest, for check 6.
 
 It waits for the owner's review under #18, and it removes the open item.
 
