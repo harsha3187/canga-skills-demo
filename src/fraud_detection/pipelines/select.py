@@ -353,6 +353,7 @@ def _report(results: Sequence[RunResult], labels: Mapping[str, str]) -> list[dic
             "true_positives": result.evaluation.true_positives,
             "false_positives": result.evaluation.false_positives,
             "recall": result.evaluation.recall,
+            "target_met": result.evaluation.target_met,
             "average_precision": result.evaluation.average_precision,
             "threshold": result.threshold_choice.threshold,
             "refused_rows": result.refusals.rows,

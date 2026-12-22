@@ -230,6 +230,7 @@ def log_finalist(tracker: Tracker, summary: FinalistSummary) -> None:
                 "recall": run.evaluation.recall,
                 "recall_interval": list(run.evaluation.recall_interval),
                 "false_alarms_per_10k": run.evaluation.false_alarms_per_10k,
+                "target_met": run.evaluation.target_met,
                 "average_precision": run.evaluation.average_precision,
                 "scoring_seconds": run.scoring_seconds,
             }
@@ -247,7 +248,10 @@ def log_finalist(tracker: Tracker, summary: FinalistSummary) -> None:
             "version_input": median.versions["input"],
         }
     )
-    metrics = {"finalist_frozen_threshold": threshold}
+    metrics = {
+        "finalist_frozen_threshold": threshold,
+        "finalist_median_target_met": 1.0 if median.evaluation.target_met else 0.0,
+    }
     for name in _SPREADS:
         spread = getattr(summary, name)
         metrics[f"finalist_{name}_min"] = spread.minimum

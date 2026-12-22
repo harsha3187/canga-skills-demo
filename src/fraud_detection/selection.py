@@ -376,10 +376,18 @@ def score_validation(
     )
 
 
-def ranking_key(run: RunResult) -> tuple[int, int, float, float, str, int]:
-    """More fraud caught, then fewer false alarms, higher AP, less scoring time, name and seed."""
+def ranking_key(run: RunResult) -> tuple[bool, int, int, float, float, str, int]:
+    """Validation target met first, then the Decision #10 order.
+
+    Every run that meets the target ranks ahead of every run that misses it (#48; the target is
+    Decision #4's). Within each group: more fraud caught, then fewer false alarms, higher AP, less
+    scoring time, name and seed. For example, a run catching 20 of 20 fraud at 15 false alarms per
+    10,000 ranks below one catching 19 at none. When every run misses, the order is the Decision #10
+    order.
+    """
     evaluation = run.evaluation
     return (
+        not evaluation.target_met,
         -evaluation.true_positives,
         evaluation.false_positives,
         -evaluation.average_precision,
@@ -420,7 +428,11 @@ class Spread:
 
 @dataclass(frozen=True)
 class FinalistSummary:
-    """One approach's three seed runs, best first; the middle one is its median run."""
+    """One approach's three seed runs, best first; the middle one is its median run.
+
+    The order is `ranking_key`'s, so a seed that misses the validation target is the median run
+    only when two of the three seeds miss it.
+    """
 
     runs: tuple[RunResult, RunResult, RunResult]
 
@@ -504,6 +516,15 @@ class FinalistRanking:
     @property
     def winner(self) -> FinalistSummary:
         return self.finalists[0]
+
+    @property
+    def target_met(self) -> bool:
+        """Whether the winner's median run met the validation target.
+
+        False means no finalist's median run met it: the winner is the best of the misses, by the
+        Decision #10 order, and the miss must be reported (#48).
+        """
+        return self.winner.median_run.evaluation.target_met
 
 
 def rank_finalists(summaries: Iterable[FinalistSummary]) -> FinalistRanking:

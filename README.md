@@ -140,8 +140,12 @@ The review threshold is the one that catches the most fraud on validation while 
 fewer per 10,000 transactions. On 2,000 rows that allows 2 false alarms, so a third is too many. When two
 thresholds catch the same fraud, the higher one wins, so no false alarm is spent for nothing. Rows that score
 the largest float64, such as an autoencoder row whose reconstruction error is NaN or infinite, are always
-flagged; if they alone break the target, the report says the target was missed. The test partition reuses that
-threshold without changing it. A row outside the train range (see [Score a payment](#score-a-payment)) never
+flagged; if they alone break the target, the report says the target was missed. Runs and finalists that meet
+the target rank ahead of every one that misses it; within each group, more fraud caught wins, then fewer false
+alarms, higher average precision and faster scoring. If no finalist meets it, the best of the misses still wins,
+and `select freeze` prints a warning. Each step report and `finalist_summary.json` mark every run's
+`target_met`. The test partition reuses that threshold without changing it.
+A row outside the train range (see [Score a payment](#score-a-payment)) never
 reaches the model: it scores the largest float64 too, so it's flagged, and each report counts it apart, in a
 `refusals` section and as `validation_refused_rows` or `test_refused_rows` in MLflow. Each `log_*` function in
 `reporting.py` takes the tracker as an argument, so the job passes in the `mlflow` module and the tests pass in
