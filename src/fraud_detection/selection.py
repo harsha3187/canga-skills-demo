@@ -21,6 +21,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from fraud_detection.evaluation import (
+    LARGEST_SCORE,
     PARTITIONS,
     Evaluation,
     Partition,
@@ -134,8 +135,12 @@ class Scorer:
     `score` maps a feature matrix to one finite score per row, higher meaning more likely fraud,
     for example `logit` for the classifiers or `reconstruction_error` for the autoencoder.
     `refused`, when given, maps the same matrix to one entry per row: the reason the scoring
-    contract refuses that row, or None. A refused row is never given to the model; it must score
-    high enough to be flagged for review at any threshold (D-124).
+    contract refuses that row, or None. A refused row is never given to the model; `score` must
+    give it exactly `LARGEST_SCORE`, so it is flagged for review at any threshold (D-124) and ranks
+    above every scored row, whatever the scorer. It still counts in the threshold and the metrics
+    as a flagged row: a refused legitimate row is a false alarm. For example, a scorer that gives a
+    refused row 2.0 is refused even when 2.0 is above the threshold, since 2.0 could rank it below
+    a scored row.
     """
 
     model_version: str
@@ -205,9 +210,13 @@ def _refusals(
     return Refusals(rows, fraud, rows - fraud, counts), refused
 
 
-def _check_refused_flagged(scores: np.ndarray, refused: np.ndarray, threshold: float) -> None:
-    if (scores[refused] < threshold).any():
-        raise ValueError("a refused row must score at or above the threshold, so it is reviewed")
+def _check_refused_scored_largest(scores: np.ndarray, refused: np.ndarray) -> None:
+    """Refuse the scores before they choose a threshold or give a metric (#129)."""
+    if (scores[refused] != LARGEST_SCORE).any():
+        raise ValueError(
+            "a refused row must score LARGEST_SCORE, so it is flagged at any threshold and ranks "
+            "above every scored row"
+        )
 
 
 def _check_refusals(refusals: object, evaluation: Evaluation) -> None:
@@ -338,7 +347,7 @@ def score_validation(
 
     The first call warms the scorer up and gives the scores. The scoring time is the median of
     `timing_repeats` more calls, each over the whole validation set. The scorer's refusals are
-    counted once, and every refused row must be flagged at the chosen threshold.
+    counted once, and every refused row must score `LARGEST_SCORE` before a threshold is chosen.
     """
     if not isinstance(rows, PartitionRows) or rows.partition != "validation":
         raise ValueError("score_validation scores the validation partition only")
@@ -354,13 +363,13 @@ def score_validation(
 
     scores = _scores(scorer, features, rows.rows)
     refusals, refused = _refusals(scorer, features, rows.labels)
+    _check_refused_scored_largest(scores, refused)
     durations = []
     for _ in range(timing_repeats):
         start = clock()
         scorer.score(features)
         durations.append(clock() - start)
     choice = choose_review_threshold(rows.labels, scores)
-    _check_refused_flagged(scores, refused, choice.threshold)
     return RunResult(
         approach=approach,
         seed=seed,
@@ -621,7 +630,8 @@ def evaluate_winner_on_test(
 
     Every check runs before the scorer is called, so a refused request never scores test rows.
     The threshold is never retuned here; a target miss is reported, not fixed. The scorer's
-    refusals are counted once, and every refused row must be flagged.
+    refusals are counted once, and every refused row must score `LARGEST_SCORE` before the
+    metrics are computed.
     """
     if not isinstance(scorer, Scorer):
         raise TypeError("scorer must be a Scorer")
@@ -629,8 +639,8 @@ def evaluate_winner_on_test(
     features = _check_feature_rows(features, feature_row_ids, rows)
     scores = _scores(scorer, features, rows.rows)
     refusals, refused = _refusals(scorer, features, rows.labels)
+    _check_refused_scored_largest(scores, refused)
     threshold = frozen.threshold_choice.threshold
-    _check_refused_flagged(scores, refused, threshold)
     return TestResult(
         ranking=ranking,
         model_version=scorer.model_version,

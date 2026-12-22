@@ -64,7 +64,7 @@ from fraud_detection.pipelines.plan import (
 )
 from fraud_detection.pipelines.tracking import Payloads
 from fraud_detection.reporting import log_validation_run
-from fraud_detection.scoring import ScoringModel
+from fraud_detection.scoring import ScoringModel, screen_rows
 from fraud_detection.selection import RunResult, score_validation
 from fraud_detection.splitting.partitions import (
     SplitRefused,
@@ -440,18 +440,24 @@ def _train(
     budget: float,
     clock: Callable[[], float],
 ) -> tuple[nn.Module, dict[str, Any]]:
-    train_x, validation_x = (
-        transform.apply(data.train.features),
-        transform.apply(data.validation.features),
-    )
-    arrays = (train_x, data.train.labels, validation_x, data.validation.labels)
+    # Validation rows the scoring contract refuses never reach the model; each epoch's AP counts
+    # them flagged, as score_validation does after training (#128).
+    _, scored, validation_x = screen_rows(transform, data.validation.features)
+    labels = data.validation.labels
+    refused_labels = np.delete(labels, scored)
+    arrays = (transform.apply(data.train.features), data.train.labels, validation_x, labels[scored])
     if spec.model == UNSUPERVISED_MODEL:
         autoencoder = build_autoencoder(transform.n_features, dropout=spec.dropout, seed=spec.seed)
         config = PretrainingConfig(
             seed=spec.seed, learning_rate=spec.learning_rate, max_epochs=EPOCHS
         )
         result = pretrain_autoencoder(
-            autoencoder, config, *arrays, time_budget_seconds=budget, clock=clock
+            autoencoder,
+            config,
+            *arrays,
+            time_budget_seconds=budget,
+            clock=clock,
+            refused_validation_labels=refused_labels,
         )
         # Pretraining raises on a value that is not finite instead of keeping an earlier epoch.
         diverged = False
@@ -472,7 +478,14 @@ def _train(
             learning_rate=spec.learning_rate,
             max_epochs=EPOCHS,
         )
-        result = train_model(model, config, *arrays, time_budget_seconds=budget, clock=clock)
+        result = train_model(
+            model,
+            config,
+            *arrays,
+            time_budget_seconds=budget,
+            clock=clock,
+            refused_validation_labels=refused_labels,
+        )
         diverged = result.diverged
         extra = {}
     return result.model, {

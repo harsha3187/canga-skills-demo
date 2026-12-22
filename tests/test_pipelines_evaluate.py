@@ -1,9 +1,8 @@
-import dataclasses
 import hashlib
 import json
 import shutil
+from collections import Counter
 
-import numpy as np
 import pytest
 import torch
 
@@ -27,10 +26,8 @@ from fraud_detection.pipelines.evaluate import (
 from fraud_detection.pipelines.runs import MODEL_NAME, RUN_FILES
 from fraud_detection.pipelines.select import FROZEN_NAME, RUNS_FOLDER
 from fraud_detection.pipelines.tracking import job_run
-from fraud_detection.scoring import PLAN_NAME, ReplayRefused
-from fraud_detection.splitting.partitions import _read_partition
-
-AMOUNT = FEATURE_COLUMNS.index("Amount")
+from fraud_detection.scoring import PLAN_NAME, ReplayRefused, handle_request
+from fraud_detection.splitting.partitions import _read_partition, load_manifest
 
 
 class Evaluations:
@@ -109,7 +106,7 @@ def test_the_frozen_winner_is_tested_once_and_published(evaluations, walk, fake_
     assert evaluated.report["model_version"] == winner["model_version"]
     assert evaluated.report["partition"] == "test"
     assert evaluated.report["rows"]["total"] == 400
-    assert evaluated.report["refusals"] == {"rows": 0, "fraud": 0, "legitimate": 0, "reasons": {}}
+    assert evaluated.report["refusals"]["rows"] == len(walk.frozen.edited) == 5
     bundle = evaluations.out() / BUNDLE_FOLDER
     for name in RUN_FILES:
         assert (bundle / name).read_bytes() == (walk.runs[winner["run_id"]] / name).read_bytes()
@@ -353,39 +350,49 @@ def test_a_refused_replay_plan_fails_the_job_after_the_report_is_published(
         evaluations.run()
 
 
-def test_test_rows_outside_the_train_range_are_reported_apart_and_never_replayed(
-    evaluations, monkeypatch
-):
-    # The synthetic test rows all sit inside the train range, so narrow the winner's Amount
-    # range until the 5 largest test Amounts fall outside it (D-123, #71).
-    evaluate_with_reference, refused_ids = evaluation.evaluate_with_reference, set()
-
-    def narrowed(manifest, test_folder, *, ranking, model):
-        test = _read_partition(manifest, "test", test_folder)
-        amounts = test.features[:, AMOUNT]
-        max_amount = np.sort(amounts)[-6] / 2
-        refused_ids.update(test.row_ids[amounts > 2 * max_amount].tolist())
-        transform = dataclasses.replace(model.transform, max_amount=max_amount)
-        model = dataclasses.replace(model, transform=transform)
-        return evaluate_with_reference(manifest, test_folder, ranking=ranking, model=model)
-
-    monkeypatch.setattr(evaluation, "evaluate_with_reference", narrowed)
+def test_the_published_bundle_refuses_exactly_the_test_rows_the_report_counts(evaluations, walk):
+    # The walk put 5 test rows outside the train range (D-123, #130): the endpoint's model must
+    # refuse those rows and no others, the report must count them apart, and none is replayed.
     evaluated = evaluations.run()
+    record = json.loads((evaluations.out() / EVALUATION_NAME).read_text())
+    model = load_scoring_model(evaluations.out() / BUNDLE_FOLDER, scoring_tags(record))
+    manifest = load_manifest(walk.frozen.folders["manifest"], split_id=walk.lineage.split_id)
+    test = _read_partition(manifest, "test", evaluations.test)
 
-    refusals = evaluated.report["refusals"]
-    assert (refusals["rows"], refusals["fraud"] + refusals["legitimate"], len(refused_ids)) == (
-        5,
-        5,
-        5,
+    rows = zip(
+        test.row_ids.tolist(),
+        model.refused_rows(test.features),
+        test.labels.tolist(),
+        test.features.tolist(),
+        strict=True,
     )
-    assert refusals["reasons"] == {"Amount is more than 2 times the largest train Amount": 5}
+    refused = {row_id: (reason, label, raw) for row_id, reason, label, raw in rows if reason}
+    assert sorted(refused) == sorted(walk.frozen.edited)
+    labels = [label for _, label, _ in refused.values()]
+    refusals = evaluated.report["refusals"]
+    assert refusals == {
+        "rows": 5,
+        "fraud": labels.count(1),
+        "legitimate": labels.count(0),
+        "reasons": dict(Counter(reason for reason, _, _ in refused.values())),
+    }
+    assert (refusals["fraud"], refusals["legitimate"]) == (2, 3)
+    assert refusals["reasons"] == {
+        "Amount is more than 2 times the largest train Amount": 4,
+        "V1 is more than 5 times its largest train distance from the train mean": 1,
+    }
     assert evaluated.report["rows"]["total"] == 400
     run = evaluations.mlflow.runs[evaluated.mlflow_run_id]
     assert run["metrics"]["test_refused_rows"] == 5.0
     assert run["artifacts"][REPORT_NAME]["refusals"] == refusals
+
     plan = json.loads((evaluations.claims / PLAN_NAME).read_text())
     assert plan["plan_id"] == evaluated.replay_plan_id
-    assert not refused_ids & {case["row_id"] for case in plan["cases"]}
+    assert not refused.keys() & {case["row_id"] for case in plan["cases"]}
+    # Sent alone as a payment, each refused row gets the endpoint's 400 with its reason.
+    for row_id, (reason, _, raw) in refused.items():
+        payment = dict(zip(FEATURE_COLUMNS, raw, strict=True), transaction_id=f"row-{row_id}")
+        assert handle_request(model, json.dumps(payment)) == (400, json.dumps({"error": reason}))
 
 
 def test_the_output_folder_must_be_new_and_apart(evaluations, walk):

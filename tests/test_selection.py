@@ -486,12 +486,19 @@ class Refusing:
         return self.reasons
 
 
-def score_refusing(refused, false_alarms=2):
-    """Validate 50 of 100 fraud caught at 10.0, and the first false_alarms legitimate rows."""
+def score_refusing(refused, scores=None):
+    """Validate 50 of 100 fraud caught at 10.0 and 2 false alarms at 10.5.
+
+    Without `scores`, every row a `Refusing` refuses scores LARGEST_SCORE, as it must (#129).
+    """
+    if scores is None:
+        scores = scores_for(50, 2)
+        if isinstance(refused, Refusing):
+            scores[[reason is not None for reason in refused.reasons]] = LARGEST_SCORE
     return score_validation(
         approach="mlp",
         seed=0,
-        scorer=Scorer("mlp-seed-0", "logit", CountingScore(scores_for(50, false_alarms)), refused),
+        scorer=Scorer("mlp-seed-0", "logit", CountingScore(scores), refused),
         features=FEATURES,
         feature_row_ids=VALIDATION.row_ids,
         rows=VALIDATION,
@@ -517,16 +524,54 @@ def test_refused_rows_are_counted_once_by_class_and_by_reason():
 @pytest.mark.parametrize(
     ("refused", "match"),
     [
-        (Refusing([]).at(FRAUD - 1, "V1 is too far out"), "at or above the threshold"),
-        (Refusing(["V1 is too far out"]).at(FRAUD + 2, "V2"), "at or above the threshold"),
+        # A refused fraud row the threshold misses and a refused legitimate row scored 0.0.
+        (Refusing([]).at(FRAUD - 1, "V1 is too far out"), "must score LARGEST_SCORE"),
+        (Refusing(["V1 is too far out"]).at(FRAUD + 2, "V2"), "must score LARGEST_SCORE"),
         (lambda _: [None] * (ROWS - 1), "one refusal reason or None per row"),
         (lambda _: [""] * ROWS, "one refusal reason or None per row"),
         (lambda _: [False] * ROWS, "one refusal reason or None per row"),
     ],
 )
-def test_a_refused_row_must_be_flagged_and_named_by_a_reason(refused, match):
+def test_a_refused_row_must_score_the_largest_score_and_be_named_by_a_reason(refused, match):
     with pytest.raises(ValueError, match=match):
-        score_refusing(refused)
+        score_refusing(refused, scores=scores_for(50, 2))
+
+
+def test_a_refused_row_scored_above_the_threshold_is_refused_before_a_threshold_or_metric(
+    ranking, monkeypatch
+):
+    calls = []
+    for name in ("choose_review_threshold", "evaluate"):
+        real = getattr(selection, name)
+        monkeypatch.setattr(
+            selection,
+            name,
+            lambda *a, _real=real, _name=name, **k: calls.append(_name) or _real(*a, **k),
+        )
+    refused = Refusing([]).at(FRAUD, "Amount is too large")
+    # A legitimate row scored 10.5 is above both the validation threshold 10.0 and the frozen 10.25.
+    test_scores = np.zeros(ROWS)
+    test_scores[FRAUD] = 10.5
+
+    def on_test():
+        return evaluate_winner_on_test(
+            ranking,
+            scorer=Scorer("cnn-seed-1", "logit", CountingScore(test_scores), refused),
+            features=FEATURES,
+            feature_row_ids=TEST.row_ids,
+            rows=TEST,
+        )
+
+    with pytest.raises(ValueError, match="must score LARGEST_SCORE"):
+        score_refusing(refused, scores=scores_for(50, 2))
+    with pytest.raises(ValueError, match="must score LARGEST_SCORE"):
+        on_test()
+    assert calls == []
+
+    test_scores[FRAUD] = LARGEST_SCORE
+    run, result = score_refusing(refused), on_test()
+    assert run.refusals == result.refusals == Refusals(1, 0, 1, {"Amount is too large": 1})
+    assert (run.evaluation.false_positives, result.evaluation.false_positives) == (2, 1)
 
 
 @pytest.mark.parametrize(

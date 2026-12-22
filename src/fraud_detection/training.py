@@ -3,7 +3,9 @@
 Decision #8 fixes the procedure: AdamW with a learning rate from 0.0001 to 0.003, at most 50
 epochs, and early stopping once validation average precision (AP) has not improved for 5 epochs in
 a row, keeping the weights from the best epoch. Imbalance treatments change the training rows and
-loss only; validation rows are scored as given, at their natural fraud rate.
+loss only; validation rows are scored as given, at their natural fraud rate. A validation row the
+scoring contract refuses is never scored: the caller holds it back, and the epoch AP counts it
+flagged at LARGEST_SCORE, as the validation report does (#128).
 
 Decision #9 caps each Azure ML run at 60 minutes. A caller can pass a time budget: training then
 stops before an epoch that, taking as long as the slowest epoch so far, would end after the budget,
@@ -190,7 +192,9 @@ def _as_features(features: ArrayLike, name: str) -> np.ndarray:
     return x
 
 
-def _as_labels(labels: ArrayLike, n_rows: int, name: str) -> np.ndarray:
+def _as_labels(
+    labels: ArrayLike, n_rows: int, name: str, *, both_classes: bool = True
+) -> np.ndarray:
     # np.asarray drops a mask, so a hidden label would train or score as a plain 0 or 1.
     if np.ma.isMaskedArray(labels):
         raise ValueError(f"{name} must not be a masked array")
@@ -199,9 +203,34 @@ def _as_labels(labels: ArrayLike, n_rows: int, name: str) -> np.ndarray:
         raise ValueError(f"{name} must be 1-D with one label per row ({n_rows}), got {y.shape}")
     if not np.isin(y, (0, 1)).all():
         raise ValueError(f"{name} must be 0 or 1")
-    if np.unique(y).size != 2:
+    if both_classes and np.unique(y).size != 2:
         raise ValueError(f"{name} need both fraud and legitimate rows")
     return np.require(y, dtype=np.float32, requirements=["C", "W"])
+
+
+def _epoch_labels(labels: ArrayLike, n_rows: int, refused_labels: ArrayLike) -> np.ndarray:
+    """The labels each epoch's AP is computed on: the scored validation rows', then the refused.
+
+    A refused row is one the scoring contract refuses (D-123, then D-45). The caller never gives
+    it to the model, and the epoch AP counts it flagged at `LARGEST_SCORE`, as `score_validation`
+    does (#128). Both classes must be among all the rows, refused ones included.
+    """
+    scored = _as_labels(labels, n_rows, "validation_labels", both_classes=False)
+    refused = _as_labels(
+        refused_labels, np.size(refused_labels), "refused_validation_labels", both_classes=False
+    )
+    every = np.concatenate([scored, refused])
+    if np.unique(every).size != 2:
+        raise ValueError(
+            "validation_labels need both fraud and legitimate rows, refused rows included"
+        )
+    return every
+
+
+def _epoch_average_precision(every_label: np.ndarray, scores: np.ndarray) -> float:
+    """AP of the scored rows' scores, with each refused row after them scoring `LARGEST_SCORE`."""
+    refused = np.full(every_label.size - scores.size, LARGEST_SCORE)
+    return average_precision(every_label, np.concatenate([scores, refused]))
 
 
 def _all_finite(tensors: Iterable[torch.Tensor]) -> bool:
@@ -274,6 +303,7 @@ def train_model(
     *,
     time_budget_seconds: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    refused_validation_labels: ArrayLike = (),
 ) -> TrainingResult:
     """Train model in place and return it with the weights of its best validation epoch.
 
@@ -283,12 +313,16 @@ def train_model(
     the weights, the optimizer state or the validation logits stop being finite, training stops,
     drops that epoch and keeps the best earlier one; with no earlier epoch it raises
     TrainingDiverged.
+
+    `refused_validation_labels` are the labels of the validation rows the scoring contract refused
+    (#128). They have no features here, because the model never sees them; each epoch's AP counts
+    them flagged at `LARGEST_SCORE`, as `score_validation` will.
     """
     timer = _EpochTimer(time_budget_seconds, clock)
     train_x = _as_features(train_features, "train_features")
     train_y = _as_labels(train_labels, train_x.shape[0], "train_labels")
     validation_x = _as_features(validation_features, "validation_features")
-    validation_y = _as_labels(validation_labels, validation_x.shape[0], "validation_labels")
+    epoch_y = _epoch_labels(validation_labels, validation_x.shape[0], refused_validation_labels)
     if validation_x.shape[1] != train_x.shape[1]:
         raise ValueError(
             f"train and validation features need the same columns, "
@@ -364,7 +398,7 @@ def train_model(
             if not np.isfinite(logits).all():
                 diverged = "validation logits"
                 break
-            validation_ap = average_precision(validation_y, logits)
+            validation_ap = _epoch_average_precision(epoch_y, logits)
             history.append(EpochResult(epoch, loss_total / order.shape[0], validation_ap))
             timer.end_epoch()
             if validation_ap > best_average_precision:

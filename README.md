@@ -150,7 +150,10 @@ diverged keeps its best finite epoch and is ranked like any other: its `run.json
 job with a plain error, `training diverged in the first epoch`, and leaves no `run.json`, so no step ranks it.
 A row outside the train range (see [Score a payment](#score-a-payment)) never
 reaches the model: it scores the largest float64 too, so it's flagged, and each report counts it apart, in a
-`refusals` section and as `validation_refused_rows` or `test_refused_rows` in MLflow. Each `log_*` function in
+`refusals` section and as `validation_refused_rows` or `test_refused_rows` in MLflow. Training screens its
+validation rows the same way, so in every epoch such a row stays away from the model and counts in that epoch's
+average precision at the largest float64 (#128). A scorer that gives a refused row any other score, for example
+2.0, is refused before a threshold or metric is worked out (#129). Each `log_*` function in
 `reporting.py` takes the tracker as an argument, so the job passes in the `mlflow` module and the tests pass in
 a fake. The package doesn't depend on MLflow.
 

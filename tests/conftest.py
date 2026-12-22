@@ -159,10 +159,15 @@ FRAUD = 400
 
 
 class Frozen:
-    def __init__(self, tmp_path, kaggle_csv, *, first_time=0):
+    def __init__(self, tmp_path, kaggle_csv, *, first_time=0, edit=None):
+        """Freeze the synthetic rows in tmp_path, after `edit(rows)`, if given, changes them.
+
+        What `edit` returns is kept as `edited`, for example the row IDs it changed.
+        """
         self.rows = make_transactions(ROWS, fraud_count=FRAUD, seed=5)
         for time, row in enumerate(self.rows, start=first_time):
             row["Time"] = float(time)
+        self.edited = None if edit is None else edit(self.rows)
         data = kaggle_csv(self.rows)
         source = tmp_path / "creditcard.csv"
         source.write_bytes(data)
@@ -222,6 +227,18 @@ def frozen(request, tmp_path, kaggle_csv):
     Row i has Time i, plus the first Time a test can pass through indirect parametrization.
     """
     return Frozen(tmp_path, kaggle_csv, first_time=getattr(request, "param", 0))
+
+
+@pytest.fixture
+def edited_frozen(tmp_path, kaggle_csv):
+    """Freeze the synthetic split of `frozen` after `edit(rows)` changes its rows in place."""
+
+    def freeze(edit):
+        folder = tmp_path / "edited"
+        folder.mkdir()
+        return Frozen(folder, kaggle_csv, edit=edit)
+
+    return freeze
 
 
 def _read_component_yaml(path):
@@ -419,10 +436,29 @@ class Walk:
             self.steps[step] = self.root / "select" / step
 
 
+def outside_test_rows(rows):
+    """Put five test rows (row IDs 1600 to 1999) outside the train range; name each one's column.
+
+    Two fraud and two legitimate rows get an Amount 3 times the largest, more than the 2 times the
+    largest train Amount the contract allows (D-123). A third legitimate row gets a V1 100 times
+    the largest, far beyond 5 times its largest train distance from the train mean. Returns
+    {row ID: column}, for example {1601: "Amount"}.
+    """
+    test = range(1600, ROWS)
+    fraud = [row_id for row_id in test if rows[row_id]["Class"] == 1][:2]
+    legitimate = [row_id for row_id in test if rows[row_id]["Class"] == 0][:3]
+    largest = {name: max(abs(row[name]) for row in rows) for name in ("Amount", "V1")}
+    outside = {row_id: "Amount" for row_id in (*fraud, *legitimate[:2])} | {legitimate[2]: "V1"}
+    for row_id, column in outside.items():
+        rows[row_id][column] = (3 if column == "Amount" else 100) * largest[column]
+    return outside
+
+
 @pytest.fixture(scope="session")
 def walked(tmp_path_factory):
+    """The walk, whose test partition holds the rows `outside_test_rows` changed (#130)."""
     root = tmp_path_factory.mktemp("walk")
-    walk = Walk(root, Frozen(root, kaggle_csv_bytes))
+    walk = Walk(root, Frozen(root, kaggle_csv_bytes, edit=outside_test_rows))
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(runs, "EPOCHS", WALK_EPOCHS)
         walk.walk()
