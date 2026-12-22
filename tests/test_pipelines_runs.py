@@ -304,21 +304,39 @@ def test_an_encoder_classifier_refuses_an_autoencoder_that_stopped_for_time(job,
         job.train("compare-encoder_classifier", CHOSEN, pretrained="compare-autoencoder")
 
 
-# The Amount feature follows V1 to V28 in every feature set.
-AMOUNT_FEATURE = 28
-
-
 def outside_validation_rows(rows):
-    """Put a legitimate and a fraud validation row (Time 1200 to 1599) outside the train range.
+    """Put three validation rows (Time 1200 to 1599) out of what scoring accepts; return them.
 
-    The legitimate row's Amount is 1e300, too large for float32 once standardized under
-    raw_amount. The fraud row's is 3 times the largest Amount: every feature set can transform it,
-    and its Amount feature is above every other row's.
+    A legitimate row's Amount is 1e300, too large for float32 once standardized under raw_amount.
+    A fraud row's is 3 times the largest Amount. Both are outside the train range (D-123) under
+    every feature set. A second legitimate row moves to Time 43200, half a day after the train
+    rows: it is inside the train range, but under log_amount_daily_cycle its Time_day_cos is more
+    than 1000 train standard deviations out (D-45). The test rows move a day later, so the split
+    keeps that row in validation.
     """
     largest = max(row["Amount"] for row in rows)
     validation = rows[1200:1600]
-    next(row for row in validation if row["Class"] == 0)["Amount"] = 1e300
-    next(row for row in validation if row["Class"] == 1)["Amount"] = 3 * largest
+    huge, moved = [row for row in validation if row["Class"] == 0][:2]
+    fraud = next(row for row in validation if row["Class"] == 1)
+    huge["Amount"], fraud["Amount"], moved["Time"] = 1e300, 3 * largest, 43200.0
+    for row in rows[1600:]:
+        row["Time"] += 86400.0
+    return [huge, fraud, moved]
+
+
+def model_input(transform, row):
+    """The float32 features the model would be given for a raw row, or None if apply refuses it."""
+    try:
+        features = transform.apply([[row[column] for column in RAW_COLUMNS]])
+    except ValueError:
+        return None
+    return features.astype(np.float32)[0]
+
+
+def given_to_model(inputs, transform, row):
+    """Whether the row's float32 features are a row of any input the model was given."""
+    features = model_input(transform, row)
+    return features is not None and bool((np.concatenate(inputs) == features).all(axis=1).any())
 
 
 @pytest.mark.parametrize(
@@ -331,16 +349,15 @@ def test_validation_rows_outside_the_train_range_never_reach_the_model_and_are_c
 ):
     monkeypatch.setattr(runs, "EPOCHS", 2)
     job = Job(edited_frozen(outside_validation_rows), fake_mlflow, tmp_path)
-    marker = max(
-        (row for row in job.frozen.rows if row["Amount"] < 1e300), key=lambda r: r["Amount"]
-    )
-    amounts = []
+    huge, fraud, moved = job.frozen.edited
+    scored = next(row for row in job.frozen.rows[1200:1600] if row not in job.frozen.edited)
+    inputs = []
 
     def watched(train):
         def watching(model, *arguments, **keywords):
             # Every forward call, training batches and validation scoring alike, until the job ends.
             model.register_forward_pre_hook(
-                lambda _, inputs: amounts.append(inputs[0][:, AMOUNT_FEATURE].max().item())
+                lambda _, given: inputs.append(given[0].detach().numpy().copy())
             )
             return train(model, *arguments, **keywords)
 
@@ -354,11 +371,17 @@ def test_validation_rows_outside_the_train_range_never_reach_the_model_and_are_c
         pretrained = PRETRAINED_RUN if run_id == ENCODER_RUN else None
         record = job.train(run_id, choices, pretrained=pretrained)
         transform = job.load(run_id, choices).transform
-        far = transform.apply([[marker[column] for column in RAW_COLUMNS]])[0, AMOUNT_FEATURE]
-        assert amounts
-        assert max(amounts) < far
-        assert record["validation"]["refused_rows"] == 2
-        amounts.clear()
+        refused = [huge, fraud, *([moved] if "Time_day_cos" in transform.features else [])]
+        assert given_to_model(inputs, transform, scored)
+        # Under raw_amount the 1e300 row has no float32 features: the run finishing is the proof.
+        assert not any(given_to_model(inputs, transform, row) for row in refused)
+        assert record["validation"]["refused_rows"] == len(refused)
+        # The kept epoch's AP counted the refused rows as flagged, as the reported AP does.
+        assert (
+            record["training"]["best_validation_average_precision"]
+            == record["validation"]["average_precision"]
+        )
+        inputs.clear()
 
 
 def test_only_a_classifier_run_can_record_that_it_diverged(screened):
