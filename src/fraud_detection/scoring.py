@@ -284,36 +284,6 @@ class ScoringModel:
         if not callable(self.score_features):
             raise TypeError("score_features must be callable")
 
-    @staticmethod
-    def _as_refusal(call: Callable[[], np.ndarray]) -> np.ndarray:
-        try:
-            return call()
-        except ValueError as error:
-            raise PaymentRefused(str(error)) from None
-
-    def _screen(self, raw: ArrayLike) -> tuple[list[str | None], np.ndarray, np.ndarray]:
-        """Each raw row's refusal reason or None, then the rows to score and their features.
-
-        A row is refused when a value is outside the train range (D-123), else when a
-        standardized feature is more than `MAX_STANDARDIZED` from the train mean (D-45). A table
-        that isn't raw rows, or features too large for float32, refuse the whole call.
-        """
-        transform = self.transform
-        outside = self._as_refusal(lambda: transform.outside_train_range(raw))
-        reasons: list[str | None] = [_range_reason(int(column)) for column in outside]
-        kept = np.flatnonzero(outside < 0)
-        if not len(kept):
-            return reasons, kept, np.empty((0, transform.n_features))
-        features = self._as_refusal(lambda: transform.apply(np.asarray(raw)[kept]))
-        beyond = np.abs(features) > MAX_STANDARDIZED
-        far = beyond.any(axis=1)
-        for position, row in zip(kept[far].tolist(), beyond[far], strict=True):
-            reasons[position] = (
-                f"{transform.features[int(np.argmax(row))]} is more than 1000 train standard "
-                "deviations from the train mean"
-            )
-        return reasons, kept[~far], features[~far]
-
     def _score_features(self, features: np.ndarray) -> np.ndarray:
         rows = len(features)
         try:
@@ -334,7 +304,7 @@ class ScoringModel:
         rows go to the model together. Each gets the score `score_payment` gives it alone, up to
         the float rounding a batched model call can change; `replay_plan` checks that (D-46).
         """
-        reasons, kept, features = self._screen(raw)
+        reasons, kept, features = screen_rows(self.transform, raw)
         scores = np.full(len(reasons), LARGEST_SCORE)
         if len(kept):
             scores[kept] = self._score_features(features)
@@ -342,7 +312,7 @@ class ScoringModel:
 
     def refused_rows(self, raw: ArrayLike) -> tuple[str | None, ...]:
         """Per raw row, the reason `score_payment` would refuse it alone, or None."""
-        return tuple(self._screen(raw)[0])
+        return tuple(screen_rows(self.transform, raw)[0])
 
     def scorer(self) -> Scorer:
         return Scorer(self.model_version, self.score_kind, self.score_raw, self.refused_rows)
@@ -350,8 +320,8 @@ class ScoringModel:
     def score_payment(self, body: str | bytes) -> ScoreResponse:
         """Score one JSON payment, or refuse it with `PaymentRefused`."""
         payment = parse_payment(body)
-        raw = self._as_refusal(lambda: raw_features([payment.fields()]))
-        (reason,), _, features = self._screen(raw)
+        raw = _as_refusal(lambda: raw_features([payment.fields()]))
+        (reason,), _, features = screen_rows(self.transform, raw)
         if reason is not None:
             raise PaymentRefused(reason)
         score = float(self._score_features(features)[0])
@@ -361,6 +331,41 @@ class ScoringModel:
             score=score,
             review_flag=score >= self.threshold,
         )
+
+
+def _as_refusal(call: Callable[[], np.ndarray]) -> np.ndarray:
+    try:
+        return call()
+    except ValueError as error:
+        raise PaymentRefused(str(error)) from None
+
+
+def screen_rows(
+    transform: FeatureTransform, raw: ArrayLike
+) -> tuple[list[str | None], np.ndarray, np.ndarray]:
+    """Each raw row's refusal reason or None, then the positions and features of the rows to score.
+
+    A row is refused when a value is outside the train range (D-123), else when a standardized
+    feature is more than `MAX_STANDARDIZED` from the train mean (D-45). A table that isn't raw
+    rows, or features too large for float32, refuse the whole call with `PaymentRefused`. Serving,
+    `score_validation`, the test step and the training loop's validation pass all screen rows with
+    this, so a row refused in one is refused in all (#128). For example, a row with `Amount` 1e300
+    is refused here under every feature set and never transformed.
+    """
+    outside = _as_refusal(lambda: transform.outside_train_range(raw))
+    reasons: list[str | None] = [_range_reason(int(column)) for column in outside]
+    kept = np.flatnonzero(outside < 0)
+    if not len(kept):
+        return reasons, kept, np.empty((0, transform.n_features))
+    features = _as_refusal(lambda: transform.apply(np.asarray(raw)[kept]))
+    beyond = np.abs(features) > MAX_STANDARDIZED
+    far = beyond.any(axis=1)
+    for position, row in zip(kept[far].tolist(), beyond[far], strict=True):
+        reasons[position] = (
+            f"{transform.features[int(np.argmax(row))]} is more than 1000 train standard "
+            "deviations from the train mean"
+        )
+    return reasons, kept[~far], features[~far]
 
 
 def _range_reason(column: int) -> str | None:

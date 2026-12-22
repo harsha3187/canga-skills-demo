@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from fraud_detection import autoencoder
+from fraud_detection import training
 from fraud_detection.autoencoder import (
     MAX_ANOMALY_SCORE,
     PretrainingConfig,
@@ -16,6 +16,7 @@ from fraud_detection.autoencoder import (
     predict_anomaly_scores,
     pretrain_autoencoder,
 )
+from fraud_detection.evaluation import LARGEST_SCORE
 from fraud_detection.metrics import average_precision
 from fraud_detection.models import build_model
 from fraud_detection.synthetic import LABEL_COLUMN, make_transactions
@@ -234,7 +235,8 @@ def test_the_checkpoint_is_the_best_validation_epoch(monkeypatch):
         weights_at_scoring.append(copy.deepcopy(model.state_dict()))
         return next(script)
 
-    monkeypatch.setattr(autoencoder, "average_precision", scripted_average_precision)
+    # Pretraining computes each epoch's AP with training's helper, as train_model does.
+    monkeypatch.setattr(training, "average_precision", scripted_average_precision)
 
     result = pretrain_autoencoder(
         model, PretrainingConfig(batch_size=16), train_x, train_y, validation_x, validation_y
@@ -266,7 +268,7 @@ def test_pretraining_stops_for_time_with_the_best_checkpoint(monkeypatch):
         return next(script)
 
     # Each epoch takes 100 s; a third would end at 300 s, past the 250 s budget.
-    monkeypatch.setattr(autoencoder, "average_precision", scripted_average_precision)
+    monkeypatch.setattr(training, "average_precision", scripted_average_precision)
 
     result = pretrain_autoencoder(
         model,
@@ -294,7 +296,7 @@ def test_the_scores_that_chose_the_checkpoint_are_the_scores_served(monkeypatch)
         ap_calls.append((np.array(labels, copy=True), np.array(scores, copy=True)))
         return average_precision(labels, scores)
 
-    monkeypatch.setattr(autoencoder, "average_precision", recording_average_precision)
+    monkeypatch.setattr(training, "average_precision", recording_average_precision)
 
     result = pretrain_autoencoder(
         build_autoencoder(N_FEATURES, dropout=0.3, seed=0),
@@ -313,6 +315,50 @@ def test_the_scores_that_chose_the_checkpoint_are_the_scores_served(monkeypatch)
     assert result.best_epoch < len(result.history)
     np.testing.assert_array_equal(ap_calls[result.best_epoch - 1][1], served)
     assert result.best_validation_average_precision == average_precision(validation_y, served)
+
+
+def _pretrain(*data, **keywords):
+    model = build_autoencoder(N_FEATURES, dropout=0.0, seed=0)
+    return pretrain_autoencoder(
+        model, PretrainingConfig(batch_size=16, max_epochs=2), *data, **keywords
+    )
+
+
+def _train(*data, **keywords):
+    model = build_model("mlp", N_FEATURES, dropout=0.0, seed=0)
+    return train_model(model, TrainingConfig(batch_size=16, max_epochs=2), *data, **keywords)
+
+
+@pytest.mark.parametrize("train", [_pretrain, _train], ids=["pretrain_autoencoder", "train_model"])
+def test_each_epoch_ap_counts_the_refused_validation_rows_flagged(train, monkeypatch):
+    train_x, train_y = _split(60, 10, seed=1)
+    validation_x, validation_y = _split(40, 5, seed=2)
+    legitimate = validation_y == 0
+    scored = (train_x, train_y, validation_x[legitimate], validation_y[legitimate])
+    ap_calls = []
+
+    def recording_average_precision(labels, scores):
+        ap_calls.append((np.array(labels, copy=True), np.array(scores, copy=True)))
+        return average_precision(labels, scores)
+
+    monkeypatch.setattr(training, "average_precision", recording_average_precision)
+
+    # Only legitimate rows are scored. A refused fraud row gives the epoch AP its fraud, and it and
+    # a refused legitimate row are both flagged at the largest score (#128).
+    result = train(*scored, refused_validation_labels=[1, 0])
+
+    assert len(ap_calls) == len(result.history) == 2
+    for labels, scores in ap_calls:
+        np.testing.assert_array_equal(labels, [*validation_y[legitimate], 1, 0])
+        assert scores.shape == (legitimate.sum() + 2,)
+        assert scores[-2:].tolist() == [LARGEST_SCORE, LARGEST_SCORE]
+    for refused, message in [
+        ([0], "both fraud and legitimate rows, refused rows included"),
+        ([2], "refused_validation_labels must be 0 or 1"),
+        (np.ma.masked_array([1], mask=[True]), "refused_validation_labels must not be a masked"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            train(*scored, refused_validation_labels=refused)
 
 
 def test_anomaly_scores_ignore_dropout_and_batching_and_handle_no_rows():

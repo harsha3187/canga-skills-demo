@@ -20,7 +20,6 @@ import torch
 from numpy.typing import ArrayLike
 from torch import nn
 
-from fraud_detection.metrics import average_precision
 from fraud_detection.models import MAX_DROPOUT, _check_input
 from fraud_detection.training import (
     MAX_EPOCHS,
@@ -29,7 +28,8 @@ from fraud_detection.training import (
     TrainingConfig,
     _all_finite,
     _as_features,
-    _as_labels,
+    _epoch_average_precision,
+    _epoch_labels,
     _EpochTimer,
     _optimizer_tensors,
 )
@@ -200,6 +200,7 @@ def pretrain_autoencoder(
     *,
     time_budget_seconds: float | None = None,
     clock: Callable[[], float] = time.monotonic,
+    refused_validation_labels: ArrayLike = (),
 ) -> PretrainingResult:
     """Train model in place on the legitimate training rows and return its best validation epoch.
 
@@ -209,7 +210,9 @@ def pretrain_autoencoder(
     PATIENCE epochs, or before an epoch that would likely end after time_budget_seconds. A
     ValueError stops training if the loss, the gradients, the weights or AdamW's state stop being
     finite. The same model weights, config and data give the same result, whatever the caller's
-    global random state, which is left unchanged.
+    global random state, which is left unchanged. As in `train_model`, the validation rows the
+    scoring contract refused come only as `refused_validation_labels`, and each epoch's AP counts
+    them flagged at `LARGEST_SCORE` (#128).
     """
     if not isinstance(model, Autoencoder):
         raise TypeError(f"pretrain_autoencoder needs an Autoencoder, got {type(model).__name__}")
@@ -217,7 +220,7 @@ def pretrain_autoencoder(
     train_x = _as_features(train_features, "train_features")
     legitimate = _legitimate_rows(train_labels, train_x.shape[0])
     validation_x = _as_features(validation_features, "validation_features")
-    validation_y = _as_labels(validation_labels, validation_x.shape[0], "validation_labels")
+    epoch_y = _epoch_labels(validation_labels, validation_x.shape[0], refused_validation_labels)
     if validation_x.shape[1] != train_x.shape[1]:
         raise ValueError(
             f"train and validation features need the same columns, "
@@ -277,8 +280,8 @@ def pretrain_autoencoder(
             if stopped_for_time:
                 break
 
-            validation_ap = average_precision(
-                validation_y, predict_anomaly_scores(model, validation_x)
+            validation_ap = _epoch_average_precision(
+                epoch_y, predict_anomaly_scores(model, validation_x)
             )
             history.append(EpochResult(epoch, loss_total / n_legitimate, validation_ap))
             timer.end_epoch()

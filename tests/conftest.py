@@ -159,10 +159,15 @@ FRAUD = 400
 
 
 class Frozen:
-    def __init__(self, tmp_path, kaggle_csv, *, first_time=0):
+    def __init__(self, tmp_path, kaggle_csv, *, first_time=0, edit=None):
+        """Freeze the synthetic rows in tmp_path, after `edit(rows)`, if given, changes them.
+
+        What `edit` returns is kept as `edited`, for example the row IDs it changed.
+        """
         self.rows = make_transactions(ROWS, fraud_count=FRAUD, seed=5)
         for time, row in enumerate(self.rows, start=first_time):
             row["Time"] = float(time)
+        self.edited = None if edit is None else edit(self.rows)
         data = kaggle_csv(self.rows)
         source = tmp_path / "creditcard.csv"
         source.write_bytes(data)
@@ -222,6 +227,18 @@ def frozen(request, tmp_path, kaggle_csv):
     Row i has Time i, plus the first Time a test can pass through indirect parametrization.
     """
     return Frozen(tmp_path, kaggle_csv, first_time=getattr(request, "param", 0))
+
+
+@pytest.fixture
+def edited_frozen(tmp_path, kaggle_csv):
+    """Freeze the synthetic split of `frozen` after `edit(rows)` changes its rows in place."""
+
+    def freeze(edit):
+        folder = tmp_path / "edited"
+        folder.mkdir()
+        return Frozen(folder, kaggle_csv, edit=edit)
+
+    return freeze
 
 
 def _read_component_yaml(path):

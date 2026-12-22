@@ -7,10 +7,11 @@ import pytest
 import torch
 
 from fraud_detection import autoencoder
+from fraud_detection.features import FEATURE_SETS, RAW_COLUMNS
 from fraud_detection.ingestion import source
 from fraud_detection.pipelines import __main__ as cli
 from fraud_detection.pipelines import runs
-from fraud_detection.pipelines.plan import Choices, resolve
+from fraud_detection.pipelines.plan import PRETRAINED_RUN, Choices, resolve
 from fraud_detection.pipelines.runs import (
     MODEL_NAME,
     RUN_FILES,
@@ -27,6 +28,7 @@ from fraud_detection.splitting import split
 
 SCREEN = "screen-raw_amount-standard"
 CHOSEN = Choices(feature_set="raw_amount", imbalance="standard")
+ENCODER_RUN = "compare-encoder_classifier"
 
 
 class Job:
@@ -300,6 +302,63 @@ def test_an_encoder_classifier_refuses_an_autoencoder_that_stopped_for_time(job,
     assert record["training"]["epochs"] == 1
     with pytest.raises(RunRefused, match="stopped for time"):
         job.train("compare-encoder_classifier", CHOSEN, pretrained="compare-autoencoder")
+
+
+# The Amount feature follows V1 to V28 in every feature set.
+AMOUNT_FEATURE = 28
+
+
+def outside_validation_rows(rows):
+    """Put a legitimate and a fraud validation row (Time 1200 to 1599) outside the train range.
+
+    The legitimate row's Amount is 1e300, too large for float32 once standardized under
+    raw_amount. The fraud row's is 3 times the largest Amount: every feature set can transform it,
+    and its Amount feature is above every other row's.
+    """
+    largest = max(row["Amount"] for row in rows)
+    validation = rows[1200:1600]
+    next(row for row in validation if row["Class"] == 0)["Amount"] = 1e300
+    next(row for row in validation if row["Class"] == 1)["Amount"] = 3 * largest
+
+
+@pytest.mark.parametrize(
+    "run_ids",
+    [*([f"screen-{name}-standard"] for name in FEATURE_SETS), [PRETRAINED_RUN, ENCODER_RUN]],
+    ids=[*FEATURE_SETS, "autoencoder-then-encoder_classifier"],
+)
+def test_validation_rows_outside_the_train_range_never_reach_the_model_and_are_counted(
+    run_ids, edited_frozen, fake_mlflow, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(runs, "EPOCHS", 2)
+    job = Job(edited_frozen(outside_validation_rows), fake_mlflow, tmp_path)
+    marker = max(
+        (row for row in job.frozen.rows if row["Amount"] < 1e300), key=lambda r: r["Amount"]
+    )
+    amounts = []
+
+    def watched(train):
+        def watching(model, *arguments, **keywords):
+            # Every forward call, training batches and validation scoring alike, until the job ends.
+            model.register_forward_pre_hook(
+                lambda _, inputs: amounts.append(inputs[0][:, AMOUNT_FEATURE].max().item())
+            )
+            return train(model, *arguments, **keywords)
+
+        return watching
+
+    monkeypatch.setattr(runs, "train_model", watched(runs.train_model))
+    monkeypatch.setattr(runs, "pretrain_autoencoder", watched(runs.pretrain_autoencoder))
+
+    for run_id in run_ids:
+        choices = None if run_id.startswith("screen-") else CHOSEN
+        pretrained = PRETRAINED_RUN if run_id == ENCODER_RUN else None
+        record = job.train(run_id, choices, pretrained=pretrained)
+        transform = job.load(run_id, choices).transform
+        far = transform.apply([[marker[column] for column in RAW_COLUMNS]])[0, AMOUNT_FEATURE]
+        assert amounts
+        assert max(amounts) < far
+        assert record["validation"]["refused_rows"] == 2
+        amounts.clear()
 
 
 def test_only_a_classifier_run_can_record_that_it_diverged(screened):
