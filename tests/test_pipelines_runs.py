@@ -4,9 +4,11 @@ import os
 
 import numpy as np
 import pytest
+import torch
 
 from fraud_detection import autoencoder
 from fraud_detection.ingestion import source
+from fraud_detection.pipelines import __main__ as cli
 from fraud_detection.pipelines import runs
 from fraud_detection.pipelines.plan import Choices, resolve
 from fraud_detection.pipelines.runs import (
@@ -83,6 +85,7 @@ def test_a_run_folder_holds_the_model_its_transform_and_its_record(screened):
     weights = (folder / MODEL_NAME).read_bytes()
     sha256 = hashlib.sha256(weights).hexdigest()
     assert sorted(os.listdir(folder)) == sorted(RUN_FILES)
+    assert record["format"] == "fraud-run/2"
     assert record["spec"] == resolve(SCREEN).to_json()
     assert record["lineage"] == screened.lineage.to_json()
     assert record["component"] == {"name": "fraud_train", "version": "1"}
@@ -94,6 +97,8 @@ def test_a_run_folder_holds_the_model_its_transform_and_its_record(screened):
     }
     assert record["training"]["max_epochs"] == 2
     assert record["training"]["stopped_for_time"] is False
+    assert record["training"]["diverged"] is False
+    assert screened.load(SCREEN).diverged is False
     tracked = screened.mlflow.named(SCREEN)
     assert tracked["status"] == "FINISHED"
     assert record["mlflow_run_id"] in screened.mlflow.runs
@@ -138,6 +143,62 @@ def test_a_job_that_fails_before_its_report_leaves_no_run_record(job, monkeypatc
         job.load(SCREEN, transform_id="0" * 64)
 
 
+def _train_command(job, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "use_job_threads", lambda: None)
+    monkeypatch.setattr(cli, "job_lineage", lambda *_: job.lineage)
+    folders = [
+        f"--{role}={job.frozen.folders[role]}" for role in ("manifest", "train", "validation")
+    ]
+    lineage = [f"--code-commit={'a' * 40}", f"--environment-sha256={'b' * 64}"]
+    argv = ["train", f"--run-id={SCREEN}", *lineage, *folders, f"--run-out={job.folder(SCREEN)}"]
+    code = cli.main(argv, load=lambda: job.mlflow, clock=lambda: 0.0)
+    out, err = capsys.readouterr()
+    return code, out.splitlines(), err
+
+
+def test_a_run_that_diverges_keeps_its_best_finished_epoch_and_says_so(
+    job, diverge, monkeypatch, capsys
+):
+    diverging = diverge(2)
+    code, out, err = _train_command(job, monkeypatch, capsys)
+    assert (code, err) == (0, "")
+    record = json.loads((job.folder(SCREEN) / RUN_NAME).read_text())
+    training = record["training"]
+    assert (training["max_epochs"], training["epochs"], training["best_epoch"]) == (2, 1, 1)
+    assert training["diverged"] is True
+    assert training["stopped_early"] is False
+    assert training["stopped_for_time"] is False
+    assert out == [
+        f"run: {SCREEN}; model {record['model']['version']}",
+        "epochs: best 1; stopped early: False; stopped for time: False; diverged: True",
+        "warning: training diverged in epoch 2; the run keeps its best finite epoch, 1, and"
+        " selection ranks it with a warning",
+        f"validation average precision: {record['validation']['average_precision']:.6f}",
+    ]
+    loaded = job.load(SCREEN)
+    assert loaded.diverged is True
+    # The saved weights are the ones epoch 1 ended with, not the ones epoch 2 diverged from.
+    weights = loaded.model.state_dict()
+    assert len(diverging.ended) == 1
+    assert all(torch.equal(weights[name], value) for name, value in diverging.ended[0].items())
+    assert not all(torch.equal(weights[name], value) for name, value in diverging.dropped.items())
+
+
+def test_a_run_that_diverges_in_its_first_epoch_fails_its_job_plainly(
+    job, diverge, monkeypatch, capsys
+):
+    diverge(1)
+    code, out, err = _train_command(job, monkeypatch, capsys)
+    assert (code, out) == (1, [])
+    assert err == (
+        "error: training diverged in the first epoch: the training loss stopped being finite,"
+        " so there is no best epoch to keep\n"
+    )
+    assert not (job.folder(SCREEN) / RUN_NAME).exists()
+    with pytest.raises(RunRefused, match="did not finish"):
+        job.load(SCREEN, transform_id="0" * 64)
+
+
 def _flip_a_weight_byte(folder, record):
     data = bytearray((folder / MODEL_NAME).read_bytes())
     data[-10] ^= 1
@@ -166,6 +227,21 @@ def _edit(change):
         (_edit(lambda r: r["lineage"].update(code_commit="f" * 40)), "lineage"),
         (_edit(lambda r: r["training"].update(max_epochs=50)), "2 epochs"),
         (_edit(lambda r: r["training"].update(stopped_for_time="no")), "training section"),
+        (_edit(lambda r: r["training"].pop("diverged")), "training section"),
+        (_edit(lambda r: r["training"].update(diverged=True)), "training section"),
+        (
+            _edit(
+                lambda r: r["training"].update(
+                    diverged=True, stopped_early=True, epochs=1, best_epoch=1
+                )
+            ),
+            "training section",
+        ),
+        (
+            _edit(lambda r: r["training"].update(diverged=True, epochs=0, best_epoch=0)),
+            "training section",
+        ),
+        (_edit(lambda r: r.update(format="fraud-run/1")), "not a run record of fraud-run/2"),
         (_edit(lambda r: r["component"].update(version="2")), "fraud_train"),
         (_edit(lambda r: r["model"].update(size_bytes=10)), "regular file|size"),
         (_edit(lambda r: r.update(mlflow_run_id="../x")), "MLflow run ID"),
@@ -224,6 +300,19 @@ def test_an_encoder_classifier_refuses_an_autoencoder_that_stopped_for_time(job,
     assert record["training"]["epochs"] == 1
     with pytest.raises(RunRefused, match="stopped for time"):
         job.train("compare-encoder_classifier", CHOSEN, pretrained="compare-autoencoder")
+
+
+def test_only_a_classifier_run_can_record_that_it_diverged(screened):
+    screened.train("compare-autoencoder", CHOSEN)
+    for run_id in (SCREEN, "compare-autoencoder"):
+        path = screened.folder(run_id) / RUN_NAME
+        record = json.loads(path.read_text())
+        # A run that diverged in epoch 2 and kept epoch 1.
+        record["training"].update(diverged=True, stopped_early=False, epochs=1, best_epoch=1)
+        path.write_text(json.dumps(record))
+    assert screened.load(SCREEN).diverged is True
+    with pytest.raises(RunRefused, match="training section"):
+        screened.load("compare-autoencoder", CHOSEN)
 
 
 def test_a_job_with_no_training_time_left_is_refused_before_training(job, monkeypatch):

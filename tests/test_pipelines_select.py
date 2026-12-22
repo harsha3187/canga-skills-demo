@@ -6,7 +6,7 @@ import pytest
 from fraud_detection.pipelines import __main__ as cli
 from fraud_detection.pipelines import select
 from fraud_detection.pipelines.plan import APPROACHES, Config, planned, resolve, stage_runs
-from fraud_detection.pipelines.runs import RUN_FILES, RUN_NAME, Lineage
+from fraud_detection.pipelines.runs import RUN_FILES, RUN_NAME, Lineage, train_run
 from fraud_detection.pipelines.select import (
     FROZEN_NAME,
     RUNS_FOLDER,
@@ -101,6 +101,7 @@ def test_freeze_writes_the_winner_and_copies_the_six_repeats(walk):
     assert {row["refused_rows"] for row in frozen["reports"]["freeze"]} == {0}
     # The synthetic runs all meet the validation target, so none ranks lower for missing it.
     assert {row["target_met"] for row in frozen["reports"]["freeze"]} == {True}
+    assert {row["diverged"] for row in frozen["reports"]["freeze"]} == {False}
     repeats = [run.run_id for run in stage_runs("repeat")]
     assert sorted(frozen["scoring_seconds"]) == sorted(repeats)
     for run_id in repeats:
@@ -153,6 +154,36 @@ def test_the_freeze_command_warns_when_no_finalist_met_the_validation_target(
         f"winner: {winner['run_id']}; model {winner['model_version']}",
         *([] if met else [warning]),
     ]
+
+
+@pytest.mark.parametrize("step", ["setup", "freeze"])
+@pytest.mark.parametrize("diverged", [0, 2])
+def test_the_select_command_warns_of_each_diverged_run(
+    walk, tmp_path, monkeypatch, capsys, fake_mlflow, step, diverged
+):
+    chosen = record(walk.steps[step], FROZEN_NAME if step == "freeze" else SELECTION_NAME)
+    rows = chosen["reports"][step]
+    for row in rows[:diverged]:
+        row["diverged"] = True
+    monkeypatch.setattr(cli, "use_job_threads", lambda: None)
+    monkeypatch.setattr(cli, "job_lineage", lambda *_: walk.lineage)
+    monkeypatch.setattr(cli, "run_step", lambda *_, **__: chosen)
+    folders = [f"--{role}={tmp_path / role}" for role in ("manifest", "train", "validation", "out")]
+    lineage = [f"--code-commit={'a' * 40}", f"--environment-sha256={'b' * 64}"]
+
+    argv = ["select", f"--step={step}", *lineage, *folders]
+    assert cli.main(argv, load=lambda: fake_mlflow) == 0
+
+    if step == "freeze":
+        winner = chosen["winner"]
+        first = f"winner: {winner['run_id']}; model {winner['model_version']}"
+    else:
+        first = f"step: setup; choices {json.dumps(chosen['choices'], sort_keys=True)}"
+    warning = (
+        "warning: these runs diverged, so each is ranked on its best finite epoch:"
+        f" {rows[0]['run_id']}, {rows[1]['run_id']}"
+    )
+    assert capsys.readouterr().out.splitlines() == [first, *([warning] if diverged else [])]
 
 
 def test_each_training_stage_reads_the_selection_of_the_step_before_it(walk):
@@ -268,6 +299,58 @@ def test_a_run_that_stopped_for_time_stops_the_workflow(walk, tmp_path):
         walk.select("setup", out=tmp_path / "setup", run_folders=folders)
     assert f"{folders[3].name}, {folders[7].name}" in str(refused.value)
     assert not (tmp_path / "setup" / SELECTION_NAME).exists()
+
+
+def test_a_diverged_run_is_ranked_as_any_other_and_marked_in_the_report(walk, tmp_path):
+    before = record(walk.steps["setup"])
+    rows = before["reports"]["setup"]
+    folders = copy_runs(walk, tmp_path, "setup")
+    # The best screen run is one of them, so it still wins after diverging.
+    diverged = {rows[0]["run_id"], rows[-1]["run_id"]}
+    for folder in folders:
+        if folder.name in diverged:
+            run = record(folder, RUN_NAME)
+            run["training"].update(epochs=1, best_epoch=1, stopped_early=False, diverged=True)
+            (folder / RUN_NAME).write_text(json.dumps(run), encoding="utf-8")
+    again = walk.select("setup", out=tmp_path / "setup", run_folders=folders)
+    assert (again["screen_run"], again["choices"]) == (before["screen_run"], before["choices"])
+    assert again["reports"]["setup"] == [
+        {**row, "diverged": row["run_id"] in diverged} for row in rows
+    ]
+
+
+def test_a_run_that_diverged_is_scored_on_the_epoch_it_kept(walk, tmp_path, diverge, fake_mlflow):
+    screen = "screen-raw_amount-standard"
+    folders = copy_runs(walk, tmp_path, "setup")
+    (folder,) = (folder for folder in folders if folder.name == screen)
+    shutil.rmtree(folder)
+    diverge(2)
+    with job_run(fake_mlflow, walk.lineage.to_json()) as payloads:
+        trained = train_run(
+            screen,
+            choices=None,
+            lineage=walk.lineage,
+            **walk.data,
+            pretrained_folder=None,
+            out_folder=folder,
+            payloads=payloads,
+            started=0.0,
+            clock=lambda: 0.0,
+        )
+    assert trained["training"]["diverged"] is True
+
+    again = walk.select("setup", out=tmp_path / "setup", run_folders=folders)
+    report = again["reports"]["setup"]
+    (row,) = (row for row in report if row["run_id"] == screen)
+    assert row["diverged"] is True
+    keys = ("true_positives", "false_positives", "average_precision", "threshold")
+    assert [row[key] for key in keys] == [trained["validation"][key] for key in keys]
+    others = [row for row in report if row["run_id"] != screen]
+    assert {row["diverged"] for row in others} == {False}
+    before = record(walk.steps["setup"])["reports"]["setup"]
+    assert [row["run_id"] for row in others] == [
+        row["run_id"] for row in before if row["run_id"] != screen
+    ]
 
 
 def test_a_step_scores_runs_itself_and_ignores_their_records(walk, tmp_path):

@@ -9,8 +9,9 @@ description: >-
   finalists (the best 2 of 5 approaches), configs (each finalist's best search trial) or freeze (each
   finalist's median seed; the better median is the winner). It checks every run folder against the plan and
   the lineage, scores each model again on validation, and writes selection.json, or frozen.json with copies
-  of the six repeat runs. A run that stopped for time, or any missing or changed run, stops the workflow.
-  It never mounts the test partition.
+  of the six repeat runs. A run that stopped for time, or any missing or changed run, stops the workflow. A
+  run that diverged is ranked on the best epoch it kept, and the step prints a warning that names it. It
+  never mounts the test partition.
 inputs:
   step:
     type: string

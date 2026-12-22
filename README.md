@@ -144,7 +144,10 @@ flagged; if they alone break the target, the report says the target was missed. 
 the target rank ahead of every one that misses it; within each group, more fraud caught wins, then fewer false
 alarms, higher average precision and faster scoring. If no finalist meets it, the best of the misses still wins,
 and `select freeze` prints a warning. Each step report and `finalist_summary.json` mark every run's
-`target_met`. The test partition reuses that threshold without changing it.
+`target_met`. The test partition reuses that threshold without changing it. A classifier's run whose training
+diverged keeps its best finite epoch and is ranked like any other: its `run.json` and each step report mark it
+`diverged`, and `select` prints a warning naming it. One that diverged before its first epoch finished fails its
+job with a plain error, `training diverged in the first epoch`, and leaves no `run.json`, so no step ranks it.
 A row outside the train range (see [Score a payment](#score-a-payment)) never
 reaches the model: it scores the largest float64 too, so it's flagged, and each report counts it apart, in a
 `refusals` section and as `validation_refused_rows` or `test_refused_rows` in MLflow. Each `log_*` function in
@@ -1161,7 +1164,7 @@ These limits come from decision #9. The driver and the job files enforce them; n
 | Runs | 34 in all, fixed in `fraud_detection.pipelines.plan`. Settings that ask for more are refused. |
 | Runs at once | At most 4, because the cluster has at most 4 nodes. The driver checks the live cluster's size, node counts and idle time against `azureml/workspace.toml` before training. |
 | Time per job | 60 minutes. Training stops 10 minutes early, so the run can still save and log. |
-| Epochs | At most 50, and a run stops after 5 epochs without a better validation score. A classifier's run also stops when its training loss, weights or validation scores stop being finite, and keeps its best earlier epoch. |
+| Epochs | At most 50, and a run stops after 5 epochs without a better validation score. A classifier's run also stops when its training loss, weights or validation scores stop being finite, keeps its best earlier epoch and records `diverged` in its `run.json`; with no earlier epoch, its job fails. |
 | Machine | One `Standard_D8s_v3` CPU node per job. |
 
 When the 34 runs are used, the training job is done. If it fails, the driver stops with `limits are exhausted;
@@ -1493,6 +1496,11 @@ with an `error:` line when:
 Render right before you create, from the reviewed checkout, and don't change `src/` until `create` ends. The
 commands below join each render and its `create` with `&&`, so a refused render never creates from an older
 spec left in the folder.
+
+The endpoint reads the bundle's `run.json` with the `src/` it was created from, so that code must know the
+record's format. #94 changed it from `fraud-run/1` to `fraud-run/2`. A version published before then stops
+`init()` with `the bundle is not a valid frozen winner` when created from a later checkout. Render and create it
+from the commit in the version's `code_commit` tag.
 
 ### Create it, for #28
 

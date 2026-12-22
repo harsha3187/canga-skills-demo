@@ -434,3 +434,56 @@ def walk(walked, monkeypatch):
     """The shared walk, with runs checked against its epochs."""
     monkeypatch.setattr(runs, "EPOCHS", WALK_EPOCHS)
     return walked
+
+
+def _weights(model):
+    return {name: value.detach().clone() for name, value in model.state_dict().items()}
+
+
+class Diverging:
+    """Makes a model's output NaN on one training batch of `epoch`, so its training diverges there.
+
+    In epoch 1 that is the first batch; in a later epoch it is the second, after the first batch
+    has moved the weights away from the last finished epoch's. `ended` holds the weights each
+    finished epoch ended with, and `dropped` the weights the diverging epoch had reached.
+    """
+
+    def __init__(self, epoch):
+        self.epoch, self.ended, self.dropped = epoch, [], None
+        self._epoch, self._batches = 1, 0
+
+    def wrap(self, train_model):
+        def diverging_train_model(model, *arguments, **keywords):
+            self._epoch, self._batches = 1, 0
+            hook = model.register_forward_hook(self._hook)
+            try:
+                return train_model(model, *arguments, **keywords)
+            finally:
+                hook.remove()
+
+        return diverging_train_model
+
+    def _hook(self, model, inputs, output):
+        if not model.training:
+            # The first validation call after an epoch's batches ends that epoch.
+            if self._batches:
+                self.ended.append(_weights(model))
+                self._epoch, self._batches = self._epoch + 1, 0
+            return None
+        self._batches += 1
+        if self._epoch == self.epoch and self._batches == (1 if self.epoch == 1 else 2):
+            self.dropped = _weights(model)
+            return output * float("nan")
+        return None
+
+
+@pytest.fixture
+def diverge(monkeypatch):
+    """Call with an epoch to make every later `runs.train_model` diverge in it; see Diverging."""
+
+    def diverge(epoch):
+        diverging = Diverging(epoch)
+        monkeypatch.setattr(runs, "train_model", diverging.wrap(runs.train_model))
+        return diverging
+
+    return diverge
