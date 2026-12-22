@@ -136,9 +136,11 @@ class Scorer:
     for example `logit` for the classifiers or `reconstruction_error` for the autoencoder.
     `refused`, when given, maps the same matrix to one entry per row: the reason the scoring
     contract refuses that row, or None. A refused row is never given to the model; `score` must
-    give it exactly `LARGEST_SCORE`, so it is flagged for review at any threshold (D-124) and can't
-    move the threshold or the metrics. For example, a refused row scored 2.0 is refused even when
-    2.0 is above the threshold.
+    give it exactly `LARGEST_SCORE`, so it is flagged for review at any threshold (D-124) and ranks
+    above every scored row, whatever the scorer. It still counts in the threshold and the metrics
+    as a flagged row: a refused legitimate row is a false alarm. For example, a scorer that gives a
+    refused row 2.0 is refused even when 2.0 is above the threshold, since 2.0 could rank it below
+    a scored row.
     """
 
     model_version: str
@@ -212,8 +214,8 @@ def _check_refused_scored_largest(scores: np.ndarray, refused: np.ndarray) -> No
     """Refuse the scores before they choose a threshold or give a metric (#129)."""
     if (scores[refused] != LARGEST_SCORE).any():
         raise ValueError(
-            "a refused row must score LARGEST_SCORE, so it is flagged at any threshold and never "
-            "moves the threshold or the metrics"
+            "a refused row must score LARGEST_SCORE, so it is flagged at any threshold and ranks "
+            "above every scored row"
         )
 
 
