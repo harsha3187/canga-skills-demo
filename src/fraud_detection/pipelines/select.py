@@ -14,7 +14,8 @@ A step trusts a run only after `runs.load_run` has checked it against the plan, 
 feature transform refitted here from the verified train partition. Its scores come from this
 step, never from the run's own record. Any run that stopped for time stops the workflow with
 `LimitsExhausted`, because a short run would be compared unfairly and decision #9 allows no
-increase.
+increase. A run that diverged is ranked like any other, on the best finished epoch it kept; its
+rows in the step reports say `diverged: true`, and `select` prints a warning that names it.
 
 A step writes `selection.json` last. The next step and the next stage's training jobs read their
 choices from it. `freeze` writes `frozen.json` instead, with copies of the six repeat runs, and
@@ -341,33 +342,37 @@ def _check_time(runs: Sequence[LoadedRun]) -> None:
         )
 
 
-def _report(results: Sequence[RunResult], labels: Mapping[str, str]) -> list[dict[str, Any]]:
-    """The ranked results, best first, with the run each came from."""
-    return [
-        {
-            "rank": rank,
-            "run_id": labels[f"{result.approach}/{result.seed}"],
-            "approach": result.approach,
-            "seed": result.seed,
-            "model_version": result.model_version,
-            "true_positives": result.evaluation.true_positives,
-            "false_positives": result.evaluation.false_positives,
-            "recall": result.evaluation.recall,
-            "target_met": result.evaluation.target_met,
-            "average_precision": result.evaluation.average_precision,
-            "threshold": result.threshold_choice.threshold,
-            "refused_rows": result.refusals.rows,
-            "scoring_seconds": result.scoring_seconds,
-        }
-        for rank, result in enumerate(results, start=1)
-    ]
-
-
 @dataclass(frozen=True)
 class _Scored:
     results: tuple[RunResult, ...]
     run_ids: Mapping[str, str]
     loaded: Mapping[str, LoadedRun]
+
+
+def _report(results: Sequence[RunResult], scored: _Scored) -> list[dict[str, Any]]:
+    """The ranked results, best first, with the run each came from and whether it diverged."""
+    rows = []
+    for rank, result in enumerate(results, start=1):
+        run_id = scored.run_ids[f"{result.approach}/{result.seed}"]
+        rows.append(
+            {
+                "rank": rank,
+                "run_id": run_id,
+                "approach": result.approach,
+                "seed": result.seed,
+                "model_version": result.model_version,
+                "true_positives": result.evaluation.true_positives,
+                "false_positives": result.evaluation.false_positives,
+                "recall": result.evaluation.recall,
+                "target_met": result.evaluation.target_met,
+                "diverged": scored.loaded[run_id].diverged,
+                "average_precision": result.evaluation.average_precision,
+                "threshold": result.threshold_choice.threshold,
+                "refused_rows": result.refusals.rows,
+                "scoring_seconds": result.scoring_seconds,
+            }
+        )
+    return rows
 
 
 def _score_all(
@@ -498,7 +503,7 @@ def _setup(scoring: _Scoring, folders: Mapping[str, Path], out_folder: Path) -> 
     screen = planned(ranked[0].approach)
     copy_files(folders[screen.run_id], out_folder / SCREEN_FOLDER, RUN_FILES)
     choices = Choices(feature_set=screen.feature_set, imbalance=screen.imbalance)
-    return _StepResult(choices, screen.run_id, _report(ranked, scored.run_ids))
+    return _StepResult(choices, screen.run_id, _report(ranked, scored))
 
 
 def _finalists(
@@ -509,7 +514,7 @@ def _finalists(
     ranked = rank_runs(scored.results)
     finalists = tuple(result.approach for result in ranked[:FINALISTS])
     choices = replace(previous.choices, finalists=finalists)
-    return _StepResult(choices, previous.screen_run, _report(ranked, scored.run_ids))
+    return _StepResult(choices, previous.screen_run, _report(ranked, scored))
 
 
 def _configs(scoring: _Scoring, folders: Mapping[str, Path], previous: Selection) -> _StepResult:
@@ -521,7 +526,7 @@ def _configs(scoring: _Scoring, folders: Mapping[str, Path], previous: Selection
         )
         best = scored.loaded[ranked[0].approach].spec
         configs.append(Config(best.run_id, best.learning_rate, best.dropout))
-        report += [dict(row, slot=slot) for row in _report(ranked, scored.run_ids)]
+        report += [dict(row, slot=slot) for row in _report(ranked, scored)]
     choices = replace(previous.choices, configs=tuple(configs))
     return _StepResult(choices, previous.screen_run, report)
 
@@ -539,7 +544,7 @@ def _freeze(
     parents, seeds = _log_finalists(ranking, payloads, scored.run_ids)
     report = []
     for summary in ranking.finalists:
-        rows = _report(summary.runs, scored.run_ids)
+        rows = _report(summary.runs, scored)
         report += [dict(row, mlflow_run_id=seeds[row["run_id"]]) for row in rows]
     frozen = {
         "winner": _winner(ranking, scored.run_ids),

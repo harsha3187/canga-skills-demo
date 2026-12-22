@@ -9,8 +9,10 @@ description: >-
   and scores it once on validation. Everything but the run ID comes from the run plan in code and from the
   earlier selection step's output, so no node can choose its own settings. Training stops at an epoch
   boundary before 50 minutes and keeps its best epoch; a run cut short this way stops the workflow at the
-  next selection step. It writes model.pt, feature_transform.json and, last, run.json, and logs the
-  validation result in its own MLflow run. It never mounts the test partition.
+  next selection step. A classifier whose training diverges keeps its best finished epoch and records
+  diverged, and the selection steps rank it with a warning; if no epoch finished, the job fails. It writes
+  model.pt, feature_transform.json and, last, run.json, and logs the validation result in its own MLflow
+  run. It never mounts the test partition.
 inputs:
   run_id:
     type: string

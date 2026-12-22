@@ -30,7 +30,7 @@ from fraud_detection.pipelines.select import STEPS, SelectionRefused, choices_fo
 from fraud_detection.pipelines.tracking import TrackingRefused, job_run, load_mlflow
 from fraud_detection.scoring import ReplayRefused
 from fraud_detection.splitting.partitions import SplitRefused
-from fraud_detection.training import TimeBudgetExhausted
+from fraud_detection.training import TimeBudgetExhausted, TrainingDiverged
 from fraud_detection.workspace.config import (
     DEFAULT_PRIVATE_PATH,
     DEFAULT_SETTINGS_PATH,
@@ -50,6 +50,7 @@ REFUSALS = (
     TransformRefused,
     ReplayRefused,
     TimeBudgetExhausted,
+    TrainingDiverged,
     GraphRefused,
     RegistrationRefused,
     driver.DriverRefused,
@@ -149,8 +150,13 @@ def _train(args: argparse.Namespace, load: Callable[[], Any], started: float, cl
     print(f"run: {record['run_id']}; model {record['model']['version']}")
     print(
         f"epochs: best {training['best_epoch']}; stopped early: {training['stopped_early']};"
-        f" stopped for time: {training['stopped_for_time']}"
+        f" stopped for time: {training['stopped_for_time']}; diverged: {training['diverged']}"
     )
+    if training["diverged"]:
+        print(
+            f"warning: training diverged in epoch {training['epochs'] + 1}; the run keeps its best"
+            f" finite epoch, {training['best_epoch']}, and selection ranks it with a warning"
+        )
     print(f"validation average precision: {record['validation']['average_precision']:.6f}")
     return 0
 
@@ -181,6 +187,12 @@ def _select(args: argparse.Namespace, load: Callable[[], Any]) -> int:
     else:
         record = run_step(args.step, **options)
         print(f"step: {args.step}; choices {json.dumps(record['choices'], sort_keys=True)}")
+    diverged = [row["run_id"] for row in record["reports"][args.step] if row["diverged"]]
+    if diverged:
+        print(
+            "warning: these runs diverged, so each is ranked on its best finite epoch:"
+            f" {', '.join(diverged)}"
+        )
     return 0
 
 

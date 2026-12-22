@@ -4,7 +4,8 @@ A run folder holds three files:
 
 - `model.pt`: the trained weights, as a PyTorch state dict;
 - `feature_transform.json`: the feature transform fitted on train (see `features.py`);
-- `run.json`: the run's settings, lineage, the checkpoint's SHA-256 and how training ended.
+- `run.json`: the run's settings, lineage, the checkpoint's SHA-256 and how training ended:
+  whether it stopped early, stopped for time or diverged.
 
 `run.json` is written last, so a folder without it comes from a job that did not finish. For
 example, a job killed while saving `model.pt` leaves no `run.json`, and the next selection step
@@ -77,7 +78,7 @@ from fraud_detection.splitting.partitions import (
 from fraud_detection.splitting.split import folders_overlap
 from fraud_detection.training import MAX_EPOCHS, TrainingConfig, predict_logits, train_model
 
-RUN_FORMAT = "fraud-run/1"
+RUN_FORMAT = "fraud-run/2"
 RUN_NAME = "run.json"
 MODEL_NAME = "model.pt"
 RUN_FILES = (MODEL_NAME, TRANSFORM_NAME, RUN_NAME)
@@ -95,7 +96,7 @@ EPOCHS = MAX_EPOCHS
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _MLFLOW_RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_FLAGS = ("stopped_early", "stopped_for_time")
+_FLAGS = ("stopped_early", "stopped_for_time", "diverged")
 
 
 class RunRefused(Exception):
@@ -267,6 +268,7 @@ class LoadedRun:
     model_version: str
     model_sha256: str
     stopped_for_time: bool
+    diverged: bool
     mlflow_run_id: str
     record: Mapping[str, Any]
 
@@ -293,6 +295,16 @@ def _check_training(spec: RunSpec, training: dict[str, Any]) -> None:
         or isinstance(precision, bool)
         or not isinstance(precision, int | float)
         or not 0 <= precision <= 1
+        or sum(training[name] for name in _FLAGS) > 1
+        # A diverged run kept a finished epoch and dropped the one that diverged. Only a
+        # classifier's training ends that way; the autoencoder's never records it.
+        or (
+            training["diverged"]
+            and (
+                spec.model == UNSUPERVISED_MODEL
+                or not 1 <= training["best_epoch"] <= training["epochs"] < training["max_epochs"]
+            )
+        )
     ):
         raise RunRefused(f"{spec.run_id}: {RUN_NAME}'s training section is not valid")
 
@@ -384,6 +396,7 @@ def load_run(
         model_version=record["model"]["version"],
         model_sha256=sha256,
         stopped_for_time=record["training"]["stopped_for_time"],
+        diverged=record["training"]["diverged"],
         mlflow_run_id=record["mlflow_run_id"],
         record=record,
     )
@@ -440,6 +453,8 @@ def _train(
         result = pretrain_autoencoder(
             autoencoder, config, *arrays, time_budget_seconds=budget, clock=clock
         )
+        # Pretraining raises on a value that is not finite instead of keeping an earlier epoch.
+        diverged = False
         extra = {
             "legitimate_rows": result.legitimate_rows,
             "excluded_fraud_rows": result.excluded_fraud_rows,
@@ -458,6 +473,7 @@ def _train(
             max_epochs=EPOCHS,
         )
         result = train_model(model, config, *arrays, time_budget_seconds=budget, clock=clock)
+        diverged = result.diverged
         extra = {}
     return result.model, {
         "max_epochs": EPOCHS,
@@ -466,6 +482,7 @@ def _train(
         "best_validation_average_precision": result.best_validation_average_precision,
         "stopped_early": result.stopped_early,
         "stopped_for_time": result.stopped_for_time,
+        "diverged": diverged,
         **extra,
     }
 
@@ -500,7 +517,10 @@ def train_run(
 
     started is the job's start on clock. Training stops at an epoch boundary before
     `MAX_RUN_MINUTES - RESERVE_MINUTES` minutes from then, keeps its best epoch, and records
-    `stopped_for_time`; the next selection step then stops the workflow.
+    `stopped_for_time`; the next selection step then stops the workflow. A classifier whose training
+    diverges keeps its best finished epoch and records `diverged`, and selection ranks it with a
+    warning; one that diverges before any epoch finished raises `TrainingDiverged` and writes no
+    `run.json`.
     """
     spec = resolve(run_id, choices)
     out_folder = Path(out_folder)
