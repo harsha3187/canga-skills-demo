@@ -436,10 +436,29 @@ class Walk:
             self.steps[step] = self.root / "select" / step
 
 
+def outside_test_rows(rows):
+    """Put five test rows (row IDs 1600 to 1999) outside the train range; name each one's column.
+
+    Two fraud and two legitimate rows get an Amount 3 times the largest, more than the 2 times the
+    largest train Amount the contract allows (D-123). A third legitimate row gets a V1 100 times
+    the largest, far beyond 5 times its largest train distance from the train mean. Returns
+    {row ID: column}, for example {1601: "Amount"}.
+    """
+    test = range(1600, ROWS)
+    fraud = [row_id for row_id in test if rows[row_id]["Class"] == 1][:2]
+    legitimate = [row_id for row_id in test if rows[row_id]["Class"] == 0][:3]
+    largest = {name: max(abs(row[name]) for row in rows) for name in ("Amount", "V1")}
+    outside = {row_id: "Amount" for row_id in (*fraud, *legitimate[:2])} | {legitimate[2]: "V1"}
+    for row_id, column in outside.items():
+        rows[row_id][column] = (3 if column == "Amount" else 100) * largest[column]
+    return outside
+
+
 @pytest.fixture(scope="session")
 def walked(tmp_path_factory):
+    """The walk, whose test partition holds the rows `outside_test_rows` changed (#130)."""
     root = tmp_path_factory.mktemp("walk")
-    walk = Walk(root, Frozen(root, kaggle_csv_bytes))
+    walk = Walk(root, Frozen(root, kaggle_csv_bytes, edit=outside_test_rows))
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(runs, "EPOCHS", WALK_EPOCHS)
         walk.walk()
