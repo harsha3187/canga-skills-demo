@@ -374,9 +374,11 @@ def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):
     scores[14:16] = 9.5
     scores[16:18] = 9.0
     scores[FRAUD : FRAUD + 3] = 11.0
-    # Two flagged rows, one of each class, were refused by the scoring contract.
+    # Two flagged rows, one of each class, were refused by the scoring contract, so they score
+    # LARGEST_SCORE (#129).
     reasons = [None] * ROWS
     reasons[0], reasons[FRAUD] = "Amount is too large", "V3 is too far out"
+    scores[[0, FRAUD]] = LARGEST_SCORE
     result = evaluate_winner_on_test(
         ranking,
         scorer=Scorer("mlp-seed-0", "logit", lambda _features: scores, lambda _: reasons),
@@ -433,6 +435,7 @@ def test_the_test_result_logs_the_target_miss_at_the_frozen_threshold(ranking):
         "reasons": {"Amount is too large": 1, "V3 is too far out": 1},
     }
     assert tracker.artifacts["test_pr_curve.json"]["thresholds"] == [
+        LARGEST_SCORE,
         11.0,
         10.25,
         10.0,
